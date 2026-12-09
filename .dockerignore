@@ -12,3 +12,6 @@ start.ps1
 
 # Never send local converter binaries to the R image build context.
 tools
+
+# Never send local cached model weights in build contexts.
+models
