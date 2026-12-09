@@ -268,6 +268,14 @@ while ($true) {
     Write-Host "Project: $Root"
     Write-Host ''
     try {
+        $readinessArgs = @($Prefix) + @((Join-Path $Root 'scripts\synthsr_runtime.py'), 'status')
+        & $Python @readinessArgs | ForEach-Object { Write-Host $_ }
+        if ($LASTEXITCODE -ne 0) { Write-Host 'Environment readiness unavailable.' -ForegroundColor Yellow }
+    } catch {
+        Write-Host 'Environment readiness unavailable; patient reports remain accessible.' -ForegroundColor Yellow
+    }
+    Write-Host ''
+    try {
         $state = Get-PatientState
     } catch {
         Write-Host "ERROR reading local patient registry: $_" -ForegroundColor Red

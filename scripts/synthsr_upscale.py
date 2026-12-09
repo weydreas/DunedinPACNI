@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -32,9 +33,14 @@ ROOT = Path(__file__).resolve().parents[1]
 MRI = Path(os.environ.get("PACNI_MRI_ROOT", str(ROOT / "MRI"))).resolve()
 IMPORTS = ROOT / "work" / "imports"
 UPSCALED = ROOT / "work" / "upscaled"
-SYNTHSR_REF = "04ab5548f4609c2b44ca51b3f4bc319b585dafa7"
-SYNTHSR_MODEL_SHA256 = "a472f776e7b33b5ea6e10c801f55fee488f1477a208b3e6998dc1aec1d9c5f8b"
-SYNTHSR_IMAGE = os.getenv("PACNI_SYNTHSR_IMAGE", "biodata-synthsr:04ab5548")
+# Load alongside this script even when imported dynamically by the pipeline.
+_runtime_spec = importlib.util.spec_from_file_location(
+    "synthsr_runtime", Path(__file__).resolve().with_name("synthsr_runtime.py"))
+runtime = importlib.util.module_from_spec(_runtime_spec)
+_runtime_spec.loader.exec_module(runtime)
+SYNTHSR_REF = runtime.MODEL_REF
+SYNTHSR_MODEL_SHA256 = runtime.MODEL_SHA
+SYNTHSR_IMAGE = runtime.image_name()
 WARNING = (
     "WARNING: SYNTHETIC RESEARCH IMAGE. SynthSR predicts missing anatomy "
     "using a learned brain model; this is NOT a measured or diagnostically "
@@ -209,17 +215,17 @@ def upscale(study, input_fn=input, run_fn=None):
     if shutil.which("docker") is None and run_fn is None:
         raise UpscaleError("Docker Desktop/CLI is required for SynthSR")
     runner = run_fn or (lambda args: subprocess.run(args, check=True))
-    safe_print("Building a separate CPU SynthSR Docker image if needed.")
-    runner(["docker", "build", "-t", SYNTHSR_IMAGE, "-f",
-            str(ROOT / "docker" / "Dockerfile.synthsr"), str(ROOT)])
+    image_id, weights = runtime.prepare(ROOT, SYNTHSR_IMAGE)
     target_dir.mkdir(parents=True, exist_ok=True)
     # Do not copy the original source. Bind-mount it read-only instead.
     input_name = "/source.nii.gz" if p.name.lower().endswith(".nii.gz") else "/source.nii"
     runner([
-        "docker", "run", "--rm", "--network", "none",
+        "docker", "run", "--rm", "--pull", "never", "--network", "none",
         "--mount", "type=bind,source=" + str(p.resolve()) + ",target=" + input_name + ",readonly",
         "--mount", "type=bind,source=" + str(target_dir.resolve()) + ",target=/output",
-        SYNTHSR_IMAGE, "--i", input_name, "--o", "/output/T1_synthsr.nii.gz",
+        "--mount", "type=bind,source=" + str(weights) + ",target=" + runtime.MOUNT_MODEL + ",readonly",
+        image_id, "--model", runtime.MOUNT_MODEL,
+        "--i", input_name, "--o", "/output/T1_synthsr.nii.gz",
         "--cpu", "--threads", str(min(os.cpu_count() or 2, 8))
     ])
     info = nifti_info(output) if output.is_file() else None
@@ -238,7 +244,7 @@ def upscale(study, input_fn=input, run_fn=None):
         "schema_version": 1, "study": study.name, "method": "SynthSR",
         "model_ref": SYNTHSR_REF, "model_family": "SynthSR v2 January 2023",
         "model_sha256": SYNTHSR_MODEL_SHA256,
-        "docker_image": SYNTHSR_IMAGE, "synthetic": True,
+        "docker_image": SYNTHSR_IMAGE, "docker_image_id": image_id, "synthetic": True,
         "source_relative": p.relative_to(ROOT).as_posix(),
         "source_sha256": source_sha,
         "source_description": source["label"],

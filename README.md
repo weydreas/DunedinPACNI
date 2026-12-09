@@ -458,9 +458,9 @@ How to use on Windows:
 4. A separate CPU Docker image is built the first time. It pins the
    `neurolabusc/py_synthsr` source to commit
    `04ab5548f4609c2b44ca51b3f4bc319b585dafa7` and downloads the publicly
-   hosted SynthSR v2 model at build time, with its weights strictly pinned
+   hosted SynthSR v2 model separately into the local model store, with its weights strictly pinned
    to SHA-256 `a472f776e7b33b5ea6e10c801f55fee488f1477a208b3e6998dc1aec1d9c5f8b`.
-   A changed remote model fails the build instead of silently changing MRI
+   A changed remote model fails verification before runtime setup instead of silently changing MRI
    derivatives; `index.json` stores both code revision and weight digest.
    This environment does not alter
    `freesurfer/freesurfer:7.4.1` or require a FreeSurfer license for
@@ -596,6 +596,43 @@ linked roots, even for scans with the same date/name. It writes a separate
 local `results/patients/p_<UUID>/comparability.json`. This is not visual QC,
 scanner harmonization or proof of score comparability. Physical source IDs
 are preserved so different patient records cannot overwrite each other.
+
+### Persistent local SynthSR model store and startup readiness
+
+The Patients screen displays Docker Linux Engine, the local SynthSR image and
+the status of the pinned model weights. This check is independent of patient
+data. It never downloads anything or builds/pulls Docker images. A stopped
+Docker Engine is reported explicitly; existing reports remain accessible.
+
+The first startup after upgrading can automatically adopt the model already
+embedded in the previous `biodata-synthsr:04ab5548` image. It runs only local,
+network-disabled, no-pull checks, copies the single weight file into a temporary
+file, checks the pinned SHA-256, and atomically publishes the verified copy:
+
+    models/synthsr/a472f776e7b33b5ea6e10c801f55fee488f1477a208b3e6998dc1aec1d9c5f8b/synthsr_v20_230130.h5
+
+The old image is not changed or removed. Migration requires a **completed**
+local image and running Linux Engine; a partially downloaded build layer is not
+a verified model. The same migration is attempted during option 11 if needed.
+
+Once cached, the weights are kept independently of Docker's build cache.
+The models/ directory is excluded from Git and Docker build contexts.
+Keep it when backing up or updating the local application. Each inference
+checks the weights' SHA-256, verifies the image source revision, and runs an
+immutable local image ID with `--pull never --network none` and the model
+mounted read-only, explicitly passed with `--model /pacni-model.h5`.
+An existing compatible image is reused without invoking docker build.
+
+If the image disappears but verified host weights remain, an explicit
+option 11 run rebuilds only the runtime (`INCLUDE_MODEL=0`); installing
+runtime dependencies can still require internet. If neither source of weights
+exists, explicit option 11 setup downloads the pinned model outside Docker using curl (curl.exe on Windows), retains models.zip.part across interruptions, and resumes when the server supports ranges. If the server refuses ranges, it restarts the archive once. Only the exact model member is extracted and SHA-256 verified before runtime build. A failed runtime build does not lose the verified weights. Invalid
+or unreadable cache contents are not silently replaced or used. Startup
+readiness does not validate MRI quality, nor does it mean clinical validation.
+
+Manual status/migration (no download): `py -3 scripts/synthsr_runtime.py status`.
+Explicit runtime preparation (may download missing dependencies/weights):
+`py -3 scripts/synthsr_runtime.py prepare`.
 
 ### Resume interrupted FreeSurfer reconstruction (original and SynthSR, menu 3/12)
 

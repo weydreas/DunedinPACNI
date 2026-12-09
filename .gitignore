@@ -9,3 +9,6 @@ __pycache__/
 
 # Local converter executable downloaded by the user.
 /tools/
+
+# Persistent local model weights (never commit large model files).
+/models/
