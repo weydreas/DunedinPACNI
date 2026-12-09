@@ -74,6 +74,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Download and verify official model outside Docker in a fresh store
+        run: |
+          python -c "import sys, tempfile; from pathlib import Path; sys.path.insert(0, 'scripts'); import synthsr_runtime as r; d=tempfile.TemporaryDirectory(); root=Path(d.name); r.download_model(root); assert r.cache_state(root)=='VERIFIED'; d.cleanup()"
       - name: Build legacy-compatible CPU SynthSR image with pinned weights
         run: docker build --progress plain --build-arg INCLUDE_MODEL=1 -f docker/Dockerfile.synthsr -t biodata-synthsr:ci .
       - name: Adopt embedded legacy weights at startup without downloading again

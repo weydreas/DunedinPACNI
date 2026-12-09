@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +23,9 @@ MODEL_NAME = "synthsr_v20_230130.h5"
 LEGACY_MODEL = "/opt/py_synthsr/py_synthsr/models/" + MODEL_NAME
 MOUNT_MODEL = "/pacni-model.h5"
 DEFAULT_IMAGE = "biodata-synthsr:04ab5548"
+MODEL_URL = "https://osf.io/download/jqdcm/"
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_MODEL_BYTES = 256 * 1024 * 1024
 
 
 class RuntimeErrorLocal(RuntimeError):
@@ -168,6 +173,124 @@ def readiness(root=ROOT, adopt_local=False, tag=None):
             "SynthSR weights (SHA-256)": weights}
 
 
+@contextmanager
+def download_lock(path):
+    """Cross-process lock; the OS releases it even after an interrupted process."""
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise RuntimeErrorLocal("Invalid SynthSR download lock path")
+    with path.open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as e:
+                raise RuntimeErrorLocal("Another SynthSR download is running") from e
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                raise RuntimeErrorLocal("Another SynthSR download is running") from e
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def fetch_archive(part):
+    """Persist partial bytes across retries and application restarts."""
+    if part.is_symlink() or (part.exists() and not part.is_file()):
+        raise RuntimeErrorLocal("Invalid SynthSR partial archive path")
+    if part.exists() and part.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise RuntimeErrorLocal("SynthSR partial archive exceeds size limit; review it")
+    if zipfile.is_zipfile(part):
+        return
+    curl = shutil.which("curl.exe" if os.name == "nt" else "curl")
+    if not curl:
+        raise RuntimeErrorLocal("curl is required for first-time SynthSR model download")
+    reset = False
+    for attempt in range(3):
+        offset = part.stat().st_size if part.exists() else 0
+        print("Downloading SynthSR archive (attempt {}/3, retained {} bytes)"
+              .format(attempt + 1, offset), flush=True)
+        args = [curl, "-q", "--fail", "--location", "--proto", "=https",
+                "--proto-redir", "=https", "--connect-timeout", "20",
+                "--speed-limit", "1024", "--speed-time", "60",
+                "--max-filesize", str(MAX_ARCHIVE_BYTES),
+                "--output", str(part), "--write-out", "%{http_code}"]
+        if offset:
+            args += ["--continue-at", "-"]
+        result = subprocess.run(args + [MODEL_URL], stdout=subprocess.PIPE,
+                                text=True, errors="replace", check=False)
+        if part.exists() and part.stat().st_size > MAX_ARCHIVE_BYTES:
+            raise RuntimeErrorLocal("SynthSR download exceeds size limit; review partial archive")
+        if result.returncode == 0:
+            if zipfile.is_zipfile(part):
+                return
+            part.unlink(missing_ok=True)
+            raise RuntimeErrorLocal("Downloaded SynthSR archive is not a ZIP; retry setup")
+        if offset and not reset and (result.returncode in (33, 36)
+                                     or result.stdout.strip() == "416"):
+            # A server may refuse ranges. Restart once, never append a full
+            # response to an existing partial archive.
+            print("Server refused resume; restarting archive once.", flush=True)
+            part.unlink(missing_ok=True)
+            reset = True
+    raise RuntimeErrorLocal("SynthSR download interrupted; partial archive retained. Repeat option 11 to resume.")
+
+
+def download_model(root=ROOT):
+    """Fetch outside Docker, extract one pinned member, publish only verified bytes."""
+    state = cache_state(root)
+    if state == "VERIFIED":
+        return
+    if state != "MISSING":
+        raise RuntimeErrorLocal("Local SynthSR weights invalid/unreadable; preserve for review")
+    p = model_path(root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    part = p.parent / "models.zip.part"
+    with download_lock(p.parent / ".download.lock"):
+        state = cache_state(root)
+        if state == "VERIFIED":
+            return
+        if state != "MISSING":
+            raise RuntimeErrorLocal("Local SynthSR weights changed; preserve for review")
+        fetch_archive(part)
+        fd, name = tempfile.mkstemp(prefix=".download-", suffix=".tmp", dir=p.parent)
+        os.close(fd)
+        tmp = Path(name)
+        try:
+            try:
+                with zipfile.ZipFile(part) as archive:
+                    members = [m for m in archive.infolist()
+                               if not m.is_dir() and m.filename.rsplit("/", 1)[-1] == MODEL_NAME]
+                    if len(members) != 1 or not 0 < members[0].file_size <= MAX_MODEL_BYTES:
+                        raise RuntimeErrorLocal("Unexpected SynthSR model archive contents")
+                    with archive.open(members[0]) as source, tmp.open("wb") as target:
+                        shutil.copyfileobj(source, target, 1024 * 1024)
+                if digest(tmp) != MODEL_SHA:
+                    raise RuntimeErrorLocal("Downloaded SynthSR weights failed SHA-256 verification")
+            except (zipfile.BadZipFile, RuntimeErrorLocal, RuntimeError, NotImplementedError) as e:
+                # A completed but invalid archive cannot be resumed safely.
+                part.unlink(missing_ok=True)
+                raise RuntimeErrorLocal("Rejected SynthSR archive: " + str(e)) from e
+            state = cache_state(root)
+            if state == "MISSING":
+                os.replace(tmp, p)
+            elif state != "VERIFIED":
+                raise RuntimeErrorLocal("Local model cache changed during download; preserved")
+            part.unlink(missing_ok=True)
+        finally:
+            tmp.unlink(missing_ok=True)
+    print("Downloaded SynthSR weights verified (SHA-256).", flush=True)
+
+
 def prepare(root=ROOT, tag=None):
     """Only explicit inference/setup may build/download; reuse local weights."""
     tag = tag or image_name()
@@ -182,21 +305,19 @@ def prepare(root=ROOT, tag=None):
         if state == "MISSING" and adopt(image, root):
             state = "VERIFIED"
             print("Adopted existing SynthSR weights into local model store.", flush=True)
-    if image is None or state == "MISSING":
-        # A local verified cache permits rebuilding dependencies WITHOUT
-        # downloading weights; an absent cache permits first-time model setup.
-        print("Building SynthSR runtime" + (" using local weights." if state == "VERIFIED"
-              else " and downloading pinned weights for first-time setup."), flush=True)
-        subprocess.run(["docker", "build", "--build-arg",
-                        "INCLUDE_MODEL=" + ("0" if state == "VERIFIED" else "1"),
+    if state == "MISSING":
+        download_model(root)
+    if cache_state(root) != "VERIFIED":
+        raise RuntimeErrorLocal("SynthSR weight verification failed before runtime setup")
+    if image is None:
+        print("Building SynthSR runtime using verified local weights.", flush=True)
+        subprocess.run(["docker", "build", "--build-arg", "INCLUDE_MODEL=0",
                         "-t", tag, "-f", str(root / "docker" / "Dockerfile.synthsr"),
                         str(root)], check=True)
         image = local_image(tag)
         if image is None:
             raise RuntimeErrorLocal("SynthSR image not found after build")
         verify_runtime(image)
-        if state == "MISSING" and not adopt(image, root):
-            raise RuntimeErrorLocal("Built image has no verified SynthSR weights")
     if cache_state(root) != "VERIFIED":
         raise RuntimeErrorLocal("SynthSR weight verification failed")
     print("Using verified local SynthSR weights; inference is offline.", flush=True)

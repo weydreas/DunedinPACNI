@@ -458,9 +458,9 @@ How to use on Windows:
 4. A separate CPU Docker image is built the first time. It pins the
    `neurolabusc/py_synthsr` source to commit
    `04ab5548f4609c2b44ca51b3f4bc319b585dafa7` and downloads the publicly
-   hosted SynthSR v2 model at build time, with its weights strictly pinned
+   hosted SynthSR v2 model separately into the local model store, with its weights strictly pinned
    to SHA-256 `a472f776e7b33b5ea6e10c801f55fee488f1477a208b3e6998dc1aec1d9c5f8b`.
-   A changed remote model fails the build instead of silently changing MRI
+   A changed remote model fails verification before runtime setup instead of silently changing MRI
    derivatives; `index.json` stores both code revision and weight digest.
    This environment does not alter
    `freesurfer/freesurfer:7.4.1` or require a FreeSurfer license for
@@ -626,7 +626,7 @@ An existing compatible image is reused without invoking docker build.
 If the image disappears but verified host weights remain, an explicit
 option 11 run rebuilds only the runtime (`INCLUDE_MODEL=0`); installing
 runtime dependencies can still require internet. If neither source of weights
-exists, explicit option 11 setup downloads the pinned model once. Invalid
+exists, explicit option 11 setup downloads the pinned model outside Docker using curl (curl.exe on Windows), retains models.zip.part across interruptions, and resumes when the server supports ranges. If the server refuses ranges, it restarts the archive once. Only the exact model member is extracted and SHA-256 verified before runtime build. A failed runtime build does not lose the verified weights. Invalid
 or unreadable cache contents are not silently replaced or used. Startup
 readiness does not validate MRI quality, nor does it mean clinical validation.
 

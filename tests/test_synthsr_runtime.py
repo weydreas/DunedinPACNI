@@ -4,6 +4,7 @@ import importlib.util
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -108,18 +109,103 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("INCLUDE_MODEL=0", args)
         self.assertEqual(self.path.read_bytes(), WEIGHTS)
 
-    def test_new_install_builds_with_model_then_adopts(self):
-        def adopt(_image, _root):
+    def test_new_install_downloads_before_runtime_only_build(self):
+        def download(_root):
             self.store()
-            return True
+        def build(args, **kw):
+            self.assertEqual(self.path.read_bytes(), WEIGHTS)
+            self.assertIn("INCLUDE_MODEL=0", args)
         with mock.patch.object(rt, "engine", return_value="RUNNING (Linux 29.7.2)"), \
              mock.patch.object(rt, "local_image", side_effect=[None, IMAGE]), \
              mock.patch.object(rt, "verify_runtime"), \
-             mock.patch.object(rt, "adopt", side_effect=adopt) as migration, \
-             mock.patch.object(rt.subprocess, "run") as run:
+             mock.patch.object(rt, "adopt") as migration, \
+             mock.patch.object(rt, "download_model", side_effect=download) as fetch, \
+             mock.patch.object(rt.subprocess, "run", side_effect=build) as run:
             self.assertEqual(rt.prepare(self.root), (IMAGE, self.path.resolve()))
-        self.assertIn("INCLUDE_MODEL=1", run.call_args.args[0])
-        migration.assert_called_once_with(IMAGE, self.root)
+        fetch.assert_called_once_with(self.root)
+        migration.assert_not_called()
+        run.assert_called_once()
+
+    def test_failed_download_never_builds_runtime(self):
+        with mock.patch.object(rt, "engine", return_value="RUNNING (Linux 29.7.2)"), \
+             mock.patch.object(rt, "local_image", return_value=None), \
+             mock.patch.object(rt, "download_model", side_effect=rt.RuntimeErrorLocal("interrupted")), \
+             mock.patch.object(rt.subprocess, "run") as run:
+            with self.assertRaisesRegex(rt.RuntimeErrorLocal, "interrupted"):
+                rt.prepare(self.root)
+        run.assert_not_called()
+
+    def archive(self, path, data=WEIGHTS):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("nested/" + rt.MODEL_NAME, data)
+
+    def test_download_extracts_and_verifies_only_expected_member(self):
+        def fetch(part):
+            self.archive(part)
+        with mock.patch.object(rt, "fetch_archive", side_effect=fetch) as mocked:
+            rt.download_model(self.root)
+            rt.download_model(self.root)
+        mocked.assert_called_once()
+        self.assertEqual(self.path.read_bytes(), WEIGHTS)
+        self.assertFalse((self.path.parent / "models.zip.part").exists())
+
+    def test_bad_download_never_publishes_weights(self):
+        with mock.patch.object(rt, "fetch_archive", side_effect=lambda p: self.archive(p, b"wrong")):
+            with self.assertRaisesRegex(rt.RuntimeErrorLocal, "SHA-256"):
+                rt.download_model(self.root)
+        self.assertFalse(self.path.exists())
+        self.assertFalse((self.path.parent / "models.zip.part").exists())
+
+    def test_interrupted_download_resumes_without_losing_partial_bytes(self):
+        part = self.path.parent / "models.zip.part"
+        part.parent.mkdir(parents=True)
+        calls = []
+        def curl(args, **kw):
+            calls.append(args)
+            if len(calls) == 1:
+                self.assertNotIn("--continue-at", args)
+                part.write_bytes(b"partial")
+                return subprocess.CompletedProcess(args, 18, stdout="200")
+            self.assertIn("--continue-at", args)
+            self.assertEqual(part.read_bytes(), b"partial")
+            self.archive(part)
+            return subprocess.CompletedProcess(args, 0, stdout="206")
+        with mock.patch.object(rt.shutil, "which", return_value="curl"), \
+             mock.patch.object(rt.subprocess, "run", side_effect=curl):
+            rt.fetch_archive(part)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(zipfile.is_zipfile(part))
+
+    def test_resume_rejected_restarts_once(self):
+        part = self.path.parent / "models.zip.part"
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"partial")
+        calls = []
+        def curl(args, **kw):
+            calls.append(args)
+            if len(calls) == 1:
+                self.assertIn("--continue-at", args)
+                return subprocess.CompletedProcess(args, 33, stdout="200")
+            self.assertNotIn("--continue-at", args)
+            self.assertFalse(part.exists())
+            self.archive(part)
+            return subprocess.CompletedProcess(args, 0, stdout="200")
+        with mock.patch.object(rt.shutil, "which", return_value="curl"), \
+             mock.patch.object(rt.subprocess, "run", side_effect=curl):
+            rt.fetch_archive(part)
+        self.assertEqual(len(calls), 2)
+
+    def test_all_retries_fail_partial_survives_for_next_start(self):
+        part = self.path.parent / "models.zip.part"
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"partial")
+        with mock.patch.object(rt.shutil, "which", return_value="curl"), \
+             mock.patch.object(rt.subprocess, "run", return_value=subprocess.CompletedProcess([], 18, stdout="206")) as run:
+            with self.assertRaisesRegex(rt.RuntimeErrorLocal, "partial archive retained"):
+                rt.fetch_archive(part)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(part.read_bytes(), b"partial")
 
     def test_bad_cache_is_preserved_and_refuses_inference(self):
         self.store(b"bad")
