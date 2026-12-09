@@ -77,8 +77,10 @@ class SynthSRTests(unittest.TestCase):
                 out = sr.storage(self.study) / sr.file_hash(
                     sr.candidates(self.study)[0]["path"])[:16] / "T1_synthsr.nii.gz"
                 out.write_bytes(nifti((200, 200, 160), (1, 1, 1)))
-        sr.upscale(self.study, input_fn=lambda question: next(responses),
-                   run_fn=fake_run)
+        weights = self.root / "models" / "test.h5"
+        with mock.patch.object(sr.runtime, "prepare", return_value=("sha256:" + "a"*64, weights)):
+            sr.upscale(self.study, input_fn=lambda question: next(responses),
+                       run_fn=fake_run)
         return commands
 
     def test_tiny_localizer_and_tof_not_upscaled(self):
@@ -104,6 +106,14 @@ class SynthSRTests(unittest.TestCase):
         self.assertTrue(index["output_path"].is_file())
         self.assertIn("--network", commands[-1])
         self.assertIn("none", commands[-1])
+        self.assertIn("--model", commands[-1])
+        self.assertEqual(commands[-1][commands[-1].index("--model") + 1], sr.runtime.MOUNT_MODEL)
+        self.assertIn("sha256:" + "a"*64, commands[-1])
+        self.assertIn("--pull", commands[-1])
+        self.assertIn("never", commands[-1])
+        self.assertTrue(any("target=/pacni-model.h5,readonly" in x for x in commands[-1]))
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(index["docker_image_id"], "sha256:" + "a"*64)
         self.assertTrue(any("readonly" in token for token in commands[-1]))
         self.assertEqual(len(pipeline.studies()), 1)
         self.assertEqual(
