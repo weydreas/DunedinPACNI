@@ -66,20 +66,32 @@ jobs:
 
   synthsr-container:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    env:
+      PACNI_SYNTHSR_IMAGE: biodata-synthsr:ci
     steps:
       - uses: actions/checkout@v4
-      - name: Build isolated CPU SynthSR image and download the pinned research model
-        run: docker build --progress plain -f docker/Dockerfile.synthsr -t biodata-synthsr:ci .
-      - name: Verify model and command line without patient data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build legacy-compatible CPU SynthSR image with pinned weights
+        run: docker build --progress plain --build-arg INCLUDE_MODEL=1 -f docker/Dockerfile.synthsr -t biodata-synthsr:ci .
+      - name: Adopt embedded legacy weights at startup without downloading again
         run: |
-          docker run --rm --network none biodata-synthsr:ci --help
-          docker run --rm --network none --entrypoint python biodata-synthsr:ci -c "from pathlib import Path; import tensorflow as tf; p=Path('/opt/py_synthsr/py_synthsr/models/synthsr_v20_230130.h5'); assert p.is_file() and p.stat().st_size > 1000000; print('SynthSR model ready; TensorFlow:', tf.__version__)"
-      - name: Print SHA-256 of the external SynthSR v2 model for provenance pinning
-        run: docker run --rm --network none --entrypoint sha256sum biodata-synthsr:ci /opt/py_synthsr/py_synthsr/models/synthsr_v20_230130.h5
-      - name: Run actual CPU SynthSR inference on a generated nonclinical phantom
+          before=$(docker image inspect --format '{{.Id}}' biodata-synthsr:ci)
+          python scripts/synthsr_runtime.py status
+          python -c "import sys; sys.path.insert(0, 'scripts'); import synthsr_runtime as r; assert r.cache_state() == 'VERIFIED'; print('Adopted SHA-256:', r.digest(r.model_path()))"
+          python scripts/synthsr_runtime.py prepare
+          test "$before" = "$(docker image inspect --format '{{.Id}}' biodata-synthsr:ci)"
+      - name: Restore runtime using only the verified host model cache
+        run: |
+          PACNI_SYNTHSR_IMAGE=biodata-synthsr:ci-runtime python scripts/synthsr_runtime.py prepare
+          docker run --rm --pull never --network none --entrypoint sh biodata-synthsr:ci-runtime -c 'test ! -e /opt/py_synthsr/py_synthsr/models/synthsr_v20_230130.h5'
+          docker run --rm --pull never --network none biodata-synthsr:ci-runtime --help
+      - name: Run actual offline CPU SynthSR inference with mounted weights
         run: |
           mkdir -p "$RUNNER_TEMP/synthsr-smoke"
-          docker run --rm --network none --mount "type=bind,source=$RUNNER_TEMP/synthsr-smoke,target=/data" --entrypoint python biodata-synthsr:ci -c "import nibabel as nib, numpy as np; x,y,z=np.ogrid[:192,:192,:192]; r=((x-96)**2+(y-96)**2+(z-96)**2)**0.5; a=np.where(r<75, 150-r, 0).astype('float32'); nib.save(nib.Nifti1Image(a,np.eye(4)), '/data/input.nii.gz')"
-          docker run --rm --network none --mount "type=bind,source=$RUNNER_TEMP/synthsr-smoke,target=/data" biodata-synthsr:ci --i /data/input.nii.gz --o /data/output.nii.gz --disable_flipping --cpu --threads 2
-          docker run --rm --network none --mount "type=bind,source=$RUNNER_TEMP/synthsr-smoke,target=/data,readonly" --entrypoint python biodata-synthsr:ci -c "import nibabel as nib, numpy as np; img=nib.load('/data/output.nii.gz'); assert img.ndim == 3; assert all(.9 < p < 1.1 for p in img.header.get_zooms()[:3]); assert np.isfinite(img.dataobj).all(); print('Actual SynthSR CPU inference completed on nonclinical generated phantom:', img.shape)"
+          weights=$(python -c "import sys; sys.path.insert(0, 'scripts'); import synthsr_runtime as r; print(r.model_path())")
+          docker run --rm --pull never --network none --mount "type=bind,source=$RUNNER_TEMP/synthsr-smoke,target=/data" --entrypoint python biodata-synthsr:ci-runtime -c "import nibabel as nib, numpy as np; x,y,z=np.ogrid[:192,:192,:192]; r=((x-96)**2+(y-96)**2+(z-96)**2)**0.5; a=np.where(r<75, 150-r, 0).astype('float32'); nib.save(nib.Nifti1Image(a,np.eye(4)), '/data/input.nii.gz')"
+          docker run --rm --pull never --network none --mount "type=bind,source=$RUNNER_TEMP/synthsr-smoke,target=/data" --mount "type=bind,source=$weights,target=/pacni-model.h5,readonly" biodata-synthsr:ci-runtime --model /pacni-model.h5 --i /data/input.nii.gz --o /data/output.nii.gz --disable_flipping --cpu --threads 2
+          docker run --rm --pull never --network none --mount "type=bind,source=$RUNNER_TEMP/synthsr-smoke,target=/data,readonly" --entrypoint python biodata-synthsr:ci-runtime -c "import nibabel as nib, numpy as np; img=nib.load('/data/output.nii.gz'); assert img.ndim == 3; assert all(.9 < p < 1.1 for p in img.header.get_zooms()[:3]); assert np.isfinite(img.dataobj).all(); print('Offline SynthSR inference with verified cached weights:', img.shape)"
