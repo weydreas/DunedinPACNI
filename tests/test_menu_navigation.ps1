@@ -13,6 +13,9 @@ function global:py {
     $scriptName = [System.IO.Path]::GetFileName([string]$tokens[1])
     $command = [string]$tokens[2]
     $global:LASTEXITCODE = 0
+    if ($scriptName -eq 'synthsr_runtime.py' -and $command -eq 'status') {
+        return @('Local environment readiness (no downloads)', 'Docker Linux Engine RUNNING', 'SynthSR image PRESENT', 'SynthSR weights (SHA-256) VERIFIED')
+    }
     if ($scriptName -eq 'patient_cli.py') {
         if ($command -eq 'menu') {
             $data = @{
@@ -71,6 +74,10 @@ function Test-MenuCase {
     $display = (& $launcher 6>&1 | Out-String)
     if ($global:MenuTestIndex -ne $Inputs.Count) {
         throw ('Menu stopped too early: ' + $global:MenuTestIndex + ' of ' + $Inputs.Count)
+    }
+    if ($display -notmatch 'Local environment readiness' -or
+        $display -notmatch 'SynthSR weights \(SHA-256\) VERIFIED') {
+        throw 'Startup readiness table is missing'
     }
     if ($display -notmatch 'DunedinPACNI - Patients' -or
         $display -notmatch 'Patient: TEST ALPHA' -or
