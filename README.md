@@ -665,3 +665,46 @@ Neither synthesized nor recon-all outputs replace original diagnostic MRI.
 
 Official FreeSurfer interrupted-reconstruction guidance:
 https://freesurfer.net/fswiki/UserContributions/FAQ
+
+
+### Live FreeSurfer progress and timing history
+
+Native and SynthSR recon-all runs now print an approximate total progress bar,
+four stage-group bars, elapsed time, last stage, estimated remaining time and
+local-time ETA every 30 seconds. The raw Docker output is preserved. The monitor
+does not change FreeSurfer arguments, restart containers or affect recovery.
+
+The monitor automatically discovers successful status logs in
+`work/freesurfer/pacni_*/scripts/recon-all-status.log`
+and stores anonymous relative timing records under `work/progress-history/`
+(already excluded by work/ in Git and Docker). No raw logs, patient names,
+MRI paths or absolute scan/run dates are copied into this history. A successful
+finish line and recon-all.done are required. Repeated, multi-start, unknown,
+incomplete or inconsistent logs are excluded from training when detected.
+The content-addressed timing records persist even if old raw logs are archived.
+Identical timing records are deduplicated.
+
+Estimates use the median of matching historical stage timings, preferably
+from the same FreeSurfer build stamp. Within the current stage the estimate
+advances only within its historical interval, never by blindly counting log
+lines; simultaneous hemisphere markers are not summed. 100% requires a
+successful finish marker and recon-all.done. If history is absent, incompatible
+or the stage is unknown, no percentage or ETA is fabricated. A stage overrun
+is flagged; its remaining time is uncertain. Stage groups are UI groupings,
+not exact FreeSurfer autorecon boundaries. The ETA covers recon-all only,
+not structural QC, visual QC, Docker setup or the R scoring step. Differences
+in CPU resources, serial recovery, source contrast and parallel scheduling can
+change runtime substantially. Reference counts and version matching are shown.
+No clinical interpretation is made.
+
+To monitor an already-running reconstruction from a separate PowerShell
+window in the updated checkout (no restart, no changes to the subject):
+
+    py -3 scripts/freesurfer_progress.py
+
+If there is more than one IsRunning candidate (or none), specify its existing
+reconstruction directory ID with --subject. A marker may be stale and is not
+proof that a container is alive. Add --once for a single snapshot or
+--interval 15 for a different refresh cadence. Ctrl+C in the observer window
+stops only that observer. The integrated observer is optional and its failure
+cannot stop the reconstruction.

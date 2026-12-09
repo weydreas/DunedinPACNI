@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from contextlib import nullcontext
 
 ROOT = Path(__file__).resolve().parents[1]
 MRI = Path(os.environ.get("PACNI_MRI_ROOT", str(ROOT / "MRI"))).resolve()
@@ -43,6 +44,19 @@ def recon_resumer():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def reconstruction_progress(folder):
+    """Optional observer: never block processing if monitor cannot be imported."""
+    try:
+        path = Path(__file__).resolve().with_name("freesurfer_progress.py")
+        spec = importlib.util.spec_from_file_location("freesurfer_progress", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.track(folder, SUBJECTS)
+    except Exception as error:
+        print("Progress monitor unavailable (" + type(error).__name__ + "); processing continues.")
+        return nullcontext()
 
 
 def synth_index(study):
@@ -376,7 +390,8 @@ def reconstruct(study, variant="original"):
                 print("Recovery mode: serial FreeSurfer, one OpenMP thread.")
             else:
                 args.extend(["-parallel", "-openmp", str(min(os.cpu_count() or 2, 8))])
-            sh(args)
+            with reconstruction_progress(folder):
+                sh(args)
             if not completed(study, variant):
                 raise PipelineError("FreeSurfer did not create recon-all.done; inspect recon-all.log")
     except resume.ResumeError as error:
@@ -578,7 +593,9 @@ def report_study(study, variant="original"):
 def score(study, variant="original"):
     image = active_input(study, variant)
     provenance(study, image, variant)
+    print("Structural QC: running", flush=True)
     report = quality_gate(study, variant)
+    print("Structural QC: passed (visual QC separate). DunedinPACNI: running", flush=True)
     check_docker()
     out = RESULTS / subject_id(study, variant)
     (out / "sublist.csv").write_text("ID\n" + subject_id(study, variant) + "\n", encoding="utf-8")
