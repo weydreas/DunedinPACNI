@@ -268,7 +268,7 @@ while ($true) {
     Write-Host "Project: $Root"
     Write-Host ''
     try {
-        $readinessArgs = @($Prefix) + @(Join-Path $Root 'scripts\synthsr_runtime.py', 'status')
+        $readinessArgs = @($Prefix) + @((Join-Path $Root 'scripts\synthsr_runtime.py'), 'status')
         & $Python @readinessArgs | ForEach-Object { Write-Host $_ }
         if ($LASTEXITCODE -ne 0) { Write-Host 'Environment readiness unavailable.' -ForegroundColor Yellow }
     } catch {
