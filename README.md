@@ -735,3 +735,20 @@ completed reconstruction. Older derivatives whose full metadata was lost
 before this upgrade are visible through saved results but not silently
 reactivated. Do not edit manifests or run multiple launcher operations
 against the same study concurrently. Local data remains excluded from Git.
+
+
+### Compact console output
+
+FreeSurfer, SynthSR inference and PACNI Docker commands default to compact
+output. Both subprocess output streams are retained in a unique local log
+under work/command-logs/ (ignored by Git and excluded from Docker builds).
+FreeSurfer also keeps its own recon-all.log and status log. On failure the
+launcher prints the last diagnostic lines and full log location. If the
+command log cannot be opened, full console output is used rather than
+losing diagnostics. Commands are never retried just because logging failed.
+Interactive terminals supporting VT escape sequences redraw the progress
+screen; other terminals and redirected streams print periodic plain
+snapshots. Set PACNI_VERBOSE=1 before starting the launcher to restore
+full console output (no screen clearing). First-time dependency and model
+setup may still display necessary installation/download messages. No
+percentage is invented for SynthSR inference or R scoring.

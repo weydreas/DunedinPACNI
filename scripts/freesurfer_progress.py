@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -358,6 +359,14 @@ def poll(folder, subjects, history, records, refresh_history=True, output=None):
         return None
 
 
+def console_output():
+    path = Path(__file__).resolve().with_name("console_output.py")
+    spec = importlib.util.spec_from_file_location("console_output", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def emit(message):
     try:
         print(message, file=sys.stderr, flush=True)
@@ -374,14 +383,23 @@ def track(folder, subjects, interval=30):
     def observer():
         records = []
         tick = 0
-        while not stop.is_set():
-            # Re-scan on startup, while history is absent, and every five minutes.
-            status = poll(folder, subjects, history, records,
-                          refresh_history=not records or tick % max(1, 300 // interval) == 0)
-            if status and status["success"]:
-                return
-            tick += 1
-            stop.wait(interval)
+        frame = None
+        try:
+            frame = console_output().ConsoleFrame()
+        except Exception:
+            pass
+        try:
+            while not stop.is_set():
+                status = poll(folder, subjects, history, records,
+                              refresh_history=not records or tick % max(1, 300 // interval) == 0,
+                              output=frame.show if frame else emit)
+                if status and status["success"]:
+                    return
+                tick += 1
+                stop.wait(interval)
+        finally:
+            if frame:
+                frame.close()
 
     thread = threading.Thread(target=observer, name="freesurfer-progress", daemon=True)
     started = False
@@ -435,20 +453,24 @@ def main():
         records = []
         stop = threading.Event()
         tick = 0
-        while True:
-            status = poll(folder, subjects, history, records,
-                          refresh_history=not records or tick % max(1, 300 // args.interval) == 0,
-                          output=lambda message: print(message, flush=True))
-            tick += 1
-            if status and status["success"]:
-                try:
-                    save_sample(history, sample(status))
-                except OSError as error:
-                    emit("Progress history not saved (" + error_details(error) + ").")
-                break
-            if args.once or (status and status["failed"]):
-                break
-            stop.wait(args.interval)
+        frame = console_output().ConsoleFrame(sys.stdout)
+        try:
+            while True:
+                status = poll(folder, subjects, history, records,
+                              refresh_history=not records or tick % max(1, 300 // args.interval) == 0,
+                              output=frame.show)
+                tick += 1
+                if status and status["success"]:
+                    try:
+                        save_sample(history, sample(status))
+                    except OSError as error:
+                        emit("Progress history not saved (" + error_details(error) + ").")
+                    break
+                if args.once or (status and status["failed"]):
+                    break
+                stop.wait(args.interval)
+        finally:
+            frame.close()
     except KeyboardInterrupt:
         print("Observer stopped. Reconstruction is unaffected.")
     except (OSError, ValueError) as error:

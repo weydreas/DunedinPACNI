@@ -168,9 +168,23 @@ def signature(study, image):
     return hashlib.sha256(json.dumps(entries).encode("utf-8")).hexdigest()
 
 
+def console_output():
+    path = Path(__file__).resolve().with_name("console_output.py")
+    spec = importlib.util.spec_from_file_location("console_output", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def sh(args):
-    print("+", " ".join(str(a) for a in args), flush=True)
-    subprocess.run(args, check=True)
+    console = console_output()
+    label = ("FreeSurfer" if "recon-all" in args else
+             "DunedinPACNI" if "Rscript" in args else
+             "Docker-build")
+    try:
+        console.run_logged(args, SUBJECTS.parent / "command-logs", label)
+    except console.LoggedCommandError as error:
+        raise PipelineError(str(error)) from error
 
 
 def check_docker():
@@ -431,7 +445,10 @@ def quality_gate(study, variant="original"):
     out = RESULTS / subject_id(study, variant)
     out.mkdir(parents=True, exist_ok=True)
     (out / "qc.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(json.dumps(report, indent=2))
+    if console_output().verbose() or report["structural_qc"] != "pass":
+        print(json.dumps(report, indent=2))
+    else:
+        print("Structural QC: PASS. Full details:", out / "qc.json", flush=True)
     if report["structural_qc"] != "pass":
         raise PipelineError("Incomplete or invalid FreeSurfer stats; scoring blocked")
     return report
@@ -702,6 +719,7 @@ def score(study, variant="original", force_no_gwr=False):
                     atomic_bytes(legacy / "run.json", old_meta.read_bytes())
         atomic_bytes(out / "pacni.csv", (run_dir / "pacni.csv").read_bytes())
         write_json(out / "run.json", dict(record, history_run=run_dir.name))
+    print("DunedinPACNI:", format(record["pacni"], ".7f"), flush=True)
     print("PACNI result:", run_dir / "pacni.csv")
     if variant == "synthsr":
         print("SYNTHETIC RESEARCH OUTPUT — anatomy and contrast are AI-generated; no GWR used.")

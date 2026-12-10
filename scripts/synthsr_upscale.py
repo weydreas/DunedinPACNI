@@ -305,7 +305,14 @@ def upscale(study, input_fn=input, run_fn=None):
         )
     if shutil.which("docker") is None and run_fn is None:
         raise UpscaleError("Docker Desktop/CLI is required for SynthSR")
-    runner = run_fn or (lambda args: subprocess.run(args, check=True))
+    if run_fn is None:
+        spec = importlib.util.spec_from_file_location(
+            "console_output", Path(__file__).resolve().with_name("console_output.py"))
+        console = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(console)
+        runner = lambda args: console.run_logged(args, ROOT / "work" / "command-logs", "SynthSR")
+    else:
+        runner = run_fn
     image_id, weights = runtime.prepare(ROOT, SYNTHSR_IMAGE)
     target_dir.mkdir(parents=True, exist_ok=True)
     # Do not copy the original source. Bind-mount it read-only instead.
