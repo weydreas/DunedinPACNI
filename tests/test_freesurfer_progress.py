@@ -128,6 +128,27 @@ class ProgressTests(unittest.TestCase):
             progress.select_subject(self.subjects, "../pacni_other")
         self.assertEqual(progress.select_subject(self.subjects, folder.name), folder)
 
+    def test_poll_retries_after_transient_read_and_history_error(self):
+        folder = self.log()
+        ref = progress.sample(progress.read_status(folder))
+        current = progress.read_status(self.log("pacni_current", STAGES[:4], False, False))
+        records, messages = [ref], []
+        with mock.patch.object(progress, "collect", side_effect=[OSError(13, "Access denied"), []]), \
+             mock.patch.object(progress, "read_status", side_effect=[OSError(13, "Access denied"), current]):
+            self.assertIsNone(progress.poll(folder, self.subjects, self.history, records, output=messages.append))
+            self.assertEqual(progress.poll(folder, self.subjects, self.history, records, output=messages.append), current)
+        self.assertEqual(records, [ref])
+        self.assertTrue(any("errno=13" in m and "will retry" in m for m in messages))
+        self.assertTrue(any("FreeSurfer total" in m for m in messages))
+
+    def test_cache_write_failure_keeps_reference_in_memory(self):
+        self.log()
+        with mock.patch.object(progress, "save_sample", side_effect=OSError(13, "Access denied")), \
+             mock.patch.object(progress, "emit"):
+            records = progress.collect(self.subjects, self.history)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["total"], 900)
+
     def test_observer_failure_never_blocks_or_hides_recon_exception(self):
         folder = self.log()
         with mock.patch.object(progress, "collect", side_effect=OSError("bad cache")), \
