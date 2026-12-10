@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -157,8 +158,16 @@ def sample(status):
 def subjects_in(root):
     if not root.is_dir():
         return []
-    return [p for p in sorted(root.iterdir()) if p.is_dir() and not p.is_symlink()
-            and p.resolve().parent == root.resolve() and p.name.startswith("pacni_")]
+    folders = []
+    for path in sorted(root.iterdir()):
+        if not path.name.startswith("pacni_"):
+            continue
+        try:
+            if path.is_dir() and not path.is_symlink() and path.resolve().parent == root.resolve():
+                folders.append(path)
+        except OSError as error:
+            emit("Skipping unreadable subject directory (" + error_details(error) + ").")
+    return folders
 
 
 def save_sample(history, record):
@@ -184,12 +193,21 @@ def save_sample(history, record):
 
 def collect(subjects, history):
     """Import successful logs automatically, then load existing anonymous samples."""
-    for folder in subjects_in(subjects):
-        try:
-            save_sample(history, sample(read_status(folder)))
-        except (OSError, ValueError):
-            continue
     records = []
+    try:
+        folders = subjects_in(subjects)
+    except OSError as error:
+        emit("History discovery unavailable (" + error_details(error) + "); will retry.")
+        folders = []
+    for folder in folders:
+        try:
+            record = sample(read_status(folder))
+            if record and record not in records:
+                records.append(record)
+            save_sample(history, record)
+        except (OSError, ValueError) as error:
+            emit("History import skipped (" + error_details(error) + "); will retry.")
+    # Use valid in-memory samples even when the cache directory is unwritable.
     if history.is_dir() and not history.is_symlink():
         for path in sorted(history.glob("*.json")):
             try:
@@ -198,7 +216,8 @@ def collect(subjects, history):
                 canonical = json.dumps(record, sort_keys=True, separators=(",", ":"))
                 if (path.stem == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
                         and valid_sample(record)):
-                    records.append(record)
+                    if record not in records:
+                        records.append(record)
             except (OSError, ValueError, TypeError):
                 continue
     return records
@@ -305,6 +324,49 @@ def render(status, records, now=None):
     return "\n".join(lines)
 
 
+def error_details(error):
+    # Avoid filenames (which can include patient information); OS codes
+    # distinguish sharing violations, missing files and permission errors.
+    values = [type(error).__name__]
+    for key in ("errno", "winerror"):
+        value = getattr(error, key, None)
+        if value is not None:
+            values.append(key + "=" + str(value))
+    message = getattr(error, "strerror", None)
+    if message:
+        values.append(str(message))
+    return ", ".join(values)
+
+
+def poll(folder, subjects, history, records, refresh_history=True, output=None):
+    """One recoverable observation. Preserve references across transient I/O errors."""
+    output = output or emit
+    if refresh_history:
+        try:
+            for record in collect(subjects, history):
+                if record not in records:
+                    records.append(record)
+        except Exception as error:
+            output("Progress history temporarily unavailable (" + error_details(error)
+                   + "); will retry. Processing continues.")
+    try:
+        status = read_status(folder)
+        output(render(status, records))
+        return status
+    except Exception as error:
+        output("Progress log temporarily unavailable (" + error_details(error)
+               + "); will retry. Processing continues.")
+        return None
+
+
+def console_output():
+    path = Path(__file__).resolve().with_name("console_output.py")
+    spec = importlib.util.spec_from_file_location("console_output", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def emit(message):
     try:
         print(message, file=sys.stderr, flush=True)
@@ -319,16 +381,25 @@ def track(folder, subjects, interval=30):
     history = subjects.parent / "progress-history"
 
     def observer():
+        records = []
+        tick = 0
+        frame = None
         try:
-            records = collect(subjects, history)
+            frame = console_output().ConsoleFrame()
+        except Exception:
+            pass
+        try:
             while not stop.is_set():
-                status = read_status(folder)
-                emit(render(status, records))
+                status = poll(folder, subjects, history, records,
+                              refresh_history=not records or tick % max(1, 300 // interval) == 0,
+                              output=frame.show if frame else emit)
                 if status and status["success"]:
                     return
+                tick += 1
                 stop.wait(interval)
-        except Exception as error:
-            emit("Progress monitor unavailable (" + type(error).__name__ + "); processing continues.")
+        finally:
+            if frame:
+                frame.close()
 
     thread = threading.Thread(target=observer, name="freesurfer-progress", daemon=True)
     started = False
@@ -379,17 +450,27 @@ def main():
     history = subjects.parent / "progress-history"
     try:
         folder = select_subject(subjects, args.subject)
-        records = collect(subjects, history)
+        records = []
         stop = threading.Event()
-        while True:
-            status = read_status(folder)
-            print(render(status, records), flush=True)
-            if status and status["success"]:
-                save_sample(history, sample(status))
-                break
-            if args.once or (status and status["failed"]):
-                break
-            stop.wait(args.interval)
+        tick = 0
+        frame = console_output().ConsoleFrame(sys.stdout)
+        try:
+            while True:
+                status = poll(folder, subjects, history, records,
+                              refresh_history=not records or tick % max(1, 300 // args.interval) == 0,
+                              output=frame.show)
+                tick += 1
+                if status and status["success"]:
+                    try:
+                        save_sample(history, sample(status))
+                    except OSError as error:
+                        emit("Progress history not saved (" + error_details(error) + ").")
+                    break
+                if args.once or (status and status["failed"]):
+                    break
+                stop.wait(args.interval)
+        finally:
+            frame.close()
     except KeyboardInterrupt:
         print("Observer stopped. Reconstruction is unaffected.")
     except (OSError, ValueError) as error:
