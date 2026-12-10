@@ -16,6 +16,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -138,8 +139,8 @@ def candidates(study):
     return good
 
 
-def read_index(study, verify_source=True):
-    path = storage(study) / "index.json"
+def read_index(study, verify_source=True, path=None):
+    path = path if path is not None else storage(study) / "index.json"
     if not path.is_file() or path.is_symlink():
         return None
     try:
@@ -148,12 +149,14 @@ def read_index(study, verify_source=True):
                 or index.get("model_ref") != SYNTHSR_REF
                 or index.get("model_sha256") != SYNTHSR_MODEL_SHA256):
             return None
+        if not re.fullmatch(r"[0-9a-f]{64}", index.get("source_sha256", "")):
+            return None
         source = (ROOT / index["source_relative"]).resolve()
         dest = (ROOT / index["output_relative"]).resolve()
         valid_roots = [study.resolve(), converted_dir(study).resolve()]
         if not any(source.is_relative_to(base) for base in valid_roots):
             return None
-        if not dest.is_relative_to(storage(study).resolve()):
+        if dest != (storage(study) / index["source_sha256"][:16] / "T1_synthsr.nii.gz").resolve():
             return None
         if source.is_symlink() or dest.is_symlink() or not source.is_file() or not dest.is_file():
             return None
@@ -167,6 +170,84 @@ def read_index(study, verify_source=True):
         return dict(index, source_path=source, output_path=dest)
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
         return None
+
+
+def write_record(path, record):
+    """Atomic pointer replacement; do not remove or rewrite any image."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".index-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(record, file, ensure_ascii=False, indent=2)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def plain_record(index):
+    return {k: v for k, v in index.items() if k not in ("source_path", "output_path")}
+
+
+def archive_index(study, index):
+    """Persist full verified derivative metadata before switching active pointer."""
+    if index is None:
+        return
+    path = storage(study) / index["source_sha256"][:16] / "derivative.json"
+    if path.exists():
+        saved = read_index(study, path=path)
+        if not saved or any(saved.get(k) != index.get(k) for k in
+                           ("source_sha256", "output_sha256", "model_ref", "model_sha256")):
+            raise UpscaleError("Existing derivative manifest conflicts; refusing to overwrite")
+        return
+    write_record(path, plain_record(index))
+
+
+def verified_variants(study):
+    """Read historical manifests, including the active pre-upgrade index."""
+    records = {}
+    active = read_index(study)
+    if active:
+        records[active["source_sha256"]] = active
+    store = storage(study)
+    if store.is_dir() and not store.is_symlink():
+        for path in sorted(store.glob("*/derivative.json")):
+            if path.parent.is_symlink() or not re.fullmatch(r"[0-9a-f]{16}", path.parent.name):
+                continue
+            item = read_index(study, path=path)
+            if item and item["source_sha256"][:16] == path.parent.name:
+                records.setdefault(item["source_sha256"], item)
+    return list(records.values())
+
+
+def activate_variant(study, index):
+    # Revalidate from disk, never trust arbitrary caller paths.
+    for saved in verified_variants(study):
+        if saved["source_sha256"] == index["source_sha256"]:
+            active = read_index(study)
+            if active is None and (storage(study) / "index.json").exists():
+                raise UpscaleError("Active manifest is invalid; refusing to replace it")
+            archive_index(study, active)
+            archive_index(study, saved)
+            write_record(storage(study) / "index.json", plain_record(saved))
+            return saved["output_path"]
+    raise UpscaleError("Derivative not verified; no selection changed")
+
+
+def choose_variant(study, input_fn=input):
+    options = verified_variants(study)
+    if not options:
+        raise UpscaleError("No verified synthetic variant. Generate one using option 11.")
+    safe_print("Verified existing SynthSR variants (no computation):")
+    for i, item in enumerate(options, 1):
+        safe_print(f'{i}. {item.get("source_description", "unknown series")} '
+                   f'{item.get("source_geometry", {}).get("voxel_mm", "?")} mm '
+                   f'[{item["source_sha256"][:16]}]')
+    raw = input_fn("Select variant number (Enter cancels): ").strip()
+    if not raw:
+        return
+    if not raw.isdecimal() or not 1 <= int(raw) <= len(options):
+        raise UpscaleError("Invalid variant; selection unchanged")
+    safe_print("Selected existing derivative:", activate_variant(study, options[int(raw)-1]))
 
 
 def eligible_study(study):
@@ -200,9 +281,19 @@ def upscale(study, input_fn=input, run_fn=None):
     p = source["path"]
     source_sha = file_hash(p)
     previous = read_index(study)
-    if previous and previous["source_sha256"] == source_sha:
-        safe_print("Already upscaled; reusing:", previous["output_path"])
-        return previous["output_path"]
+    if previous is None and (storage(study) / "index.json").exists():
+        raise UpscaleError("Active derivative manifest is invalid; refusing to replace it")
+    archive_index(study, previous)
+    for existing in verified_variants(study):
+        if existing["source_sha256"] == source_sha:
+            result = activate_variant(study, existing)
+            safe_print("Already upscaled; reusing:", result)
+            return result
+    # FreeSurfer's legacy subject ID uses eight hash characters. Fail closed
+    # on a prefix collision rather than accidentally reusing another subject.
+    if any(item["source_sha256"][:8] == source_sha[:8]
+           for item in verified_variants(study)):
+        raise UpscaleError("Source ID prefix collision; refusing to overwrite reconstruction")
 
     target_dir = storage(study) / source_sha[:16]
     output = target_dir / "T1_synthsr.nii.gz"
@@ -256,9 +347,8 @@ def upscale(study, input_fn=input, run_fn=None):
     }
     store = storage(study)
     store.mkdir(parents=True, exist_ok=True)
-    stage = store / ".index.tmp"
-    stage.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(stage, store / "index.json")
+    write_record(target_dir / "derivative.json", record)
+    write_record(store / "index.json", record)
     safe_print("[UPSCALED] (derived; not a new MRI acquisition):", output)
     safe_print("Original remains untouched:", p)
     safe_print(WARNING)

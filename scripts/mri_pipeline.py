@@ -14,6 +14,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import nullcontext
 
@@ -590,39 +592,248 @@ def report_study(study, variant="original"):
     return output
 
 
-def score(study, variant="original"):
+def atomic_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".result-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def write_json(path, value):
+    atomic_bytes(path, json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def read_score(path, expected_id):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Missing or symlinked score")
+    with path.open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not {"ID", "pacni"}.issubset(reader.fieldnames or []):
+            raise ValueError("Missing score columns")
+        rows = list(reader)
+    if len(rows) != 1 or rows[0]["ID"] != expected_id:
+        raise ValueError("Score belongs to another reconstruction")
+    value = float(rows[0]["pacni"])
+    if not math.isfinite(value):
+        raise ValueError("Non-finite score")
+    return value
+
+
+def score(study, variant="original", force_no_gwr=False):
     image = active_input(study, variant)
-    provenance(study, image, variant)
+    evidence = provenance(study, image, variant)
     print("Structural QC: running", flush=True)
     report = quality_gate(study, variant)
     print("Structural QC: passed (visual QC separate). DunedinPACNI: running", flush=True)
     check_docker()
-    out = RESULTS / subject_id(study, variant)
-    (out / "sublist.csv").write_text("ID\n" + subject_id(study, variant) + "\n", encoding="utf-8")
-    sh(["docker", "build", "-f", str(ROOT / "docker" / "Dockerfile.pacni"),
-        "-t", R_IMAGE, str(ROOT)])
-    sh(["docker", "run", "--rm",
-        "--mount", "type=bind,source=" + str(SUBJECTS.resolve()) +
-        ",target=/subjects,readonly",
-        "--mount", "type=bind,source=" + str(out.resolve()) + ",target=/results",
-        R_IMAGE, "Rscript", "/opt/pacni/run_pacni.R",
-        # SynthSR invents contrast. Never treat its GWR as a measured signal.
-        "/subjects", "/results",
-        "TRUE" if variant == "synthsr" or not report["gwr_available"] else "FALSE"])
-    files = sorted(out.glob("*_df_pacni.csv"), key=lambda p: p.stat().st_mtime_ns)
-    if not files:
-        raise PipelineError("No PACNI CSV produced by R")
-    shutil.copyfile(files[-1], out / "pacni.csv")
-    (out / "run.json").write_text(json.dumps({
-        "study": study.name, "freesurfer_image": FS_IMAGE,
+    sid = subject_id(study, variant)
+    out = RESULTS / sid
+    use_gwr = not (force_no_gwr or variant == "synthsr") and report["gwr_available"]
+    # Every scoring attempt has a fresh directory. Never select a CSV from
+    # an earlier failed run and never replace the previous run's files.
+    runs = out / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=runs))
+    index = synth_index(study) if variant == "synthsr" else None
+    record = {
+        "schema_version": 2, "study": study.name, "subject_id": sid,
+        "started_utc": datetime.now(timezone.utc).isoformat(),
+        "freesurfer_image": FS_IMAGE, "r_image": R_IMAGE,
         "source_variant": variant, "synthetic": variant == "synthsr",
-        "gwr_available": report["gwr_available"] if variant == "original" else False,
-        "result": "pacni.csv", "qc": "automatic checks only; visual inspection pending"
-    }, indent=2), encoding="utf-8")
-    print("PACNI result:", out / "pacni.csv")
+        "source_description": index.get("source_description") if index else "Original T1",
+        "source_geometry": index.get("source_geometry") if index else None,
+        "source_sha256": index.get("source_sha256") if index else None,
+        "input_provenance": evidence,
+        "gwr_available": use_gwr,  # legacy report compatibility
+        "gwr_used": use_gwr, "gwr_measurable": bool(report["gwr_available"]) and variant == "original",
+        "result": "pacni.csv", "qc": "automatic checks only; visual inspection pending",
+        "status": "started",
+    }
+    write_json(run_dir / "run.json", record)
+    write_json(run_dir / "qc.json", report)
+    (run_dir / "sublist.csv").write_text("ID\n" + sid + "\n", encoding="utf-8")
+    try:
+        sh(["docker", "build", "-f", str(ROOT / "docker" / "Dockerfile.pacni"),
+            "-t", R_IMAGE, str(ROOT)])
+        sh(["docker", "run", "--rm",
+            "--mount", "type=bind,source=" + str(SUBJECTS.resolve()) +
+            ",target=/subjects,readonly",
+            "--mount", "type=bind,source=" + str(run_dir.resolve()) + ",target=/results",
+            R_IMAGE, "Rscript", "/opt/pacni/run_pacni.R", "/subjects", "/results",
+            "FALSE" if use_gwr else "TRUE"])
+        files = list(run_dir.glob("*_df_pacni.csv"))
+        if len(files) != 1:
+            raise PipelineError("Expected exactly one new PACNI CSV")
+        record["pacni"] = read_score(files[0], sid)
+        atomic_bytes(run_dir / "pacni.csv", files[0].read_bytes())
+        record["status"] = "complete"
+    except Exception:
+        record["status"] = "failed"
+        raise
+    finally:
+        record["finished_utc"] = datetime.now(timezone.utc).isoformat()
+        write_json(run_dir / "run.json", record)
+    # Backwards-compatible latest default report, not the source of history.
+    # An explicit no-GWR native experiment must never replace that report.
+    if not force_no_gwr:
+        # Archive the pre-upgrade canonical result before replacing it.
+        old = out / "pacni.csv"
+        old_meta = out / "run.json"
+        if old.is_file() and old_meta.is_file():
+            try:
+                previous = json.loads(old_meta.read_text(encoding="utf-8"))
+                pointer = previous.get("history_run", "")
+                linked = (isinstance(pointer, str) and
+                          re.fullmatch(r"run-[A-Za-z0-9_-]+", pointer) and
+                          (runs / pointer / "pacni.csv").is_file() and
+                          (runs / pointer / "pacni.csv").read_bytes() == old.read_bytes())
+            except (OSError, ValueError, AttributeError, TypeError):
+                linked = False
+            if not linked:
+                legacy = runs / ("legacy-" + hashlib.sha256(
+                    old.read_bytes() + b"\0" + old_meta.read_bytes()).hexdigest())
+                if not legacy.exists():
+                    legacy.mkdir()
+                    atomic_bytes(legacy / "pacni.csv", old.read_bytes())
+                    atomic_bytes(legacy / "run.json", old_meta.read_bytes())
+        atomic_bytes(out / "pacni.csv", (run_dir / "pacni.csv").read_bytes())
+        write_json(out / "run.json", dict(record, history_run=run_dir.name))
+    print("PACNI result:", run_dir / "pacni.csv")
     if variant == "synthsr":
         print("SYNTHETIC RESEARCH OUTPUT — anatomy and contrast are AI-generated; no GWR used.")
     print("PROVISIONAL: visual segmentation QC has not been performed.")
+    return run_dir
+
+
+def experiment_history(study):
+    """Inventory saved runs without running Docker or changing past results."""
+    native = subject_id(study)
+    pattern = re.compile(re.escape(native) + r"(?:_synthsr_[0-9a-f]{8})?$")
+    sr = upscaler()
+    variants = {native + "_synthsr_" + v["source_sha256"][:8]: v
+                for v in sr.verified_variants(study)}
+    rows = []
+    def add(folder, sid, kind, meta=None, csv_path=None):
+        meta = meta or {}
+        if meta.get("study", study.name) != study.name or meta.get("subject_id", sid) != sid:
+            return
+        if meta.get("source_variant", kind) != kind:
+            return
+        file = csv_path or folder / "pacni.csv"
+        status = meta.get("status", "saved")
+        try:
+            value = read_score(file, sid)
+        except (OSError, ValueError, TypeError):
+            value = None
+            if status not in ("started", "failed"):
+                status = "missing/invalid"
+        # Failed/incomplete records never present an apparent successful score.
+        if status in ("started", "failed"):
+            value = None
+        mode = meta.get("gwr_used", meta.get("gwr_available"))
+        label = meta.get("source_description") or (
+            "Original T1" if kind == "original" else
+            variants.get(sid, {}).get("source_description", "Historical SynthSR (source metadata unavailable)"))
+        rows.append({"subject_id": sid, "variant": kind, "source": label,
+                     "model": "with GWR" if mode is True else "no GWR" if mode is False else "unknown",
+                     "pacni": value, "status": status, "path": str(file),
+                     "started_utc": meta.get("started_utc"),
+                     "selectable": kind == "original" or sid in variants})
+    def metadata(path):
+        try:
+            if path.is_symlink():
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+    if RESULTS.is_dir():
+        for folder in sorted(RESULTS.iterdir()):
+            sid = folder.name
+            if not pattern.fullmatch(sid) or not folder.is_dir() or folder.is_symlink():
+                continue
+            kind = "original" if sid == native else "synthsr"
+            archived_names = set()
+            legacy_aliases = []
+            run_root = folder / "runs"
+            if run_root.is_dir() and not run_root.is_symlink():
+                for run in sorted(run_root.iterdir()):
+                    if not run.is_dir() or run.is_symlink() or not run.name.startswith(("run-", "legacy-")):
+                        continue
+                    meta = metadata(run / "run.json")
+                    if meta is None:
+                        continue
+                    add(run, sid, kind, meta)
+                    if (run / "pacni.csv").is_file():
+                        archived_names.add(run.name)
+                        if run.name.startswith("legacy-"):
+                            legacy_aliases.append((run / "pacni.csv").read_bytes())
+            current = metadata(folder / "run.json")
+            canonical = folder / "pacni.csv"
+            current_bytes = canonical.read_bytes() if canonical.is_file() and not canonical.is_symlink() else None
+            pointer = (current or {}).get("history_run")
+            linked = isinstance(pointer, str) and pointer in archived_names
+            if current_bytes is not None and not linked:
+                add(folder, sid, kind, current)
+                legacy_aliases.append(current_bytes)
+            # Each old timestamped CSV is a separate historical run, even
+            # when two scores happen to be equal. Consume at most one alias
+            # per canonical/archived legacy copy, newest match first.
+            for file in reversed(sorted(folder.glob("*_df_pacni.csv"))):
+                if file.is_symlink() or not file.is_file():
+                    continue
+                data = file.read_bytes()
+                if data in legacy_aliases:
+                    legacy_aliases.remove(data)
+                else:
+                    add(folder, sid, kind, {}, file)
+    # Recover the manually generated native/no-GWR experiment from the
+    # documented local command. Match exact CSV ID; folder naming is only
+    # a hint, not proof of model configuration.
+    legacy = RESULTS / "experiments"
+    if legacy.is_dir() and not legacy.is_symlink():
+        for folder in sorted(legacy.glob("*_native_no_gwr_*")):
+            if not folder.is_dir() or folder.is_symlink():
+                continue
+            for file in sorted(folder.glob("*_df_pacni.csv")):
+                try:
+                    read_score(file, native)
+                except (OSError, ValueError, TypeError):
+                    continue
+                add(folder, native, "original", {"status": "legacy manual; no-GWR label unverified"}, file)
+    # Also show generated variants that have not yet been scored.
+    represented = {row["subject_id"] for row in rows}
+    for sid, item in variants.items():
+        if sid not in represented:
+            rows.append({"subject_id": sid, "variant": "synthsr",
+                         "source": item.get("source_description", "SynthSR"),
+                         "model": "no GWR (planned)", "pacni": None,
+                         "status": "generated; no saved score",
+                         "path": str(item["output_path"]), "started_utc": None,
+                         "selectable": True})
+    return rows
+
+
+def show_experiment_history(study):
+    rows = experiment_history(study)
+    print("Saved calculation history —", study.name)
+    if not rows:
+        print("No saved scores found.")
+    for i, row in enumerate(rows, 1):
+        value = row["pacni"]
+        print(f'{i}. {row["source"]} | {row["model"]} | '
+              + (f'{value:.7f}' if value is not None else "--")
+              + f' | {row["status"]}')
+        print("   ", row["subject_id"], "|", row["started_utc"] or "legacy time not recorded")
+        print("   ", row["path"])
+        if not row["selectable"]:
+            print("    Historical derivative lacks a verified manifest; view only.")
+    print("Research only. Visual segmentation QC has not been performed automatically.")
+    print("Different GWR modes and synthetic inputs are not interchangeable.")
 
 
 def compare_study_metadata():
@@ -685,7 +896,7 @@ def compare_study_metadata():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["list", "convert", "preflight", "recon", "qc", "score", "all", "compare", "report", "upscale", "all-synthsr", "report-synthsr", "upscale-status"])
+    parser.add_argument("command", choices=["list", "convert", "preflight", "recon", "qc", "score", "all", "compare", "report", "upscale", "all-synthsr", "report-synthsr", "upscale-status", "history", "select-synthsr", "score-no-gwr"])
     parser.add_argument("study", nargs="?")
     args = parser.parse_args()
     if args.command == "compare":
@@ -715,6 +926,18 @@ def main():
             upscaler().upscale(study)
         except Exception as error:
             raise PipelineError(str(error)) from error
+        return
+    if args.command == "history":
+        show_experiment_history(study)
+        return
+    if args.command == "select-synthsr":
+        try:
+            upscaler().choose_variant(study)
+        except Exception as error:
+            raise PipelineError(str(error)) from error
+        return
+    if args.command == "score-no-gwr":
+        score(study, force_no_gwr=True)
         return
     if args.command == "all-synthsr":
         reconstruct(study, "synthsr")

@@ -132,6 +132,9 @@ function Show-StudyMenu([object]$SelectedScan) {
             Write-Host '11. Upscale your MRI (SynthSR: SYNTHETIC, not diagnostic)'
             Write-Host '12. Process upscaled MRI (research-only PACNI, no GWR)'
             Write-Host '13. Show upscaled MRI report (research-only)'
+            Write-Host '14. Calculation history (all saved scores for this MRI)'
+            Write-Host '15. Select existing SynthSR variant (no recomputation)'
+            Write-Host '16. Score original MRI without GWR (separate experiment)'
             Write-Host '0. Back to patient MRI list'
             $action = Read-Host 'Choose action'
             if ($action -eq '0') { break }
@@ -149,6 +152,9 @@ function Show-StudyMenu([object]$SelectedScan) {
                 '11' { Invoke-Pipeline 'upscale' $Study }
                 '12' { Invoke-Pipeline 'all-synthsr' $Study }
                 '13' { Invoke-Pipeline 'report-synthsr' $Study }
+                '14' { Invoke-Pipeline 'history' $Study }
+                '15' { Invoke-Pipeline 'select-synthsr' $Study }
+                '16' { Invoke-Pipeline 'score-no-gwr' $Study }
             }
         }
     } finally {
@@ -190,7 +196,7 @@ function Show-PatientMenu([object]$SelectedPatient) {
             Write-Host ("{0}. {1}{2}" -f ($i + 1), $scans[$i].name, $origin)
         }
         Write-Host ''
-        Write-Host 'Choose an MRI number above to open ALL processing actions (1-13).' -ForegroundColor Green
+        Write-Host 'Choose an MRI number above to open ALL processing actions (1-16).' -ForegroundColor Green
         Write-Host 'M. Merge with another patient (persistent aliases, no file deletion)'
         $state = Get-PatientState
         $unassigned = @($state.unassigned_legacy_studies)

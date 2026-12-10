@@ -74,8 +74,8 @@ class SynthSRTests(unittest.TestCase):
         def fake_run(argv):
             commands.append(argv)
             if argv[:2] == ["docker", "run"]:
-                out = sr.storage(self.study) / sr.file_hash(
-                    sr.candidates(self.study)[0]["path"])[:16] / "T1_synthsr.nii.gz"
+                mount = next(x for x in argv if x.endswith(",target=/output"))
+                out = Path(mount[len("type=bind,source="):-len(",target=/output")]) / "T1_synthsr.nii.gz"
                 out.write_bytes(nifti((200, 200, 160), (1, 1, 1)))
         weights = self.root / "models" / "test.h5"
         with mock.patch.object(sr.runtime, "prepare", return_value=("sha256:" + "a"*64, weights)):
@@ -180,7 +180,9 @@ class SynthSRTests(unittest.TestCase):
         def fake_shell(args):
             calls.append(args)
             if "Rscript" in args:
-                (out / "synthetic_df_pacni.csv").write_text(
+                mount = next(x for x in args if x.endswith(",target=/results"))
+                run_dir = Path(mount[len("type=bind,source="):-len(",target=/results")])
+                (run_dir / "synthetic_df_pacni.csv").write_text(
                     "ID,pacni\n" + pipeline.subject_id(self.study, "synthsr") +
                     ",0.8\n", encoding="utf-8"
                 )
@@ -196,6 +198,80 @@ class SynthSRTests(unittest.TestCase):
         rcmd = next(cmd for cmd in calls if "Rscript" in cmd)
         self.assertEqual(rcmd[-1], "TRUE")
         self.assertFalse((pipeline.RESULTS / pipeline.subject_id(self.study)).exists())
+
+    def test_switching_derivatives_preserves_and_reuses_all_manifests(self):
+        self.import_series([("T1 SE", (256, 256, 27), (.859, .859, 6.5)),
+                            ("T2", (448, 512, 24), (.449, .449, 6.5))])
+        self.generate()
+        first = sr.read_index(self.study)
+        self.generate(("2", "UPSCALE"))
+        second = sr.read_index(self.study)
+        self.assertNotEqual(first["source_sha256"], second["source_sha256"])
+        self.assertEqual(len(sr.verified_variants(self.study)), 2)
+        self.assertEqual(self.generate(("1", "UPSCALE")), [])
+        self.assertEqual(sr.read_index(self.study)["source_sha256"], first["source_sha256"])
+        self.assertTrue(second["output_path"].is_file())
+        sr.activate_variant(self.study, second)
+        self.assertEqual(sr.read_index(self.study)["source_sha256"], second["source_sha256"])
+
+    def test_pre_upgrade_active_manifest_is_archived_before_switch(self):
+        self.import_series([("T1 SE", (256, 256, 27), (.859, .859, 6.5)),
+                            ("T2", (448, 512, 24), (.449, .449, 6.5))])
+        self.generate()
+        first = sr.read_index(self.study)
+        manifest = first["output_path"].parent / "derivative.json"
+        manifest.unlink()
+        self.generate(("2", "UPSCALE"))
+        self.assertTrue(manifest.exists())
+        self.assertEqual(len(sr.verified_variants(self.study)), 2)
+
+    def test_history_preserves_native_models_and_failed_attempts(self):
+        (self.study / "T1.nii.gz").write_bytes(nifti((176, 200, 200), (1, 1, 1)))
+        sid = pipeline.subject_id(self.study)
+        out = pipeline.RESULTS / sid
+        def qc(*args):
+            out.mkdir(parents=True, exist_ok=True)
+            return {"gwr_available": True, "structural_qc": "pass"}
+        def shell(args):
+            if "Rscript" in args:
+                mount = next(x for x in args if x.endswith(",target=/results"))
+                folder = Path(mount[len("type=bind,source="):-len(",target=/results")])
+                value = ".4" if args[-1] == "TRUE" else ".674"
+                (folder / "test_df_pacni.csv").write_text("ID,pacni\n" + sid + "," + value + "\n")
+        with mock.patch.object(pipeline, "quality_gate", side_effect=qc), \
+             mock.patch.object(pipeline, "check_docker"), \
+             mock.patch.object(pipeline, "sh", side_effect=shell):
+            first = pipeline.score(self.study)
+            second = pipeline.score(self.study, force_no_gwr=True)
+            self.assertNotEqual(first, second)
+            self.assertEqual(pipeline.read_score(out / "pacni.csv", sid), .674)
+            self.assertEqual(pipeline.read_score(second / "pacni.csv", sid), .4)
+            self.assertEqual(len(pipeline.experiment_history(self.study)), 2)
+            third = pipeline.score(self.study)
+            self.assertNotEqual(first, third)
+            self.assertEqual(len(pipeline.experiment_history(self.study)), 3)
+        with mock.patch.object(pipeline, "quality_gate", side_effect=qc), \
+             mock.patch.object(pipeline, "check_docker"), \
+             mock.patch.object(pipeline, "sh", return_value=None):
+            with self.assertRaises(pipeline.PipelineError):
+                pipeline.score(self.study)
+        rows = pipeline.experiment_history(self.study)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual({r["model"] for r in rows}, {"with GWR", "no GWR"})
+        self.assertTrue(any(r["status"] == "failed" and r["pacni"] is None for r in rows))
+        self.assertEqual(pipeline.read_score(out / "pacni.csv", sid), .674)
+
+    def test_history_discovers_legacy_manual_scores_by_exact_subject_id(self):
+        sid = pipeline.subject_id(self.study)
+        folder = pipeline.RESULTS / "experiments" / "2015_native_no_gwr_test"
+        folder.mkdir(parents=True)
+        (folder / "test_df_pacni.csv").write_text("ID,pacni\n" + sid + ",.4046\n")
+        (folder / "foreign_df_pacni.csv").write_text("ID,pacni\npacni_other,.99\n")
+        rows = pipeline.experiment_history(self.study)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["pacni"], .4046)
+        self.assertEqual(rows[0]["model"], "unknown")
+        self.assertIn("manual", rows[0]["status"])
 
     def test_no_processing_when_manifest_is_foreign_study(self):
         self.import_series([("Cor T1 SE", (256, 256, 27), (.859, .859, 6.5))])
