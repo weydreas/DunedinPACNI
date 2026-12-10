@@ -684,12 +684,22 @@ def score(study, variant="original", force_no_gwr=False):
         old = out / "pacni.csv"
         old_meta = out / "run.json"
         if old.is_file() and old_meta.is_file():
-            legacy = runs / ("legacy-" + hashlib.sha256(
-                old.read_bytes() + b"\0" + old_meta.read_bytes()).hexdigest())
-            if not legacy.exists():
-                legacy.mkdir()
-                atomic_bytes(legacy / "pacni.csv", old.read_bytes())
-                atomic_bytes(legacy / "run.json", old_meta.read_bytes())
+            try:
+                previous = json.loads(old_meta.read_text(encoding="utf-8"))
+                pointer = previous.get("history_run", "")
+                linked = (isinstance(pointer, str) and
+                          re.fullmatch(r"run-[A-Za-z0-9_-]+", pointer) and
+                          (runs / pointer / "pacni.csv").is_file() and
+                          (runs / pointer / "pacni.csv").read_bytes() == old.read_bytes())
+            except (OSError, ValueError, AttributeError, TypeError):
+                linked = False
+            if not linked:
+                legacy = runs / ("legacy-" + hashlib.sha256(
+                    old.read_bytes() + b"\0" + old_meta.read_bytes()).hexdigest())
+                if not legacy.exists():
+                    legacy.mkdir()
+                    atomic_bytes(legacy / "pacni.csv", old.read_bytes())
+                    atomic_bytes(legacy / "run.json", old_meta.read_bytes())
         atomic_bytes(out / "pacni.csv", (run_dir / "pacni.csv").read_bytes())
         write_json(out / "run.json", dict(record, history_run=run_dir.name))
     print("PACNI result:", run_dir / "pacni.csv")
@@ -747,7 +757,8 @@ def experiment_history(study):
             if not pattern.fullmatch(sid) or not folder.is_dir() or folder.is_symlink():
                 continue
             kind = "original" if sid == native else "synthsr"
-            archived = set()
+            archived_names = set()
+            legacy_aliases = []
             run_root = folder / "runs"
             if run_root.is_dir() and not run_root.is_symlink():
                 for run in sorted(run_root.iterdir()):
@@ -758,18 +769,27 @@ def experiment_history(study):
                         continue
                     add(run, sid, kind, meta)
                     if (run / "pacni.csv").is_file():
-                        archived.add((run / "pacni.csv").read_bytes())
+                        archived_names.add(run.name)
+                        if run.name.startswith("legacy-"):
+                            legacy_aliases.append((run / "pacni.csv").read_bytes())
             current = metadata(folder / "run.json")
             canonical = folder / "pacni.csv"
             current_bytes = canonical.read_bytes() if canonical.is_file() and not canonical.is_symlink() else None
-            if current_bytes is not None and current_bytes not in archived:
+            pointer = (current or {}).get("history_run")
+            linked = isinstance(pointer, str) and pointer in archived_names
+            if current_bytes is not None and not linked:
                 add(folder, sid, kind, current)
-            for file in sorted(folder.glob("*_df_pacni.csv")):
+                legacy_aliases.append(current_bytes)
+            # Each old timestamped CSV is a separate historical run, even
+            # when two scores happen to be equal. Consume at most one alias
+            # per canonical/archived legacy copy, newest match first.
+            for file in reversed(sorted(folder.glob("*_df_pacni.csv"))):
                 if file.is_symlink() or not file.is_file():
                     continue
-                # Old timestamped CSVs survive, but the model of an older
-                # score is unknown unless it matches the canonical metadata.
-                if file.read_bytes() not in archived and file.read_bytes() != current_bytes:
+                data = file.read_bytes()
+                if data in legacy_aliases:
+                    legacy_aliases.remove(data)
+                else:
                     add(folder, sid, kind, {}, file)
     # Recover the manually generated native/no-GWR experiment from the
     # documented local command. Match exact CSV ID; folder naming is only
@@ -785,6 +805,16 @@ def experiment_history(study):
                 except (OSError, ValueError, TypeError):
                     continue
                 add(folder, native, "original", {"status": "legacy manual; no-GWR label unverified"}, file)
+    # Also show generated variants that have not yet been scored.
+    represented = {row["subject_id"] for row in rows}
+    for sid, item in variants.items():
+        if sid not in represented:
+            rows.append({"subject_id": sid, "variant": "synthsr",
+                         "source": item.get("source_description", "SynthSR"),
+                         "model": "no GWR (planned)", "pacni": None,
+                         "status": "generated; no saved score",
+                         "path": str(item["output_path"]), "started_utc": None,
+                         "selectable": True})
     return rows
 
 

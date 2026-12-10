@@ -247,13 +247,16 @@ class SynthSRTests(unittest.TestCase):
             self.assertEqual(pipeline.read_score(out / "pacni.csv", sid), .674)
             self.assertEqual(pipeline.read_score(second / "pacni.csv", sid), .4)
             self.assertEqual(len(pipeline.experiment_history(self.study)), 2)
+            third = pipeline.score(self.study)
+            self.assertNotEqual(first, third)
+            self.assertEqual(len(pipeline.experiment_history(self.study)), 3)
         with mock.patch.object(pipeline, "quality_gate", side_effect=qc), \
              mock.patch.object(pipeline, "check_docker"), \
              mock.patch.object(pipeline, "sh", return_value=None):
             with self.assertRaises(pipeline.PipelineError):
                 pipeline.score(self.study)
         rows = pipeline.experiment_history(self.study)
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
         self.assertEqual({r["model"] for r in rows}, {"with GWR", "no GWR"})
         self.assertTrue(any(r["status"] == "failed" and r["pacni"] is None for r in rows))
         self.assertEqual(pipeline.read_score(out / "pacni.csv", sid), .674)
