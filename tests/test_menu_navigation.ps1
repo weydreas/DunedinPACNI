@@ -96,7 +96,7 @@ function Test-MenuCase {
         }
         foreach ($expected in @('1. Stage 0:', '6. Full pipeline',
                                '11. Upscale your MRI', '12. Process upscaled MRI',
-                               '13. Show upscaled MRI report', '0. Back to patient MRI list')) {
+                               '13. Show upscaled MRI report', '14. Calculation history', '15. Select existing SynthSR variant', '16. Score original MRI without GWR', '0. Back to patient MRI list')) {
             if (-not $display.Contains($expected)) {
                 throw ('Original MRI pipeline action missing: ' + $expected)
             }

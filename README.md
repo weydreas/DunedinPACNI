@@ -708,3 +708,30 @@ proof that a container is alive. Add --once for a single snapshot or
 --interval 15 for a different refresh cadence. Ctrl+C in the observer window
 stops only that observer. The integrated observer is optional and its failure
 cannot stop the reconstruction.
+
+
+### Calculation history and multiple SynthSR variants
+
+Options 14–16 add a local experiment history, selection of an existing
+verified SynthSR derivative, and explicit original/no-GWR scoring.
+Option 14 discovers previous native and synthetic scores for the selected
+study, including historical timestamped CSVs and the documented manual
+native/no-GWR experiment folders (the old manual model label is not
+independently verified). Old scores lacking provenance are displayed as
+historical records, not validated clinical results. Missing model metadata
+is reported as unknown rather than inferred.
+
+Each new scoring attempt gets a separate `results/<subject>/runs/run-*/`
+with its own CSV, QC and model/provenance metadata. Failed attempts cannot
+reuse an older CSV. The default report retains its existing latest-result
+interface; explicit original/no-GWR scoring does not overwrite that report.
+All old and new results stay on disk; history needs no chat or network.
+
+Each verified SynthSR derivative has its own `derivative.json` alongside
+the NIfTI. The previous active pre-upgrade manifest is archived before
+selecting or generating another derivative. Option 15 switches between
+verified existing derivatives without inference; option 12 then reuses a
+completed reconstruction. Older derivatives whose full metadata was lost
+before this upgrade are visible through saved results but not silently
+reactivated. Do not edit manifests or run multiple launcher operations
+against the same study concurrently. Local data remains excluded from Git.
