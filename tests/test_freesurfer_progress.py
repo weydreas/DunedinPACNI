@@ -116,6 +116,24 @@ class ProgressTests(unittest.TestCase):
         self.assertIsNone(progress.estimate(status, [ref]))
         self.assertNotIn("secret name", progress.render(status, [ref]))
 
+    def test_windows_inaccessible_fsaverage_is_filtered_before_stat(self):
+        folder = self.log()
+        atlas = self.subjects / "fsaverage"
+        atlas.mkdir()
+        original = Path.is_dir
+
+        def guarded(path):
+            if path.name == "fsaverage":
+                error = OSError(13, "Windows cannot access Linux atlas link")
+                error.winerror = 1920
+                raise error
+            return original(path)
+
+        with mock.patch.object(Path, "is_dir", guarded):
+            self.assertEqual(progress.subjects_in(self.subjects), [folder])
+            self.assertEqual(progress.select_subject(self.subjects, folder.name), folder)
+            self.assertEqual(len(progress.collect(self.subjects, self.history)), 1)
+
     def test_auto_selection_rejects_multiple_and_traversal(self):
         folder = self.log("pacni_current", STAGES[:4], False, False)
         (folder / "scripts" / "IsRunning.lh+rh").touch()
