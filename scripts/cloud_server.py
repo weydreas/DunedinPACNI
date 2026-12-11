@@ -34,6 +34,7 @@ MAX_UPLOAD=2*1024**3
 MAX_FILES=3000
 ACTIVE={"uploading","running"}
 ITERATIONS=600_000
+MIN_PASSWORD_LENGTH=12
 
 
 def now(): return datetime.now(timezone.utc).isoformat()
@@ -77,9 +78,11 @@ def password_hash(password,salt):
 def initialize(root):
     path=root/"auth.json"
     if path.exists(): raise ValueError("Auth already configured")
-    pw=getpass.getpass("Web password (16+ characters): ")
-    if not 16<=len(pw)<=1024 or getpass.getpass("Repeat: ")!=pw:
-        raise ValueError("Password mismatch or insufficient length")
+    pw=getpass.getpass(f"Web password ({MIN_PASSWORD_LENGTH}+ characters): ")
+    if not MIN_PASSWORD_LENGTH<=len(pw)<=1024:
+        raise ValueError(f"Password must contain {MIN_PASSWORD_LENGTH}-1024 characters")
+    if getpass.getpass("Repeat: ")!=pw:
+        raise ValueError("Passwords do not match")
     salt=secrets.token_bytes(32)
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
     with os.fdopen(fd,"w") as f: json.dump({"salt":salt.hex(),"hash":password_hash(pw,salt)},f)
