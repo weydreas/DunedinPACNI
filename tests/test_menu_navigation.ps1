@@ -13,7 +13,7 @@ function global:py {
     $scriptName = [System.IO.Path]::GetFileName([string]$tokens[1])
     $command = [string]$tokens[2]
     $global:LASTEXITCODE = 0
-    if ($scriptName -eq 'synthsr_runtime.py' -and $command -eq 'status') {
+    if ($scriptName -eq 'synthsr_runtime.py' -and $command -eq 'status-readonly') {
         return @('Local environment readiness (no downloads)', 'Docker Linux Engine RUNNING', 'SynthSR image PRESENT', 'SynthSR weights (SHA-256) VERIFIED')
     }
     if ($scriptName -eq 'patient_cli.py') {
@@ -79,7 +79,8 @@ function Test-MenuCase {
         $display -notmatch 'SynthSR weights \(SHA-256\) VERIFIED') {
         throw 'Startup readiness table is missing'
     }
-    if ($display -notmatch 'DunedinPACNI - Patients' -or
+    if ($display -notmatch 'M. Neural model center' -or
+        $display -notmatch 'DunedinPACNI - Patients' -or
         $display -notmatch 'Patient: TEST ALPHA' -or
         $display -notmatch 'Level 2 of 3: MRI studies' -or
         $display -notmatch ('Attached MRI studies: ' + $Count)) {
@@ -96,7 +97,7 @@ function Test-MenuCase {
         }
         foreach ($expected in @('1. Stage 0:', '6. Full pipeline',
                                '11. Upscale your MRI', '12. Process upscaled MRI',
-                               '13. Show upscaled MRI report', '14. Calculation history', '15. Select existing SynthSR variant', '16. Score original MRI without GWR', '17. Compare regional morphometry', '0. Back to patient MRI list')) {
+                               '13. Show upscaled MRI report', '14. Calculation history', '15. Select existing SynthSR variant', '16. Score original MRI without GWR', '17. Compare regional morphometry', '18. SuperSynth experiment', '19. Recon-all-clinical experiment', '0. Back to patient MRI list')) {
             if (-not $display.Contains($expected)) {
                 throw ('Original MRI pipeline action missing: ' + $expected)
             }

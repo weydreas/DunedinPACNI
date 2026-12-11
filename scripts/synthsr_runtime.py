@@ -325,14 +325,14 @@ def prepare(root=ROOT, tag=None):
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("status", "prepare"):
-        print("Usage: synthsr_runtime.py status|prepare", file=sys.stderr)
+    if len(sys.argv) != 2 or sys.argv[1] not in ("status", "status-readonly", "prepare"):
+        print("Usage: synthsr_runtime.py status|status-readonly|prepare", file=sys.stderr)
         return 2
-    if sys.argv[1] == "status":
+    if sys.argv[1] in ("status", "status-readonly"):
         print("Local environment readiness (no downloads)")
         print("{:<28} {}".format("Component", "Status"))
         print("-" * 70)
-        for key, value in readiness(adopt_local=True).items():
+        for key, value in readiness(adopt_local=sys.argv[1] == "status").items():
             print("{:<28} {}".format(key, value))
         return 0
     try:

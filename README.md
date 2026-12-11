@@ -767,3 +767,28 @@ top_contributions.csv, and report.txt. Historical derivatives missing complete
 manifest metadata are explicitly marked. Percent differences are undefined
 for zero native values; eTIV is a separate descriptive measure. All outputs
 are research-only, not visual segmentation QC or evidence of causal effects.
+
+
+### Experimental model center (M on patient screen)
+
+Status is read-only and distinguishes local standalone weights from the
+shared official FreeSurfer 8.2.0 image. Installations and cache deletion
+require explicit actions. SuperSynth checkpoint is fetched from the
+publisher HTTPS URL, ZIP CRCs checked, SHA-256 recorded locally (not a
+publisher-supplied digest); the pinned FreeSurfer image is shared with
+Recon-all-clinical. The image is 13.31 GB compressed: inspect Docker
+storage and available RAM first (24–32 GB suggested). Existing SynthSR
+may contain embedded weights; removing its host cache does not remove its
+image. No global pruning, MRI/result deletion or automatic new-model download.
+Option 18 runs SuperSynth on CPU, retains generated images, then uses the
+existing FreeSurfer 7.4.1 and no-GWR PACNI for a controlled comparison.
+Option 19 runs the actual 8.2.0 clinical reconstruction command with
+release-specific flags; missing/incompatible stats block PACNI instead of
+fabricating features. SuperSynth 8.2.0 volumes.csv omits CSF label 24;
+do not infer ICV from it. Both experiments mount originals read-only and
+run inference offline. Each attempt saves separate files, logs and metadata
+in results/<study>/alternatives/<method>/run-*/ and work/alternatives/.
+Menu 14 lists those scores and failures. Menu 17 still audits the existing
+SynthSR pair; alternative stats integration is a separate follow-up.
+No measured percentage is invented for new inference engines. Real 8.2.0
+runtime and patient-independent inference acceptance are required locally.
