@@ -79,7 +79,7 @@ class CloudTests(unittest.TestCase):
     def test_http_auth_csrf_and_upload(self):
         import base64
         import threading
-        import http.client
+        from http.client import HTTPConnection
         from http.server import ThreadingHTTPServer
         with mock.patch.object(server,"ITERATIONS",1), \
              mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
@@ -89,7 +89,7 @@ class CloudTests(unittest.TestCase):
             http.RequestHandlerClass=server.handler_factory(self.store,auth,origin,"token")
             thread=threading.Thread(target=http.serve_forever,daemon=True);thread.start()
             def request(method,path,body=None,headers=None):
-                connection=http.client.HTTPConnection("127.0.0.1",port,timeout=10)
+                connection=HTTPConnection("127.0.0.1",port,timeout=10)
                 try:
                     connection.request(method,path,body=body,headers=headers or {})
                     response=connection.getresponse()
