@@ -25,6 +25,8 @@ a separate private data directory (mode 0700) outside the checkout.
 The service stores auth, jobs, reports and scratch there. Put the valid
 FreeSurfer license in DATA/shared/license.txt (mode 0600). Never commit it.
 Initialize password with python3 scripts/cloud_server.py --data DATA --init-password.
+Use a unique, randomly generated password of at least 12 characters. Keep
+VPN/SSH-only access; the password does not replace transport protection.
 Start the pilot with python3 scripts/cloud_server.py --data DATA --port 18766.
 Bind defaults to 127.0.0.1. Use SSH local forwarding to 127.0.0.1:18766
 and open http://127.0.0.1:18766 on the client. A private VPN IPv4 bind

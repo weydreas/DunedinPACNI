@@ -111,6 +111,28 @@ class CloudTests(unittest.TestCase):
             finally:
                 http.shutdown();http.server_close();thread.join(timeout=3)
 
+    def test_initialize_twelve_character_password(self):
+        import base64
+        password = "DemoOnly123!"
+        self.assertEqual(len(password), 12)
+        with mock.patch.object(server.getpass, "getpass", side_effect=[password, password]), \
+             mock.patch.object(server, "ITERATIONS", 1):
+            server.initialize(self.root)
+            auth = server.read(self.root / "auth.json")
+            header = "Basic " + base64.b64encode(("pacni:" + password).encode()).decode()
+            self.assertTrue(server.authenticated(header, auth))
+            self.assertEqual(set(auth), {"salt", "hash"})
+            self.assertNotIn(password, (self.root / "auth.json").read_text())
+            with self.assertRaises(ValueError):
+                server.initialize(self.root)
+
+    def test_initialize_rejects_short_or_mismatched_password(self):
+        for inputs in (["x" * 11], ["x" * 12, "y" * 12]):
+            with mock.patch.object(server.getpass, "getpass", side_effect=inputs):
+                with self.assertRaises(ValueError):
+                    server.initialize(self.root)
+            self.assertFalse((self.root / "auth.json").exists())
+
     def test_auth(self):
         import base64
         with mock.patch.object(server,"ITERATIONS",1):
