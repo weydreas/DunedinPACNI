@@ -1,0 +1,124 @@
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
+import cloud_server as server
+import cloud_worker as worker
+
+
+class CloudTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.store=server.Store(self.root)
+        self.request={"study_id":"a"*32,"exam_date":"2020-01-01","method":"native","contrast":"T1",
+                      "format":"nifti","extension":".nii.gz","count":1,"bytes":4,"confirm":True}
+
+    def create(self):
+        with mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
+            return self.store.create(self.request)
+
+    def test_validate_reject_path_and_oversize(self):
+        for changes in ({"study_id":"../"},{"method":"shell"},{"bytes":server.MAX_UPLOAD+1},
+                        {"confirm":False},{"exam_date":"2020-02-31"},{"contrast":"T2"}):
+            with self.assertRaises(ValueError):server.clean_request(dict(self.request,**changes))
+
+    def test_upload_and_single_job(self):
+        j=self.create();id=j["id"]
+        with self.assertRaises(ValueError):self.create()
+        with self.assertRaises(ValueError):self.store.start(id)
+        with self.assertRaises(ValueError):self.store.upload(id,2,4,io.BytesIO(b"data"))
+        with self.assertRaises(ValueError):self.store.upload(id,1,4,io.BytesIO(b"da"))
+        self.store.upload(id,1,4,io.BytesIO(b"data"))
+        self.assertEqual((self.store.job(id)/"input"/"000001.nii.gz").read_bytes(),b"data")
+        with mock.patch.object(self.store,"launch") as launch:
+            self.store.start(id);launch.assert_called_once()
+        with self.assertRaises(ValueError):self.store.delete(id,"DELETE")
+
+    def test_delete_is_scoped_and_explicit(self):
+        j=self.create();id=j["id"];keep=self.root/"keep";keep.write_text("unchanged")
+        with self.assertRaises(ValueError):self.store.delete(id,"no")
+        with self.assertRaises(ValueError):self.store.delete("../","DELETE")
+        self.store.delete(id,"DELETE")
+        self.assertFalse((self.store.jobs/id).exists());self.assertEqual(keep.read_text(),"unchanged")
+
+    def test_restart_blocks_orphaned_job(self):
+        j=self.create();id=j["id"];self.store.upload(id,1,4,io.BytesIO(b"data"))
+        with mock.patch.object(self.store,"launch"):self.store.start(id)
+        other=server.Store(self.root)
+        self.assertTrue(other.interrupted)
+        with self.assertRaises(ValueError):other.create(self.request)
+
+    def test_morphometry_and_weighted_delta(self):
+        stats=self.root/"stats";stats.mkdir()
+        (stats/"aseg.stats").write_text("# Measure Cortex, CortexVol, Cortical gray, 500000, mm^3\n# Measure EstimatedTotalIntraCranialVol, eTIV, ICV, 1500000, mm^3\n# ColHeaders Index SegId NVoxels Volume_mm3 StructName\n1 17 20 4000 Left-Hippocampus\n2 53 20 4500 Right-Hippocampus\n")
+        for hemi,t in (("lh",2.5),("rh",2.7)):
+            (stats/(hemi+".aparc.stats")).write_text("# Measure Cortex, MeanThickness, Mean thickness, "+str(t)+", mm\n# Measure Cortex, WhiteSurfArea, Area, 1000, mm^2\n# ColHeaders StructName NumVert SurfArea GrayVol ThickAvg\ninsula 100 200 500 2.5\n")
+        m=worker.metrics(stats)
+        self.assertAlmostEqual(m["global"]["mean_cortical_thickness_mm"],2.6)
+        self.assertEqual(m["global"]["hippocampi_mm3"],8500)
+        self.assertEqual(m["global"]["cortical_area_mm2"],2000)
+        self.assertEqual(len(m["cortex"]),2)
+        ref={"id":"b"*32,"method":"native","study_id":"a"*32,"exam_date":"2020-01-01",
+             "r_image_id":"same","pacni":.5,"morphometry":m,
+             "features":[{"feature":"CT_insula_left","group":"CT","unit":"mm","value":2.5,"weight":.2}]}
+        var=dict(ref,id="c"*32,method="supersynth",pacni=.4,
+                 features=[dict(ref["features"][0],value=2)])
+        cmp=worker.compare(ref,var)
+        self.assertAlmostEqual(cmp["delta_pacni"],-.1)
+        self.assertAlmostEqual(cmp["contributions"][0]["pacni_delta"],-.1)
+        self.assertIsNone(worker.compare(ref,dict(var,pacni=.1))["contributions"])
+        with self.assertRaises(ValueError):worker.compare(ref,dict(var,study_id="d"*32))
+
+    def test_http_auth_csrf_and_upload(self):
+        import base64
+        import threading
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        with mock.patch.object(server,"ITERATIONS",1), \
+             mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
+            auth={"salt":"ab"*32,"hash":server.password_hash("good",bytes.fromhex("ab"*32))}
+            http=ThreadingHTTPServer(("127.0.0.1",0),server.BaseHTTPRequestHandler)
+            port=http.server_port;origin="http://127.0.0.1:"+str(port)
+            http.RequestHandlerClass=server.handler_factory(self.store,auth,origin,"token")
+            thread=threading.Thread(target=http.serve_forever,daemon=True);thread.start()
+            def request(method,path,body=None,headers=None):
+                connection=HTTPConnection("127.0.0.1",port,timeout=10)
+                try:
+                    connection.request(method,path,body=body,headers=headers or {})
+                    response=connection.getresponse()
+                    return response.status,json.loads(response.read())
+                finally:connection.close()
+            try:
+                self.assertEqual(request("GET","/api/state")[0],401)
+                header={"Authorization":"Basic "+base64.b64encode(b"pacni:good").decode()}
+                self.assertEqual(request("GET","/api/state",headers=header)[0],200)
+                hdr=dict(header,**{"Content-Type":"application/json"})
+                self.assertEqual(request("POST","/api/job",json.dumps(self.request),hdr)[0],403)
+                hdr.update({"Origin":origin,"X-CSRF-Token":"token"})
+                status,job=request("POST","/api/job",json.dumps(self.request),hdr)
+                self.assertEqual(status,201)
+                hdr["Content-Type"]="application/octet-stream"
+                status,_=request("PUT","/api/upload/"+job["id"]+"/1",b"data",hdr)
+                self.assertEqual(status,200)
+                self.assertEqual(request("GET","/api/report/../../auth.json",headers=header)[0],400)
+            finally:
+                http.shutdown();http.server_close();thread.join(timeout=3)
+
+    def test_auth(self):
+        import base64
+        with mock.patch.object(server,"ITERATIONS",1):
+            auth={"salt":"ab"*32,"hash":server.password_hash("good",bytes.fromhex("ab"*32))}
+            def header(s):return "Basic "+base64.b64encode(s.encode()).decode()
+            self.assertTrue(server.authenticated(header("pacni:good"),auth))
+            self.assertFalse(server.authenticated(header("pacni:bad"),auth))
+            self.assertFalse(server.authenticated(header("other:good"),auth))
+
+
+if __name__=="__main__":unittest.main()

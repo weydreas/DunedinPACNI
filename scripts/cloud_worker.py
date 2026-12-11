@@ -1,0 +1,285 @@
+"""Offline, single-job MRI computation. Data paths are external to Git."""
+import csv
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from datetime import datetime, timezone
+
+import model_center as models
+import synthsr_upscale as sr
+import freesurfer_progress as progress
+import mri_pipeline as pipeline
+import console_output as console
+
+CODE = Path(__file__).resolve().parents[1]
+METHODS = ("native", "synthsr", "supersynth", "clinical")
+STATS = ("aseg.stats", "lh.aparc.stats", "rh.aparc.stats")
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sha(path):
+    return sr.file_hash(path)
+
+
+def read_stats(path):
+    measures, rows, columns = {}, [], None
+    if not path.is_file():
+        return measures, rows
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("# Measure "):
+            parts = [x.strip() for x in line[10:].split(",")]
+            if len(parts) == 5:
+                try:
+                    v = float(parts[3])
+                    if math.isfinite(v):
+                        measures[parts[1]] = v
+                except ValueError:
+                    pass
+        elif line.startswith("# ColHeaders"):
+            columns = line.split()[2:]
+        elif line.strip() and not line.startswith("#") and columns:
+            cells = line.split()
+            if len(cells) == len(columns):
+                rows.append(dict(zip(columns, cells)))
+    return measures, rows
+
+
+def metrics(folder):
+    """Absolute regional features plus global measures; missing stays null."""
+    aseg, rows = read_stats(folder / "aseg.stats")
+    left, lh = read_stats(folder / "lh.aparc.stats")
+    right, rh = read_stats(folder / "rh.aparc.stats")
+    def finite(x):
+        try:
+            v = float(x)
+            return v if math.isfinite(v) else None
+        except (ValueError, TypeError):
+            return None
+    def add(*values):
+        return sum(values) if all(v is not None for v in values) else None
+    vol = {r["StructName"]: finite(r.get("Volume_mm3")) for r in rows if "StructName" in r}
+    cortex = []
+    for side, data in (("left", lh), ("right", rh)):
+        for row in data:
+            cortex.append({"region": row["StructName"], "hemisphere": side,
+                           "thickness_mm": finite(row.get("ThickAvg")),
+                           "area_mm2": finite(row.get("SurfArea")),
+                           "gray_mm3": finite(row.get("GrayVol"))})
+    a, b = left.get("MeanThickness"), right.get("MeanThickness")
+    global_values = {
+        "mean_cortical_thickness_mm": (a+b)/2 if a is not None and b is not None else None,
+        "cortical_area_mm2": add(left.get("WhiteSurfArea"), right.get("WhiteSurfArea")),
+        "cortical_gray_mm3": aseg.get("CortexVol"),
+        "cerebral_white_mm3": aseg.get("CerebralWhiteMatterVol"),
+        "subcortical_gray_mm3": aseg.get("SubCortGrayVol"),
+        "total_gray_mm3": aseg.get("TotalGrayVol"),
+        "etiv_mm3": aseg.get("eTIV"),
+        "surface_holes": aseg.get("SurfaceHoles"),
+        "mask_mm3": aseg.get("MaskVol"),
+        "hippocampi_mm3": add(vol.get("Left-Hippocampus"),vol.get("Right-Hippocampus")),
+        "lateral_ventricles_mm3": add(vol.get("Left-Lateral-Ventricle"),vol.get("Right-Lateral-Ventricle")),
+        "caudate_mm3": add(vol.get("Left-Caudate"),vol.get("Right-Caudate")),
+        "putamen_mm3": add(vol.get("Left-Putamen"),vol.get("Right-Putamen")),
+    }
+    if global_values["mask_mm3"] is not None and global_values["etiv_mm3"]:
+        global_values["mask_to_etiv"] = global_values["mask_mm3"]/global_values["etiv_mm3"]
+    return {"global":global_values,"cortex":cortex,"aseg_mm3":vol,
+            "stats_rows":{"aseg":len(rows),"lh":len(lh),"rh":len(rh)},
+            "thickness_definition":"Arithmetic mean of the two hemisphere MeanThickness values"}
+
+
+def compare(reference, variant):
+    """Only matched study/date and identical no-GWR model coefficients."""
+    if (reference["method"] != "native" or
+        reference["study_id"] != variant["study_id"] or
+        reference["exam_date"] != variant["exam_date"]):
+        raise ValueError("Reference must be native, same study and exam date")
+    out = {"reference_id":reference["id"], "global_deltas":{}, "contributions":None,
+           "note":"Technical comparison, not clinical validation; source contrast, acquisition and reconstruction versions may differ.",
+           "same_freesurfer_image":reference.get("freesurfer_image_id")==variant.get("freesurfer_image_id")}
+    for key, v in variant["morphometry"]["global"].items():
+        a = reference["morphometry"]["global"].get(key)
+        if a is not None and v is not None:
+            out["global_deltas"][key] = {"delta":v-a, "pct":100*(v-a)/abs(a) if a else None}
+    ra, rb = reference.get("features"), variant.get("features")
+    if not ra or not rb or reference.get("r_image_id") != variant.get("r_image_id"):
+        return out
+    aa, bb = {x["feature"]:x for x in ra}, {x["feature"]:x for x in rb}
+    if set(aa)!=set(bb) or any(aa[k]["weight"]!=bb[k]["weight"] for k in aa):
+        return out
+    contributions = []
+    for k in aa:
+        a,b = aa[k],bb[k]
+        if a["value"] is None or b["value"] is None:
+            if a["weight"]: return out
+            continue
+        d=b["value"]-a["value"]
+        contributions.append({"feature":k,"group":a["group"],"unit":a["unit"],
+                              "native":a["value"],"variant":b["value"],"delta":d,
+                              "pct_delta":100*d/abs(a["value"]) if a["value"] else None,
+                              "pacni_delta":d*a["weight"]})
+    delta=variant.get("pacni")
+    ref_score=reference.get("pacni")
+    if delta is None or ref_score is None:
+        return out
+    expected=delta-ref_score
+    actual=math.fsum(x["pacni_delta"] for x in contributions)
+    if not math.isclose(actual,expected,rel_tol=1e-8,abs_tol=1e-8):
+        out["attribution_error"]="Contribution sum does not reproduce score delta"
+        return out
+    groups={}
+    for x in contributions:
+        group=groups.setdefault(x["group"],{"signed":0.0,"absolute":0.0,"percent":[],"regions":0})
+        group["signed"]+=x["pacni_delta"];group["absolute"]+=abs(x["pacni_delta"]);group["regions"]+=1
+        if x["pct_delta"] is not None: group["percent"].append(abs(x["pct_delta"]))
+    import statistics
+    for group in groups.values():
+        values=group.pop("percent")
+        group["median_absolute_pct"]=statistics.median(values) if values else None
+    out.update(contributions=sorted(contributions,key=lambda x:abs(x["pacni_delta"]),reverse=True),
+               groups=groups,delta_pacni=expected,closure_error=actual-expected)
+    return out
+
+
+def input_image(job, meta, convert):
+    if meta["format"] == "nifti":
+        path=job/"input"/("000001"+meta["extension"])
+    else:
+        converted=job/"converted";converted.mkdir()
+        # Dedicated offline rootless container; no DICOM parser on the host.
+        convert(converted)
+        items=list(converted.glob("*.nii.gz"))+list(converted.glob("*.nii"))
+        if len(items)!=1:
+            raise RuntimeError("Select exactly one DICOM series folder; conversion produced "+str(len(items))+" volumes")
+        path=items[0]
+    geometry=sr.nifti_info(path)
+    if not geometry or geometry["volumes"]!=1 or min(geometry["shape"])<8 or \
+       any(not math.isfinite(v) or v<=0 for v in geometry["voxel_mm"]):
+        raise RuntimeError("Expected one valid three-dimensional NIfTI")
+    if math.prod(geometry["shape"])>512**3 or min(a*b for a,b in zip(geometry["shape"],geometry["voxel_mm"]))<90:
+        raise RuntimeError("Input dimensions/coverage outside research pilot limits")
+    if meta["method"]=="native" and (meta["contrast"]!="T1" or max(geometry["voxel_mm"])>1.5):
+        raise RuntimeError("Native method requires operator-confirmed high-resolution anatomical T1")
+    return path,geometry
+
+
+def run(job, meta, shared):
+    method=meta["method"]
+    if method not in METHODS: raise ValueError("Unknown method")
+    license_file=shared/"license.txt"
+    if not license_file.is_file(): raise RuntimeError("Server FreeSurfer license missing")
+    if not models.sr.engine().startswith("RUNNING"): raise RuntimeError("Docker Linux engine unavailable")
+    security=models.sr.capture(["docker","info","--format","{{json .SecurityOptions}}"])
+    if security.returncode or "name=rootless" not in security.stdout:
+        raise RuntimeError("Cloud pilot requires isolated rootless Docker")
+    fs7=models.sr.local_image(pipeline.FS_IMAGE)
+    r_image=models.sr.local_image(pipeline.R_IMAGE)
+    if not r_image or (method!="clinical" and not fs7):
+        raise RuntimeError("Prepare local FreeSurfer 7.4.1 and PACNI R images first")
+    available=int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:")))*1024
+    budget=min(int(available/1024**3)-4,int(models.docker_memory_gib())-2)
+    if budget < (24 if method=="supersynth" else 8):
+        raise RuntimeError("Insufficient currently available RAM with server reserve")
+    if shutil.disk_usage(job).free < 15*1024**3: raise RuntimeError("Need at least 15 GiB free scratch space")
+    sid="pacni_"+meta["id"]
+    subjects=job/"subjects";subjects.mkdir()
+    folder=subjects/sid
+    generated=job/"generated";generated.mkdir()
+    output=job/"scoring";output.mkdir()
+    threads=str(min(os.cpu_count() or 2,8))
+    def mount(p,t,ro=True):
+        return ["--mount","type=bind,source="+str(p.resolve())+",target="+t+(",readonly" if ro else "")]
+    def execute(image,args,mounts,label,entry=None):
+        cmd=["docker","run","--rm","--pull","never","--network","none","--label","pacni.cloud.job="+meta["id"],
+             "--memory",str(budget)+"g","--cpus",threads,"-e","CUDA_VISIBLE_DEVICES=",
+             "-e","SUBJECTS_DIR=/subjects","-e","FS_LICENSE=/pacni-license.txt"]
+        for m in mounts: cmd.extend(m)
+        if entry: cmd.extend(["--entrypoint",entry])
+        console.run_logged(cmd+[image,*args],job/"logs",label)
+    def convert(output_dir):
+        image=models.sr.local_image("dunedinpacni-dicom:local")
+        if not image: raise RuntimeError("Prepare local DICOM converter image first (see deployment guide)")
+        execute(image,["-z","y","-b","n","-ba","y","-f","series_%s","-o","/converted","/dicom"],
+                [mount(job/"input","/dicom"),mount(output_dir,"/converted",False)],"DICOM-conversion")
+    path,geom=input_image(job,meta,convert)
+    ext=".nii.gz" if path.name.endswith(".nii.gz") else ".nii"
+    src="/source"+ext
+    license_mount=mount(license_file,"/pacni-license.txt")
+    common=[mount(subjects,"/subjects",False),license_mount]
+    used_image=fs7; model_hash=None; runtime_image=None
+    if method=="synthsr":
+        image=models.sr.local_image(models.sr.image_name())
+        if not image or models.sr.cache_state(CODE)!="VERIFIED": raise RuntimeError("Prepare SynthSR in Model Center first")
+        models.sr.verify_runtime(image);model_hash=models.sr.MODEL_SHA;runtime_image=image
+        execute(image,["--model","/pacni-model.h5","--i",src,"--o","/output/T1.nii.gz","--cpu","--threads",threads],
+                [mount(path,src),mount(models.sr.model_path(CODE),"/pacni-model.h5"),mount(generated,"/output",False)],"SynthSR")
+    elif method in ("supersynth","clinical"):
+        image=models.runtime_id();super_ok,clinical_ok=models.probe_runtime(image)
+        if not image or not (super_ok if method=="supersynth" else clinical_ok): raise RuntimeError("Prepare shared FreeSurfer 8.2 runtime first")
+        runtime_image=image
+        if method=="supersynth":
+            state,model_hash=models.super_state(CODE)
+            if not model_hash: raise RuntimeError("SuperSynth weights not verified locally: "+state)
+            script='exec fspython "$FREESURFER_HOME/python/packages/SuperSynth/scripts/inference.py" "$@" --model_file /pacni-model.pth --test_time_flipping'
+            execute(image,["-c",script,"supersynth","--i",src,"--o","/output","--mode","invivo","--threads",threads,"--device","cpu"],
+                    [mount(path,src),mount(models.cache_paths(CODE)[0],"/pacni-model.pth"),mount(generated,"/output",False),license_mount],"SuperSynth","bash")
+            execute(fs7,["mri_convert","/output/SynthT1.mgz","/output/T1.nii.gz"],
+                    [mount(generated,"/output",False),license_mount],"Convert-SuperSynth")
+        else:
+            used_image=image
+            execute(image,["recon-all-clinical.sh","-i",src,"-subjid",sid,"-threads",threads,"-sdir","/subjects"],
+                    [mount(path,src),*common],"Recon-all-clinical")
+            log=folder/"scripts"/"recon-all-clinical.log"
+            if not log.is_file() or "All done!" not in log.read_text(errors="replace") or (folder/"scripts"/"IsRunning.lh+rh").exists():
+                raise RuntimeError("Clinical reconstruction completion not confirmed")
+    if method!="clinical":
+        t1=path if method=="native" else generated/"T1.nii.gz"
+        if method!="native":
+            g=sr.nifti_info(t1)
+            if not g or g["volumes"]!=1 or any(not .9<=v<=1.1 for v in g["voxel_mm"]): raise RuntimeError("Invalid synthetic 1 mm image")
+        ext=".nii.gz" if t1.name.endswith(".nii.gz") else ".nii"
+        with progress.track(folder,subjects,history=shared/"progress-history"):
+            execute(fs7,["recon-all","-sd","/subjects","-s",sid,"-i","/t1"+ext,"-all","-parallel","-openmp",threads],
+                    [mount(t1,"/t1"+ext),*common],"FreeSurfer")
+        if not (folder/"scripts"/"recon-all.done").is_file(): raise RuntimeError("Missing FreeSurfer completion marker")
+    morphology=metrics(folder/"stats")
+    report={"schema":1,"id":meta["id"],"study_id":meta["study_id"],"exam_date":meta["exam_date"],
+            "started_utc":meta["started_utc"],"finished_utc":now(),"method":method,
+            "contrast":meta["contrast"],"source_format":meta["format"],"source_geometry":geom,
+            "source_sha256":sha(path),"freesurfer_image_id":used_image,"runtime_image_id":runtime_image,
+            "weight_sha256":model_hash,"r_image_id":r_image,"gwr_used":False,"visual_qc":"not_performed",
+            "morphometry":morphology,"pacni":None,"features":None,
+            "status":"pacni_blocked","structural_qc":"fail",
+            "note":"Research only. PACNI is a pace score, not age in years. Synthetic/clinical inputs are not validated for longitudinal clinical use."}
+    counts=morphology["stats_rows"]
+    if counts["aseg"]<35 or counts["lh"]<30 or counts["rh"]<30:
+        report["reason"]="Missing/incomplete standard FreeSurfer statistics"
+        return report
+    report["structural_qc"]="pass"
+    (output/"sublist.csv").write_text("ID\n"+sid+"\n",encoding="ascii")
+    try:
+        execute(r_image,["Rscript","/audit.R","/subjects","/results"],
+                [mount(subjects,"/subjects"),mount(output,"/results",False),
+                 mount(CODE/"scripts"/"cloud_score.R","/audit.R"),
+                 mount(CODE/"scripts"/"compare_morphometry.R","/compare.R")],"DunedinPACNI")
+        csvs=list(output.glob("*_df_pacni.csv"))
+        if len(csvs)!=1: raise RuntimeError("Expected one score CSV")
+        value=pipeline.read_score(csvs[0],sid)
+        with (output/"features.csv").open(newline="",encoding="utf-8") as f:
+            features=[{"feature":x["feature"],"group":x["group"],"unit":x["unit"],
+                       "value":None if x["native"]=="NA" else float(x["native"]),
+                       "weight":float(x["weight"])} for x in csv.DictReader(f)]
+        if not features or len({x["feature"] for x in features})!=len(features): raise RuntimeError("Invalid feature export")
+        report.update(status="complete",pacni=value,features=features)
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError,pipeline.PipelineError) as error:
+        report["reason"]="Score/feature validation failed: "+type(error).__name__
+    report["finished_utc"]=now()
+    return report

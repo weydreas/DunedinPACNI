@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DunedinPACNI Cloud</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body><main><header><div><h1>DunedinPACNI <small>Cloud</small></h1><p>Исследовательская морфометрия · локальный носитель, удалённые вычисления</p></div><span id="connection">Подключение…</span></header>
+<nav aria-label="Разделы"><button data-tab="local" class="selected">Локальное хранилище</button><button data-tab="reports">Отчёты <span id="reportCount"></span></button><button data-tab="models">Нейросети</button></nav>
+<section id="local"><h2>Исходное исследование</h2><button id="pick">Выбрать папку на диске / флешке</button><p id="folder">Папка не подключена.</p><p id="compat" class="muted"></p>
+<label>Дата обследования <input type="date" id="exam"></label>
+<label>Серия <select id="series"><option value="">Выберите папку</option></select></label>
+<p id="sourceInfo" class="muted"></p>
+<label>Контраст (подтвердить по оригиналу) <select id="contrast"><option value="">Выбрать</option><option>T1</option><option>T2</option><option>FLAIR</option><option value="other">Другой</option></select></label>
+<label>Метод <select id="method"><option value="supersynth">SuperSynth</option><option value="clinical">Recon-all-clinical</option><option value="native">Native FreeSurfer</option><option value="synthsr">SynthSR v2</option></select></label>
+<label class="check"><input type="checkbox" id="consent"> Я разрешаю передачу выбранной серии на защищённый VDS для временной обработки и хранение серверной копии отчёта.</label>
+<button id="run" disabled>Запустить расчёт</button><progress id="upload" max="100" value="0" hidden></progress><p id="uploadText"></p>
+<p class="muted">Выберите одну папку исследования с NIfTI и/или подпапками DICOM-серий (до трёх уровней). Дата указывается отдельно, не берётся из даты файла. Исходные файлы не изменяются.</p>
+<h3>Локальные отчёты</h3><div id="localReports">Подключите папку.</div></section>
+<section id="reports" hidden><h2>Серверные отчёты</h2><p class="muted">Отчёты конфиденциальны. Удаление серверной копии не удаляет файлы на флешке.</p><div id="reportList"></div><article id="detail" hidden><h3 id="detailTitle"></h3><div id="metrics"></div><div class="actions"><button id="save">Сохранить рядом с МРТ</button><button id="download">Скачать JSON</button><button id="remove" class="danger">Удалить с сервера</button></div><p id="saved"></p></article></section>
+<section id="models" hidden><h2>Центр нейросетей</h2><p>Статус веса и runtime проверяется непосредственно на VDS.</p><pre id="modelOutput">Нажмите «Проверить модели».</pre><div class="actions">
+<button data-model="status">Проверить модели</button><button data-model="download-super">Загрузить SuperSynth</button><button data-model="install-runtime">Установить FreeSurfer 8.2</button><button data-model="prepare-synthsr">Подготовить SynthSR</button>
+<button data-model="delete-synthsr" class="danger">Удалить веса SynthSR</button><button data-model="delete-super" class="danger">Удалить веса SuperSynth</button><button data-model="delete-synthsr-image" class="danger">Удалить образ SynthSR</button></div><p class="muted">Установка крупных образов требует проверки ресурсов. Удаление весов не удаляет отчёты. Не запускайте другие процессы управления моделями параллельно.</p></section>
+<section id="tasks"><h2>Вычисления на VDS</h2><p id="active">Нет активной задачи</p><div id="bars"></div><label>Задача <select id="jobs"></select></label><p id="stage"></p><details><summary>Диагностика задачи</summary><pre id="output"></pre></details><button id="discard" class="danger" disabled>Удалить выбранную задачу / отменить неполную загрузку</button></section>
+<p id="error" role="alert"></p><footer>Research only. PACNI — темп старения, а не возраст в годах. Визуальный QC не выполнен.</footer></main></body></html>

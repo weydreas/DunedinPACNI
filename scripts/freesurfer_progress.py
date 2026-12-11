@@ -375,10 +375,10 @@ def emit(message):
 
 
 @contextmanager
-def track(folder, subjects, interval=30):
+def track(folder, subjects, interval=30, history=None):
     """Observer failure never stops recon-all; preserve its original exit semantics."""
     stop = threading.Event()
-    history = subjects.parent / "progress-history"
+    history = subjects.parent / "progress-history" if history is None else history
 
     def observer():
         records = []

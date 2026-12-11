@@ -12,3 +12,17 @@ __pycache__/
 
 # Persistent local model weights (never commit large model files).
 /models/
+
+# Private cloud data must live outside this checkout; defense in depth.
+/cloud-data/
+/web-data/
+*.nii
+*.nii.gz
+*.dcm
+*.ima
+*.mgz
+*.mgh
+*.h5
+*.pth
+*.pem
+*.key
