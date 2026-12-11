@@ -1,0 +1,266 @@
+"""Explicit local model management. No MRI access and no downloads on status."""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+FS82 = "freesurfer/freesurfer@sha256:5648104ca75a24f6ee5a8786146f99b405c2bda1da12bff723a15056da8ddf6b"
+WEIGHT = "SuperSynth_August_2025.pth"
+URL = "https://ftp.nmr.mgh.harvard.edu/pub/dist/lcnpublic/dist/SuperSynth_Iglesias_2025/" + WEIGHT
+MAX_BYTES = 2 * 1024**3
+CLINICAL_WEIGHTS = ("synthseg_robust_2.0.h5", "synthseg_parc_2.0.h5",
+                    "synthseg_qc_2.0.h5", "synthsr_v20_230130.h5",
+                    "synthsurf_v10_230420.h5")
+
+
+def sibling(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().with_name(name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sr = sibling("synthsr_runtime")
+
+
+def cache_paths(root=ROOT):
+    folder = root / "models" / "supersynth" / "august-2025"
+    return folder / WEIGHT, folder / "download.json", folder / (WEIGHT + ".part")
+
+
+def safe_path(path, root=ROOT):
+    # Reject redirected model directories, including Windows junctions.
+    base = root.resolve()
+    if not path.resolve().is_relative_to(base):
+        raise RuntimeError("Model path escapes project")
+    for item in (path, *path.parents):
+        if item == root:
+            break
+        if item.is_symlink() or getattr(item, "is_junction", lambda: False)():
+            raise RuntimeError("Refusing redirected model path")
+    return path
+
+
+def super_state(root=ROOT):
+    try:
+        w, meta, part = [safe_path(p, root) for p in cache_paths(root)]
+        if not w.is_file():
+            return ("PARTIAL DOWNLOAD" if part.is_file() else "MISSING", None)
+        data = json.loads(meta.read_text(encoding="utf-8"))
+        if data.get("source") != URL or data.get("bytes") != w.stat().st_size:
+            return ("UNVERIFIED", None)
+        digest = sr.digest(w)
+        if digest != data.get("sha256"):
+            return ("INVALID", None)
+        return ("DOWNLOADED (local SHA-256 recorded)", digest)
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return ("UNVERIFIED / UNREADABLE", None)
+
+
+def runtime_id():
+    return sr.local_image(FS82)
+
+
+def probe_runtime(image):
+    if not image:
+        return False, False
+    script = ('set -e; test -n "$FREESURFER_HOME"; '
+              'if command -v mri_super_synth >/dev/null && command -v fspython >/dev/null '
+              '&& test -s "$FREESURFER_HOME/python/packages/SuperSynth/atlas/atlas.qc_seg.nii.gz"; '
+              'then echo SUPER_OK; fi; '
+              'if command -v recon-all-clinical.sh >/dev/null && ' +
+              ' && '.join('test -s "$FREESURFER_HOME/models/' + name + '"' for name in CLINICAL_WEIGHTS) +
+              '; then echo CLINICAL_OK; fi')
+    result = sr.capture(["docker", "run", "--rm", "--pull", "never", "--network", "none",
+                         "--entrypoint", "bash", image, "-c", script], 90)
+    if result.returncode:
+        raise RuntimeError("FreeSurfer 8.2 probe failed; inspect Docker installation")
+    lines = result.stdout.splitlines()
+    return "SUPER_OK" in lines, "CLINICAL_OK" in lines
+
+
+def docker_memory_gib():
+    result = sr.capture(["docker", "info", "--format", "{{.MemTotal}}"])
+    if result.returncode:
+        raise RuntimeError("Docker memory limit unavailable")
+    value = int(result.stdout.strip())
+    if value <= 0:
+        raise RuntimeError("Invalid Docker memory limit")
+    return value / 1024**3
+
+
+def print_status(root=ROOT):
+    w, _, part = cache_paths(root)
+    print("Neural model center - local only")
+    for key, value in sr.readiness(root, adopt_local=False).items():
+        print("{:<36} {}".format(key, value))
+    state, _ = super_state(root)
+    print("{:<36} {}".format("SuperSynth weights", state))
+    for label, file in (("SuperSynth cache", w), ("Partial download", part), ("SynthSR host cache", sr.model_path(root))):
+        try:
+            if safe_path(file, root).is_file():
+                print("{:<36} {:.1f} MiB".format(label, file.stat().st_size / 1024**2))
+        except (OSError, RuntimeError):
+            print(label + ": unreadable")
+    print("Project drive free: {:.1f} GiB".format(shutil.disk_usage(root).free / 1024**3))
+    if not sr.engine().startswith("RUNNING"):
+        print("FreeSurfer 8.2 runtime / clinical weights: UNKNOWN (Docker unavailable)")
+        return
+    try:
+        print("Docker Linux VM total RAM: {:.1f} GiB".format(docker_memory_gib()))
+        image = runtime_id()
+        print("FreeSurfer 8.2 shared runtime:", "PRESENT" if image else "MISSING")
+        if image:
+            super_ok, clinical_ok = probe_runtime(image)
+            print("SuperSynth runtime:", "FILES PRESENT" if super_ok else "INCOMPLETE")
+            print("Recon-all-clinical required weights:", "PRESENT in shared image" if clinical_ok else "INCOMPLETE")
+        else:
+            print("Recon-all-clinical required weights: NOT AVAILABLE in selected runtime")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print("Runtime inspection unavailable:", error)
+    print("Presence does not certify successful inference. Docker disk may be on another drive.")
+
+
+def download_super(root=ROOT):
+    state, _ = super_state(root)
+    if state.startswith("DOWNLOADED"):
+        print("SuperSynth cached weights already match recorded SHA-256.")
+        return
+    if state not in ("MISSING", "PARTIAL DOWNLOAD"):
+        raise RuntimeError("Existing weight file is unverified; preserve it or explicitly delete cache")
+    w, meta, part = [safe_path(p, root) for p in cache_paths(root)]
+    w.parent.mkdir(parents=True, exist_ok=True)
+    curl = shutil.which("curl.exe" if os.name == "nt" else "curl")
+    if not curl:
+        raise RuntimeError("curl is required")
+    if shutil.disk_usage(root).free < MAX_BYTES:
+        raise RuntimeError("Less than 2 GiB free on project drive")
+    print("Downloading official SuperSynth weights; partial file is retained on interruption.", flush=True)
+    with sr.download_lock(w.parent / ".download.lock"):
+        if super_state(root)[0].startswith("DOWNLOADED"):
+            return
+        if w.exists() or meta.exists():
+            raise RuntimeError("Unexpected existing weight/metadata; refusing overwrite")
+        subprocess.run([curl, "-q", "--fail", "--location", "--proto", "=https",
+                        "--proto-redir", "=https", "--retry", "3", "--max-filesize", str(MAX_BYTES),
+                        "--continue-at", "-", "--output", str(part), URL], check=True)
+        if not 100*1024**2 < part.stat().st_size <= MAX_BYTES:
+            raise RuntimeError("Unexpected checkpoint size; preserved partial file")
+        # Validate ZIP container and CRCs without executing the PyTorch pickle.
+        with zipfile.ZipFile(part) as z:
+            if not any(n.endswith("/data.pkl") for n in z.namelist()) or z.testzip() is not None:
+                raise RuntimeError("Invalid PyTorch checkpoint archive")
+        data = {"source": URL, "bytes": part.stat().st_size, "sha256": sr.digest(part),
+                "verification": "Official HTTPS source, ZIP CRC, local SHA-256; no publisher hash available"}
+        # Never describe a locally recorded digest as an upstream signature.
+        tmp = meta.with_suffix(".tmp")
+        safe_path(tmp, root)
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(part, w)
+        os.replace(tmp, meta)
+        print("SuperSynth local SHA-256:", data["sha256"])
+
+
+def install_runtime():
+    if runtime_id():
+        print("Shared FreeSurfer 8.2 image already present.")
+    else:
+        print("Official image: 13.31 GB compressed; unpacked storage is substantially larger.")
+        print("Check Docker Desktop disk image free space before proceeding.")
+        if input("Type DOWNLOAD 8.2 to pull: ").strip() != "DOWNLOAD 8.2":
+            print("Cancelled.")
+            return
+        subprocess.run(["docker", "pull", FS82], check=True)
+    image = runtime_id()
+    if not image:
+        raise RuntimeError("Pinned runtime unavailable after pull")
+    print("Runtime probe (SuperSynth, Recon-all-clinical):", probe_runtime(image))
+
+
+def require_idle():
+    result = sr.capture(["docker", "ps", "-q"])
+    if result.returncode or result.stdout.strip():
+        raise RuntimeError("Stop active containers before deleting model files; no files removed")
+
+
+def remove_cache(kind, root=ROOT):
+    if kind == "synthsr":
+        paths = [sr.model_path(root)]
+    elif kind == "supersynth":
+        paths = list(cache_paths(root))
+    else:
+        raise ValueError("Unknown cache")
+    paths = [safe_path(p, root) for p in paths]
+    existing = [p for p in paths if p.exists()]
+    if any(not p.is_file() for p in existing):
+        raise RuntimeError("Unexpected directory in cache; nothing removed")
+    print("Remove only the following model files (not MRI or results):")
+    for p in existing:
+        print(" ", p, p.stat().st_size, "bytes")
+    if not existing or input("Type DELETE " + kind + " to confirm: ").strip() != "DELETE " + kind:
+        print("Cancelled or nothing to remove.")
+        return
+    # Use the same lock as the downloader; do not delete an in-progress
+    # partial download or weights being published by another launcher.
+    lock = safe_path(paths[0].parent / ".download.lock", root)
+    with sr.download_lock(lock):
+        require_idle()
+        for p in existing:
+            safe_path(p, root).unlink(missing_ok=True)
+    print("Cache removed. Existing inference outputs and calculations are unchanged.")
+    if kind == "synthsr":
+        print("Legacy SynthSR image can still contain the same weights. Explicitly preparing it can restore them.")
+
+
+def remove_synthsr_image():
+    image = sr.local_image(sr.DEFAULT_IMAGE)
+    if not image:
+        print("Dedicated default SynthSR image not present.")
+        return
+    sr.verify_runtime(image)
+    print("Remove only dedicated image tag:", sr.DEFAULT_IMAGE)
+    if input("Type DELETE IMAGE to confirm: ").strip() != "DELETE IMAGE":
+        return
+    require_idle()
+    subprocess.run(["docker", "image", "rm", sr.DEFAULT_IMAGE], check=True)
+    print("Image tag removed; shared layers may remain. No prune was performed.")
+
+
+def menu():
+    while True:
+        print_status()
+        print("\n1. Refresh\n2. Download/prepare SynthSR v2\n3. Download SuperSynth weights")
+        print("4. Install shared FreeSurfer 8.2 runtime (also Recon-all-clinical)")
+        print("5. Delete SynthSR host weights\n6. Delete SuperSynth host weights")
+        print("7. Remove dedicated SynthSR Docker image\n0. Back to patients")
+        pick = input("Choose model action: ").strip()
+        if pick == "0":
+            return
+        try:
+            if pick == "2":
+                sr.prepare()
+            elif pick == "3":
+                if input("Type DOWNLOAD to fetch official SuperSynth checkpoint: ").strip() == "DOWNLOAD":
+                    download_super()
+            elif pick == "4":
+                install_runtime()
+            elif pick == "5":
+                remove_cache("synthsr")
+            elif pick == "6":
+                remove_cache("supersynth")
+            elif pick == "7":
+                remove_synthsr_image()
+            elif pick == "1":
+                continue
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
+            print("ERROR:", error)
+        input("Press Enter to continue: ")
+
+
+if __name__ == "__main__":
+    menu()

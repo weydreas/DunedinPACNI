@@ -27,7 +27,7 @@ function Invoke-LicenseSetup {
 }
 
 function Invoke-Pipeline([string]$Action, [string]$Study) {
-    if ($Action -in @('preflight', 'recon', 'all', 'all-synthsr') -and -not (Test-Path -LiteralPath $FreeSurferLicense)) {
+    if ($Action -in @('preflight', 'recon', 'all', 'all-synthsr', 'supersynth', 'clinical') -and -not (Test-Path -LiteralPath $FreeSurferLicense)) {
         Write-Host 'FreeSurfer license is not installed; starting one-time setup.' -ForegroundColor Yellow
         $licenseReady = Invoke-LicenseSetup
         if (-not $licenseReady) {
@@ -136,6 +136,8 @@ function Show-StudyMenu([object]$SelectedScan) {
             Write-Host '15. Select existing SynthSR variant (no recomputation)'
             Write-Host '16. Score original MRI without GWR (separate experiment)'
             Write-Host '17. Compare regional morphometry and PACNI contributions'
+            Write-Host '18. SuperSynth experiment (research-only, no GWR)'
+            Write-Host '19. Recon-all-clinical experiment (research-only)'
             Write-Host '0. Back to patient MRI list'
             $action = Read-Host 'Choose action'
             if ($action -eq '0') { break }
@@ -157,6 +159,8 @@ function Show-StudyMenu([object]$SelectedScan) {
                 '15' { Invoke-Pipeline 'select-synthsr' $Study }
                 '16' { Invoke-Pipeline 'score-no-gwr' $Study }
                 '17' { Invoke-Pipeline 'compare-morphometry' $Study }
+                '18' { Invoke-Pipeline 'supersynth' $Study }
+                '19' { Invoke-Pipeline 'clinical' $Study }
             }
         }
     } finally {
@@ -276,7 +280,7 @@ while ($true) {
     Write-Host "Project: $Root"
     Write-Host ''
     try {
-        $readinessArgs = @($Prefix) + @((Join-Path $Root 'scripts\synthsr_runtime.py'), 'status')
+        $readinessArgs = @($Prefix) + @((Join-Path $Root 'scripts\synthsr_runtime.py'), 'status-readonly')
         & $Python @readinessArgs | ForEach-Object { Write-Host $_ }
         if ($LASTEXITCODE -ne 0) { Write-Host 'Environment readiness unavailable.' -ForegroundColor Yellow }
     } catch {
@@ -301,6 +305,7 @@ while ($true) {
         }
         Write-Host 'Choose D to review and explicitly register these identities.'
     }
+    Write-Host 'M. Neural model center (check, download, delete local weights)'
     Write-Host 'N. Create patient (letters, numbers and spaces)'
     if ($state.unassigned_legacy_studies.Count -gt 0) {
         Write-Host ("A. Assign {0} existing legacy MRI folders to a patient" -f $state.unassigned_legacy_studies.Count)
@@ -309,6 +314,11 @@ while ($true) {
     Write-Host '0. Exit'
     $pick = Read-Host 'Select patient or action'
     if ($pick -eq '0') { break }
+    if ($pick -eq 'M') {
+        $modelArgs = @($Prefix) + @(Join-Path $Root 'scripts\model_center.py')
+        & $Python @modelArgs
+        continue
+    }
     if ($pick -eq 'N') {
         $label = Read-Host 'Patient surname/initials or anonymous code'
         if ($label) { Invoke-PatientAction 'create' $label '' }

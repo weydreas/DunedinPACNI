@@ -9,11 +9,15 @@ $global:MenuTestIndex = 0
 
 function global:py {
     $tokens = @($args)
+    if ($tokens.Count -eq 2 -and [System.IO.Path]::GetFileName([string]$tokens[1]) -eq 'model_center.py') {
+        $global:LASTEXITCODE = 0
+        return 'TEST MODEL CENTER OPENED'
+    }
     if ($tokens.Count -lt 3) { throw 'Unexpected Python launcher arguments' }
     $scriptName = [System.IO.Path]::GetFileName([string]$tokens[1])
     $command = [string]$tokens[2]
     $global:LASTEXITCODE = 0
-    if ($scriptName -eq 'synthsr_runtime.py' -and $command -eq 'status') {
+    if ($scriptName -eq 'synthsr_runtime.py' -and $command -eq 'status-readonly') {
         return @('Local environment readiness (no downloads)', 'Docker Linux Engine RUNNING', 'SynthSR image PRESENT', 'SynthSR weights (SHA-256) VERIFIED')
     }
     if ($scriptName -eq 'patient_cli.py') {
@@ -79,7 +83,8 @@ function Test-MenuCase {
         $display -notmatch 'SynthSR weights \(SHA-256\) VERIFIED') {
         throw 'Startup readiness table is missing'
     }
-    if ($display -notmatch 'DunedinPACNI - Patients' -or
+    if ($display -notmatch 'M. Neural model center' -or
+        $display -notmatch 'DunedinPACNI - Patients' -or
         $display -notmatch 'Patient: TEST ALPHA' -or
         $display -notmatch 'Level 2 of 3: MRI studies' -or
         $display -notmatch ('Attached MRI studies: ' + $Count)) {
@@ -96,13 +101,21 @@ function Test-MenuCase {
         }
         foreach ($expected in @('1. Stage 0:', '6. Full pipeline',
                                '11. Upscale your MRI', '12. Process upscaled MRI',
-                               '13. Show upscaled MRI report', '14. Calculation history', '15. Select existing SynthSR variant', '16. Score original MRI without GWR', '17. Compare regional morphometry', '0. Back to patient MRI list')) {
+                               '13. Show upscaled MRI report', '14. Calculation history', '15. Select existing SynthSR variant', '16. Score original MRI without GWR', '17. Compare regional morphometry', '18. SuperSynth experiment', '19. Recon-all-clinical experiment', '0. Back to patient MRI list')) {
             if (-not $display.Contains($expected)) {
                 throw ('Original MRI pipeline action missing: ' + $expected)
             }
         }
     }
     [Console]::WriteLine('PASS: ' + $Count + ' patient MRI studies')
+}
+
+$global:MenuTestCount = 1
+$global:MenuTestAnswers = @('M', '0')
+$global:MenuTestIndex = 0
+$modelDisplay = (& $launcher 6>&1 | Out-String)
+if ($global:MenuTestIndex -ne 2 -or $modelDisplay -notmatch 'TEST MODEL CENTER OPENED') {
+    throw 'Model center route failed'
 }
 
 Test-MenuCase -Count 0 -Inputs @('1', '0', '0') -ChosenMRI ''

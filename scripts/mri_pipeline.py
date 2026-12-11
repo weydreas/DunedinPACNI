@@ -823,6 +823,24 @@ def experiment_history(study):
                 except (OSError, ValueError, TypeError):
                     continue
                 add(folder, native, "original", {"status": "legacy manual; no-GWR label unverified"}, file)
+    # Alternative reconstructions have their own isolated experiment directories.
+    alt = RESULTS / native / "alternatives"
+    for method in ("supersynth", "clinical"):
+        for run in sorted((alt / method).glob("run-*")):
+            meta = metadata(run / "run.json")
+            if not meta or meta.get("native_id") != native or meta.get("method") != method:
+                continue
+            value = None
+            if meta.get("status") == "complete":
+                try:
+                    value = read_score(run / "pacni.csv", meta["subject_id"])
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+            rows.append({"subject_id": meta.get("subject_id", ""), "variant": method,
+                         "source": method + ": " + str(meta.get("source_description", "")),
+                         "model": "no GWR", "pacni": value,
+                         "status": meta.get("status", "unknown"), "path": str(run / "run.json"),
+                         "started_utc": meta.get("started_utc"), "selectable": False})
     # Also show generated variants that have not yet been scored.
     represented = {row["subject_id"] for row in rows}
     for sid, item in variants.items():
@@ -849,7 +867,7 @@ def show_experiment_history(study):
         print("   ", row["subject_id"], "|", row["started_utc"] or "legacy time not recorded")
         print("   ", row["path"])
         if not row["selectable"]:
-            print("    Historical derivative lacks a verified manifest; view only.")
+            print("    Historical/isolated experiment; view only.")
     print("Research only. Visual segmentation QC has not been performed automatically.")
     print("Different GWR modes and synthetic inputs are not interchangeable.")
 
@@ -1008,7 +1026,7 @@ def compare_study_metadata():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["list", "convert", "preflight", "recon", "qc", "score", "all", "compare", "report", "upscale", "all-synthsr", "report-synthsr", "upscale-status", "history", "select-synthsr", "score-no-gwr", "compare-morphometry"])
+    parser.add_argument("command", choices=["list", "convert", "preflight", "recon", "qc", "score", "all", "compare", "report", "upscale", "all-synthsr", "report-synthsr", "upscale-status", "history", "select-synthsr", "score-no-gwr", "compare-morphometry", "supersynth", "clinical"])
     parser.add_argument("study", nargs="?")
     args = parser.parse_args()
     if args.command == "compare":
@@ -1045,6 +1063,16 @@ def main():
     if args.command == "select-synthsr":
         try:
             upscaler().choose_variant(study)
+        except Exception as error:
+            raise PipelineError(str(error)) from error
+        return
+    if args.command in ("supersynth", "clinical"):
+        path = Path(__file__).resolve().with_name("alternative_reconstruction.py")
+        spec = importlib.util.spec_from_file_location("alternative_reconstruction", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        try:
+            mod.run(study, args.command, sys.modules[__name__])
         except Exception as error:
             raise PipelineError(str(error)) from error
         return
