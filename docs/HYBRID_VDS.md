@@ -67,3 +67,28 @@ For demo use synthetic fixtures; real model/clinical/VDS acceptance
 is still required. No cloud inference is executed on GitHub runners.
 
 Build the isolated converter image explicitly with docker build -f docker/Dockerfile.dicom -t dunedinpacni-dicom:local . (no patient data in context). The service refuses host DICOM conversion. Select one study folder; its NIfTI and DICOM-series subfolders are scanned to a bounded depth of three.
+
+
+## Private reverse proxy
+
+Use a dedicated DNS hostname resolving internally to the proxy, not a
+public HTTP listener. The backend supports explicit proxy mode only with
+TLS, a single private bind IP and a distinct private IPv4 proxy peer.
+Example arguments: --bind 192.168.10.20 --port 18766 --cert /private/backend.crt
+--key /private/backend.key --proxy-origin https://pacni.example.test
+--proxy-peer 192.168.10.11. The server checks the actual socket peer, exact
+Host, Origin and CSRF token. It does not trust X-Forwarded-For or rewrite
+Origin. The proxy must preserve the browser Host, Authorization and Origin.
+Use trusted HTTPS on the browser side, HTTPS on the backend, and configure
+the proxy to verify the backend certificate against a dedicated trusted
+certificate/CA and matching DNS SAN. Restrict ingress at the proxy to the
+approved LAN/VPN source ranges and, if possible, at the backend firewall to
+the proxy IP. Do not expose a public route. Keep keys outside Git; never
+transfer a backend private key to the proxy. Use per-host configuration:
+client_max_body_size 2g; proxy_request_buffering off; proxy_buffering off;
+proxy_max_temp_file_size 0; proxy_read_timeout 180s; proxy_send_timeout 180s.
+Verify the effective Nginx configuration and test authentication, Origin
+checks, backend certificate verification, and deny from outside the VPN
+with no medical data before actual use. Stop any running job before changing
+service configuration. Direct backend access is intentionally rejected
+when proxy mode is active.
