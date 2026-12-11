@@ -133,6 +133,52 @@ class CloudTests(unittest.TestCase):
                     server.initialize(self.root)
             self.assertFalse((self.root / "auth.json").exists())
 
+    def test_proxy_origin(self):
+        origin="https://pacni.example.test"
+        self.assertEqual(server.proxy_origin("192.168.10.20",18766,Path("cert"),Path("key"),origin,"192.168.10.11"),origin)
+        self.assertEqual(server.proxy_origin("127.0.0.1",18766,None,None,None,None),"http://127.0.0.1:18766")
+        for bad in ("http://pacni.example.test","https://pacni.example.test/","https://pacni.example.test:8443","https://a@pacni.example.test","https://pacni.example.test?x=1"):
+            with self.assertRaises(ValueError):
+                server.proxy_origin("192.168.10.20",18766,Path("cert"),Path("key"),bad,"192.168.10.11")
+        for peer in ("127.0.0.1","0.0.0.0","8.8.8.8","192.168.10.20"):
+            with self.assertRaises(ValueError):
+                server.proxy_origin("192.168.10.20",18766,Path("cert"),Path("key"),origin,peer)
+        with self.assertRaises(ValueError):
+            server.proxy_origin("192.168.10.20",18766,None,None,origin,"192.168.10.11")
+
+    def test_proxy_http_peer_and_origin(self):
+        import base64
+        import threading
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        with mock.patch.object(server,"ITERATIONS",1), \
+             mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
+            auth={"salt":"ab"*32,"hash":server.password_hash("good",bytes.fromhex("ab"*32))}
+            origin="https://pacni.example.test"
+            http=ThreadingHTTPServer(("127.0.0.1",0),server.BaseHTTPRequestHandler)
+            port=http.server_port
+            http.RequestHandlerClass=server.handler_factory(self.store,auth,origin,"token","127.0.0.1")
+            thread=threading.Thread(target=http.serve_forever,daemon=True);thread.start()
+            header={"Host":"pacni.example.test","Authorization":"Basic "+base64.b64encode(b"pacni:good").decode(),
+                    "Content-Type":"application/json","X-CSRF-Token":"token"}
+            def request(method,path,headers,body=None):
+                connection=HTTPConnection("127.0.0.1",port,timeout=10)
+                try:
+                    connection.request(method,path,body=body,headers=headers)
+                    response=connection.getresponse()
+                    return response.status,json.loads(response.read())
+                finally:connection.close()
+            try:
+                self.assertEqual(request("GET","/api/state",header)[0],200)
+                self.assertEqual(request("GET","/api/state",dict(header,Host="wrong.example.test"))[0],403)
+                self.assertEqual(request("POST","/api/job",dict(header,Origin="https://wrong.example.test"),json.dumps(self.request))[0],403)
+                status,job=request("POST","/api/job",dict(header,Origin=origin),json.dumps(self.request))
+                self.assertEqual(status,201)
+                http.RequestHandlerClass=server.handler_factory(self.store,auth,origin,"token","192.168.10.11")
+                self.assertEqual(request("GET","/api/state",dict(header,**{"X-Forwarded-For":"192.168.10.11","X-Real-IP":"192.168.10.11"}))[0],403)
+            finally:
+                http.shutdown();http.server_close();thread.join(timeout=3)
+
     def test_auth(self):
         import base64
         with mock.patch.object(server,"ITERATIONS",1):

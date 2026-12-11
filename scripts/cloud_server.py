@@ -330,7 +330,28 @@ class Store:
             self.interrupted=any(read(p/"job.json").get("state")=="interrupted" for p in self.jobs.iterdir() if ID.fullmatch(p.name))
 
 
-def handler_factory(store,auth,origin,csrf):
+def proxy_origin(bind, port, cert, key, origin, peer):
+    """Validate a fixed HTTPS origin and one private reverse proxy TCP peer."""
+    import ipaddress
+    if not origin and not peer:
+        return ("https" if cert else "http")+"://"+bind+":"+str(port)
+    if not (origin and peer and cert and key):
+        raise ValueError("Proxy mode requires origin, peer, and backend TLS")
+    peer_ip=ipaddress.ip_address(peer)
+    bind_ip=ipaddress.ip_address(bind)
+    if (peer_ip.version!=4 or not peer_ip.is_private or peer_ip.is_loopback or
+        peer_ip.is_unspecified or peer_ip==bind_ip or bind_ip.is_loopback):
+        raise ValueError("Proxy peer must be a distinct private IPv4 address")
+    u=urlsplit(origin)
+    if (u.scheme!="https" or not u.hostname or u.username or u.password or
+        u.path or u.query or u.fragment or u.port is not None or
+        not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?",u.netloc) or
+        ".." in u.netloc or "." not in u.netloc or origin!="https://"+u.netloc):
+        raise ValueError("Proxy origin must be an exact HTTPS hostname without port/path")
+    return origin
+
+
+def handler_factory(store,auth,origin,csrf,proxy_peer=None):
     host=urlsplit(origin).netloc
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args): pass
@@ -344,6 +365,9 @@ def handler_factory(store,auth,origin,csrf):
             for k,v in (extra or {}).items(): self.send_header(k,v)
             self.end_headers();self.wfile.write(data)
         def allowed(self,write_request=False):
+            # Trust the socket peer, never client-supplied forwarding headers.
+            if proxy_peer and self.client_address[0]!=proxy_peer:
+                self.respond(403,{"error":"Untrusted proxy peer"});return False
             if self.headers.get("Host")!=host:
                 self.respond(403,{"error":"Invalid Host"});return False
             if not authenticated(self.headers.get("Authorization"),auth):
@@ -399,6 +423,8 @@ def main():
     parser.add_argument("--data",type=Path);parser.add_argument("--init-password",action="store_true")
     parser.add_argument("--bind",default="127.0.0.1");parser.add_argument("--port",type=int,default=18766)
     parser.add_argument("--cert",type=Path);parser.add_argument("--key",type=Path)
+    parser.add_argument("--proxy-origin",help="Exact browser HTTPS origin behind a trusted reverse proxy")
+    parser.add_argument("--proxy-peer",help="Only this private IPv4 TCP peer is allowed in proxy mode")
     parser.add_argument("--worker",nargs=2,type=Path,help=argparse.SUPPRESS)
     args=parser.parse_args()
     if os.name!="posix" or os.geteuid()==0: parser.error("Use dedicated non-root Linux user")
@@ -420,10 +446,13 @@ def main():
     auth_path=root/"auth.json"
     if auth_path.is_symlink() or not auth_path.is_file() or auth_path.stat().st_mode & 0o077: parser.error("Initialize private auth first")
     from synthsr_runtime import download_lock
-    origin=("https" if args.cert else "http")+"://"+args.bind+":"+str(args.port)
+    try:
+        origin=proxy_origin(args.bind,args.port,args.cert,args.key,args.proxy_origin,args.proxy_peer)
+    except ValueError as exc:
+        parser.error(str(exc))
     with download_lock(root/".server.lock"):
         store=Store(root)
-        server=ThreadingHTTPServer((args.bind,args.port),handler_factory(store,read(auth_path),origin,secrets.token_hex(32)))
+        server=ThreadingHTTPServer((args.bind,args.port),handler_factory(store,read(auth_path),origin,secrets.token_hex(32),args.proxy_peer))
         if args.cert:
             ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ssl.TLSVersion.TLSv1_2
             ctx.load_cert_chain(args.cert,args.key);server.socket=ctx.wrap_socket(server.socket,server_side=True)
