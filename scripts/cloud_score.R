@@ -1,0 +1,13 @@
+# Score and export aligned model features without changing the published algorithm.
+args <- commandArgs(trailingOnly=TRUE)
+if(length(args)!=2L) stop("Usage: cloud_score.R /subjects /results")
+suppressPackageStartupMessages(library(DunedinPACNI))
+source("/compare.R",local=TRUE)
+df <- LoadFreeSurferStats(args[[1L]],file.path(args[[2L]],"sublist.csv"),missing_gwr=TRUE)
+if(nrow(df)!=1L) stop("One subject required")
+score <- ExportDunedinPACNI(df,args[[2L]],missing_gwr=TRUE)
+env <- new.env()
+data("coefs_dk",package="DunedinPACNI",envir=env)
+features <- audit_pair(df,df,env$coefs_dk)
+write.csv(features,file.path(args[[2L]],"features.csv"),row.names=FALSE)
+print(score)
