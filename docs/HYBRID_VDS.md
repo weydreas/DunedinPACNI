@@ -1,0 +1,65 @@
+# Hybrid VDS pilot
+
+Windows launcher remains unchanged. This is a private single-operator
+research pilot, not a medical diagnostic service. Never expose the HTTP
+listener to the public Internet. Use VPN plus trusted TLS or SSH local
+forwarding (localhost is a browser secure context). Do not bypass
+certificate warnings. Linux service user must be non-root with isolated
+rootless Docker; no global Docker socket or Engineering Control changes.
+
+## Resource preflight (no patient data)
+
+Inspect RAM, CPU, filesystem free space, Docker storage and listening
+addresses before installation. SuperSynth needs at least 24 GiB of
+available container budget plus OS reserve; FS8.2 image is large. Cloud
+worker reserves RAM, limits CPU/memory, requires rootless Docker, and
+requires at least 15 GiB free scratch space. One calculation at a time.
+Image and weight installation can be performed explicitly in model tab.
+Prepare FreeSurfer 7.4.1 and build the R image using the repository
+Dockerfile before calculations; supply valid private FreeSurfer license.
+
+## Local private deployment
+
+Clone reviewed master into a dedicated user application directory. Create
+a separate private data directory (mode 0700) outside the checkout.
+The service stores auth, jobs, reports and scratch there. Put the valid
+FreeSurfer license in DATA/shared/license.txt (mode 0600). Never commit it.
+Initialize password with python3 scripts/cloud_server.py --data DATA --init-password.
+Start the pilot with python3 scripts/cloud_server.py --data DATA --port 18766.
+Bind defaults to 127.0.0.1. Use SSH local forwarding to 127.0.0.1:18766
+and open http://127.0.0.1:18766 on the client. A private VPN IPv4 bind
+requires --bind PRIVATE_IP --cert TRUSTED_CERT --key PRIVATE_KEY, and
+firewall restriction to VPN peers; use HTTPS with matching trusted IP SAN.
+No public binding or wildcard listener. Set up a dedicated systemd user
+service only after smoke test; avoid restarting while jobs run.
+On restart interrupted jobs block new computations until reviewed/deleted.
+
+## Work flow
+
+Select an individual study folder using Chromium File System Access API.
+The application creates DunedinPACNI/study.json to preserve a random study
+identifier; original images are untouched. For NIfTI select one file. For
+DICOM select a folder containing only one series (dcm2niix required, reject
+multiple converted volumes). Supply exam date and contrast explicitly;
+native requires high-resolution anatomical T1. Do not select unrelated
+files. Maximum 2 GiB and 3000 files in this pilot. Upload is sequential,
+not resumable; incomplete job can be deleted. Disconnecting after
+confirmed start does not stop calculation; server restart does.
+The report stores calculation times, exam date, method, immutable runtime
+IDs, source SHA, QC, absolute regional stats and the no-GWR PACNI score
+if compatible. Same study/date native report is a technical comparison
+reference; exact coefficient attribution is verified against score delta.
+No reference is invented. Clinical output can be morphometry-only when
+standard stats are missing. Save JSON into the matching local study
+folder; write and read back verified. Download works independently.
+Server report stays until explicit DELETE. Successful jobs discard raw
+scratch after report publication; failed/interrupted jobs retain scratch
+for review until deletion. Deletion is application-level, not guaranteed
+forensic erasure of SSDs/backups; arrange storage retention separately.
+Reports and source hashes remain sensitive; do not attach them to public
+issues or CI. Older desktop scores can be kept as separate historical
+records; no automatic import or provenance rewriting is implemented.
+A selected series folder must remain the same for study ID reuse; copying
+study.json to another series is explicit operator responsibility.
+For demo use synthetic fixtures; real model/clinical/VDS acceptance
+is still required. No cloud inference is executed on GitHub runners.

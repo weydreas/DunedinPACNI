@@ -15,3 +15,16 @@ tools
 
 # Never send local cached model weights in build contexts.
 models
+
+cloud-data
+web-data
+**/*.nii
+**/*.nii.gz
+**/*.dcm
+**/*.ima
+**/*.mgz
+**/*.mgh
+**/*.h5
+**/*.pth
+**/*.pem
+**/*.key
