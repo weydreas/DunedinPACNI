@@ -859,7 +859,11 @@ def compare_morphometry(study):
     native = subject_id(study)
     # The reference must have verified native provenance.
     provenance(study, active_input(study))
-    quality_gate(study)
+    if inspect(study)["structural_qc"] != "pass":
+        raise PipelineError("Native reference has incomplete or invalid stats")
+    markers = ("IsRunning.lh", "IsRunning.rh", "IsRunning.lh+rh")
+    if any((SUBJECTS / native / "scripts" / marker).is_file() for marker in markers):
+        raise PipelineError("Native reference has an active or stale FreeSurfer lock")
     pattern = re.compile(re.escape(native) + r"_synthsr_[0-9a-f]{8}$")
     selected = [native]
     notes = []
@@ -879,13 +883,36 @@ def compare_morphometry(study):
         if not all((folder / "stats" / name).is_file() for name in STATS):
             print("Skipping incomplete stats:", folder.name)
             continue
-        selected.append(folder.name)
         item = verified.get(folder.name)
+        # Match the saved reconstruction input signature when the full
+        # derivative manifest still exists. Do not select/switch the variant.
+        provenance_verified = False
+        if item:
+            digest = hashlib.sha256(json.dumps({
+                "source_sha256": item["source_sha256"],
+                "output_sha256": item["output_sha256"],
+                "model_ref": item["model_ref"],
+            }, sort_keys=True).encode("utf-8")).hexdigest()
+            records = [PROVENANCE / (folder.name + ".json"), folder / "pacni-input.json"]
+            found = []
+            for record in records:
+                if record.is_symlink():
+                    raise PipelineError("Symlinked historical provenance")
+                if record.is_file():
+                    found.append(json.loads(record.read_text(encoding="utf-8")))
+            if found:
+                if any(r.get("signature") != digest or r.get("fs_image") != FS_IMAGE or
+                       r.get("variant") != "synthsr" for r in found):
+                    print("Skipping mismatched derivative/reconstruction provenance:", folder.name)
+                    continue
+                provenance_verified = True
+        selected.append(folder.name)
         notes.append({"subject_id": folder.name,
                       "source": item.get("source_description") if item else None,
                       "derivative_manifest_verified": bool(item),
-                      "note": "Historical stats only; full provenance unavailable" if not item else
-                              "Derivative manifest verified; visual QC not performed"})
+                      "reconstruction_provenance_verified": provenance_verified,
+                      "note": "Historical stats only; full provenance unavailable" if not provenance_verified else
+                              "Derivative and reconstruction provenance verified; visual QC not performed"})
     if len(selected) < 2:
         raise PipelineError("No completed synthetic variants for this study")
     check_docker()
@@ -893,19 +920,32 @@ def compare_morphometry(study):
     root.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="morphometry-", dir=root))
     (out / "sublist.csv").write_text("ID\n" + "\n".join(selected) + "\n", encoding="ascii")
-    write_json(out / "comparison.json", {"study": study.name, "native": native,
-               "variants": notes, "missing_gwr": True, "created_utc": datetime.now(timezone.utc).isoformat(),
-               "status": "started"})
+    meta = {"study": study.name, "native": native, "variants": notes,
+            "missing_gwr": True, "created_utc": datetime.now(timezone.utc).isoformat(),
+            "status": "started"}
+    write_json(out / "comparison.json", meta)
     script = Path(__file__).resolve().with_name("compare_morphometry.R")
-    sh(["docker", "run", "--rm", "--pull", "never", "--network", "none",
-        "--mount", "type=bind,source=" + str(SUBJECTS.resolve()) + ",target=/subjects,readonly",
-        "--mount", "type=bind,source=" + str(out.resolve()) + ",target=/results",
-        "--mount", "type=bind,source=" + str(script) + ",target=/audit.R,readonly",
-        R_IMAGE, "Rscript", "/audit.R", "/subjects", "/results"])
-    print((out / "report.txt").read_text(encoding="utf-8"), flush=True)
-    for note in notes:
-        print(note["subject_id"], "|", note["source"] or "Historical source unverified")
+    try:
+        sh(["docker", "run", "--rm", "--pull", "never", "--network", "none",
+            "--mount", "type=bind,source=" + str(SUBJECTS.resolve()) + ",target=/subjects,readonly",
+            "--mount", "type=bind,source=" + str(out.resolve()) + ",target=/results",
+            "--mount", "type=bind,source=" + str(script) + ",target=/audit.R,readonly",
+            R_IMAGE, "Rscript", "/audit.R", "/subjects", "/results"])
+        report = (out / "report.txt").read_text(encoding="utf-8")
+        labels = "\nInput provenance:\n" + "\n".join(
+            note["subject_id"] + " | " + (note["source"] or "Unknown source") + " | " + note["note"]
+            for note in notes) + "\n"
+        atomic_bytes(out / "report.txt", (report + labels).encode("utf-8"))
+        meta["status"] = "complete"
+    except Exception:
+        meta["status"] = "failed"
+        raise
+    finally:
+        meta["finished_utc"] = datetime.now(timezone.utc).isoformat()
+        write_json(out / "comparison.json", meta)
+    print(report + labels, flush=True)
     print("Comparison saved:", out)
+    return out
 
 
 def compare_study_metadata():
