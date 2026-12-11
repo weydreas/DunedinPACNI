@@ -103,7 +103,8 @@ def compare(reference, variant):
         reference["exam_date"] != variant["exam_date"]):
         raise ValueError("Reference must be native, same study and exam date")
     out = {"reference_id":reference["id"], "global_deltas":{}, "contributions":None,
-           "note":"Technical comparison, not clinical validation; source contrast and acquisition may differ."}
+           "note":"Technical comparison, not clinical validation; source contrast, acquisition and reconstruction versions may differ.",
+           "same_freesurfer_image":reference.get("freesurfer_image_id")==variant.get("freesurfer_image_id")}
     for key, v in variant["morphometry"]["global"].items():
         a = reference["morphometry"]["global"].get(key)
         if a is not None and v is not None:
@@ -148,17 +149,13 @@ def compare(reference, variant):
     return out
 
 
-def input_image(job, meta):
+def input_image(job, meta, convert):
     if meta["format"] == "nifti":
         path=job/"input"/("000001"+meta["extension"])
     else:
-        binary=shutil.which("dcm2niix")
-        if not binary:
-            raise RuntimeError("dcm2niix is not installed")
         converted=job/"converted";converted.mkdir()
-        # Output names do not include patient identifiers; omit JSON sidecars.
-        console.run_logged([binary,"-z","y","-b","n","-ba","y","-f","series_%s",
-                            "-o",str(converted),str(job/"input")],job/"logs","DICOM-conversion")
+        # Dedicated offline rootless container; no DICOM parser on the host.
+        convert(converted)
         items=list(converted.glob("*.nii.gz"))+list(converted.glob("*.nii"))
         if len(items)!=1:
             raise RuntimeError("Select exactly one DICOM series folder; conversion produced "+str(len(items))+" volumes")
@@ -192,7 +189,6 @@ def run(job, meta, shared):
     if budget < (24 if method=="supersynth" else 8):
         raise RuntimeError("Insufficient currently available RAM with server reserve")
     if shutil.disk_usage(job).free < 15*1024**3: raise RuntimeError("Need at least 15 GiB free scratch space")
-    path,geom=input_image(job,meta)
     sid="pacni_"+meta["id"]
     subjects=job/"subjects";subjects.mkdir()
     folder=subjects/sid
@@ -208,6 +204,12 @@ def run(job, meta, shared):
         for m in mounts: cmd.extend(m)
         if entry: cmd.extend(["--entrypoint",entry])
         console.run_logged(cmd+[image,*args],job/"logs",label)
+    def convert(output_dir):
+        image=models.sr.local_image("dunedinpacni-dicom:local")
+        if not image: raise RuntimeError("Prepare local DICOM converter image first (see deployment guide)")
+        execute(image,["-z","y","-b","n","-ba","y","-f","series_%s","-o","/converted","/dicom"],
+                [mount(job/"input","/dicom"),mount(output_dir,"/converted",False)],"DICOM-conversion")
+    path,geom=input_image(job,meta,convert)
     ext=".nii.gz" if path.name.endswith(".nii.gz") else ".nii"
     src="/source"+ext
     license_mount=mount(license_file,"/pacni-license.txt")
@@ -244,7 +246,7 @@ def run(job, meta, shared):
             g=sr.nifti_info(t1)
             if not g or g["volumes"]!=1 or any(not .9<=v<=1.1 for v in g["voxel_mm"]): raise RuntimeError("Invalid synthetic 1 mm image")
         ext=".nii.gz" if t1.name.endswith(".nii.gz") else ".nii"
-        with progress.track(folder,subjects):
+        with progress.track(folder,subjects,history=shared/"progress-history"):
             execute(fs7,["recon-all","-sd","/subjects","-s",sid,"-i","/t1"+ext,"-all","-parallel","-openmp",threads],
                     [mount(t1,"/t1"+ext),*common],"FreeSurfer")
         if not (folder/"scripts"/"recon-all.done").is_file(): raise RuntimeError("Missing FreeSurfer completion marker")
@@ -277,7 +279,7 @@ def run(job, meta, shared):
                        "weight":float(x["weight"])} for x in csv.DictReader(f)]
         if not features or len({x["feature"] for x in features})!=len(features): raise RuntimeError("Invalid feature export")
         report.update(status="complete",pacni=value,features=features)
-    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError,pipeline.PipelineError) as error:
         report["reason"]="Score/feature validation failed: "+type(error).__name__
     report["finished_utc"]=now()
     return report

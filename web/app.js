@@ -1,6 +1,6 @@
 "use strict";
 const $=id=>document.getElementById(id);
-let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="";
+let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
 const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",clinical:"Recon-all-clinical"};
@@ -26,6 +26,7 @@ function enabled(){
   const j=state.jobs.find(x=>x.id===$("jobs").value);
   $("discard").disabled=!j||j.state==="running"||uploading;
   $("remove").disabled=!currentReport||state.active===currentReport.id;
+  $("save").disabled=!currentReport||!folder||studyId!==currentReport.study_id;
 }
 for(const id of ["exam","contrast","series","consent","method"])$(id).addEventListener("change",enabled);
 async function privateDir(){if(!folder)throw Error("Подключите локальную папку.");return folder.getDirectoryHandle("DunedinPACNI",{create:true});}
@@ -56,19 +57,27 @@ $("pick").addEventListener("click",safe(async()=>{
     const s=JSON.parse(await (await h.getFile()).text());if(!validId(s.study_id))throw Error("Некорректный локальный study.json");
     studyId=s.study_id;
   }catch(e){if(e.name!=="NotFoundError")throw e;studyId=uuid();await writeFile(dir,"study.json",JSON.stringify({schema:1,study_id:studyId},null,2));}
-  const dicom=[];
-  for await(const [name,h] of folder.entries()){
-    if(h.kind!=="file")continue;
-    const lower=name.toLowerCase();
-    if(lower.endsWith(".nii")||lower.endsWith(".nii.gz"))choices.push({format:"nifti",extension:lower.endsWith(".gz")?".nii.gz":".nii",handles:[h],label:name});
-    else if(/\.(dcm|ima)$/i.test(name)||!name.includes(".")){
-      const f=await h.getFile();
-      const bytes=new Uint8Array(await f.slice(128,132).arrayBuffer());
-      // DICOM with preamble or explicitly named medical extension; conversion validates later.
-      if(String.fromCharCode(...bytes)==="DICM"||/\.(dcm|ima)$/i.test(name))dicom.push(h);
+  let visited=0;
+  async function walk(dir,prefix,depth){
+    const dicom=[];
+    for await(const [name,h] of dir.entries()){
+      if(++visited>6000)throw Error("Слишком большая папка. Выберите более узкую папку исследования.");
+      if(h.kind==="directory"){
+        if(depth<3&&name!=="DunedinPACNI")await walk(h,prefix+name+"/",depth+1);
+        continue;
+      }
+      const lower=name.toLowerCase();
+      if(lower.endsWith(".nii")||lower.endsWith(".nii.gz"))choices.push({format:"nifti",extension:lower.endsWith(".gz")?".nii.gz":".nii",handles:[h],label:prefix+name});
+      else if(/\.(dcm|ima)$/i.test(name)||!name.includes(".")){
+        const f=await h.getFile();
+        const bytes=new Uint8Array(await f.slice(128,132).arrayBuffer());
+        if(String.fromCharCode(...bytes)==="DICM"||/\.(dcm|ima)$/i.test(name))dicom.push(h);
+      }
     }
+    if(dicom.length)choices.push({format:"dicom",extension:".dcm",handles:dicom,label:(prefix||"Корневая папка")+" · DICOM ("+dicom.length+" файлов)"});
   }
-  if(dicom.length)choices.push({format:"dicom",extension:".dcm",handles:dicom,label:"DICOM в выбранной папке ("+dicom.length+" файлов)"});
+  await walk(folder,"",0);
+  choices.sort((a,b)=>a.label.localeCompare(b.label));
   $("series").add(new Option("Выбрать серию",""));
   choices.forEach((c,i)=>$("series").add(new Option(c.label,String(i))));
   $("sourceInfo").textContent=choices.length?"Найдены серии: "+choices.length:"В этой папке нет NIfTI или DICOM с распознаваемыми именами. Выберите папку конкретной серии.";
@@ -139,6 +148,9 @@ async function refresh(){
   $("active").textContent=state.interrupted?"Есть прерванная задача. Проверьте контейнеры, затем удалите её.":state.active?"Активная задача: "+state.active:"Нет активной задачи";
   if(currentReport?.serverCopy&&!state.reports.some(r=>r.id===currentReport.id)){currentReport=null;$("detail").hidden=true;}
   enabled();await jobOutput();
+  const model=state.jobs.find(x=>x.kind==="model"&&x.action==="status"&&x.state!=="running");
+  if(model&&model.id!==modelOutputId){$("modelOutput").textContent=(await api("/api/output/"+model.id)).output;modelOutputId=model.id;}
+  if(!model){$("modelOutput").textContent="Нажмите «Проверить модели».";modelOutputId="";}
 }
 function progressBars(output){
   clear("bars");
@@ -155,7 +167,7 @@ async function jobOutput(){
   if(!selectedJob){clear("bars");$("output").textContent="";$("stage").textContent="";return;}
   const j=state.jobs.find(x=>x.id===selectedJob);
   const data=await api("/api/output/"+selectedJob);$("output").textContent=data.output;
-  progressBars(data.output);if(j&&["complete","pacni_blocked"].includes(j.state))$("stage").textContent="Расчёт завершён: "+j.state+". Откройте вкладку отчётов.";
+  progressBars(data.output);if(j&&["complete","pacni_blocked"].includes(j.state))$("stage").textContent="Расчёт завершён: "+j.state+". Откройте вкладку отчётов."+(j.scratch_removed===false?" Временные файлы ещё не удалены; проверьте задачу.":"");
 }
 $("jobs").addEventListener("change",safe(async()=>{selectedJob=$("jobs").value;enabled();await jobOutput();}));
 $("save").addEventListener("click",safe(async()=>{

@@ -95,6 +95,20 @@ def authenticated(header,auth):
     except (ValueError,TypeError,KeyError,UnicodeError): return False
 
 
+def rootless_available():
+    result=subprocess.run(["docker","info","--format","{{json .SecurityOptions}}"],
+                          capture_output=True,text=True,timeout=25)
+    if result.returncode or "name=rootless" not in result.stdout:
+        raise ValueError("Use isolated rootless Docker for cloud operations")
+
+
+def no_active_job_container(id):
+    result=subprocess.run(["docker","ps","-q","--filter","label=pacni.cloud.job="+checked_id(id)],
+                          capture_output=True,text=True,timeout=25)
+    if result.returncode or result.stdout.strip():
+        raise ValueError("Check Docker: job containers may still be active")
+
+
 def clean_request(req):
     if not isinstance(req,dict): raise ValueError("Invalid request")
     study=checked_id(req.get("study_id"))
@@ -126,7 +140,7 @@ class Store:
         self.jobs=root/"jobs";self.reports=root/"reports";self.shared=root/"shared"
         for p in (self.jobs,self.reports,self.shared):
             p.mkdir(exist_ok=True,mode=0o700)
-            if p.is_symlink() or p.stat().st_mode & 0o077: raise ValueError("Unsafe storage")
+            if p.is_symlink() or (os.name=="posix" and p.stat().st_mode & 0o077): raise ValueError("Unsafe storage")
         self.lock=threading.RLock()
         self.active=None
         self.interrupted=False
@@ -213,6 +227,7 @@ class Store:
         try:
             env=os.environ.copy();env.update(PYTHONUNBUFFERED="1",PACNI_VERBOSE="0")
             if meta.get("kind")=="model":
+                if meta["action"]!="status": rootless_available()
                 expr,stdin=MODEL_ACTIONS[meta["action"]]
                 command=[sys.executable,"-c","import model_center as m; m."+expr]
             else:
@@ -233,11 +248,17 @@ class Store:
                 meta["state"]=report["status"]
                 # Raw scans, reconstructed volumes, stats and logs are scratch;
                 # retain only report and job metadata after successful processing.
-                for name in ("input","converted","subjects","generated","scoring","logs","progress-history","report.json","console.log"):
-                    path=folder/name
-                    if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
-                    elif path.exists() or path.is_symlink(): path.unlink()
-                meta["scratch_removed"]=True
+                try:
+                    no_active_job_container(id)
+                    for name in ("input","converted","subjects","generated","scoring","logs","progress-history","report.json","console.log"):
+                        path=folder/name
+                        if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
+                        elif path.exists() or path.is_symlink(): path.unlink()
+                    meta["scratch_removed"]=True
+                except (OSError,ValueError,subprocess.SubprocessError) as e:
+                    # Report is already durably published. Retain scratch and
+                    # surface the cleanup issue instead of hiding the score.
+                    meta.update(scratch_removed=False,cleanup_error=type(e).__name__)
         except BaseException as e:
             meta.update(state="failed",error=type(e).__name__)
         finally:
@@ -299,6 +320,7 @@ class Store:
                 r=subprocess.run(["docker","ps","-q"],capture_output=True,text=True,timeout=25)
                 if r.returncode or r.stdout.strip(): raise ValueError("Resolve active containers before deleting interrupted job")
             if meta["state"]=="running": raise ValueError("Cannot delete active computation")
+            if (folder/"subjects").exists(): no_active_job_container(id)
             (self.reports/(id+".json")).unlink(missing_ok=True)
             shutil.rmtree(folder)
             if self.active==id: self.active=None
@@ -345,7 +367,7 @@ def handler_factory(store,auth,origin,csrf):
                 elif path.startswith("/api/report/"): self.respond(200,store.report(path.rsplit("/",1)[1]))
                 elif path.startswith("/api/output/"): self.respond(200,{"output":store.output(path.rsplit("/",1)[1])})
                 else: self.respond(404,{"error":"Not found"})
-            except (ValueError,OSError,RuntimeError,KeyError,TypeError) as e: self.error(e)
+            except (ValueError,OSError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError) as e: self.error(e)
         def do_POST(self):
             self.connection.settimeout(30)
             if not self.allowed(True): return
@@ -357,7 +379,7 @@ def handler_factory(store,auth,origin,csrf):
                 elif path.startswith("/api/delete/"):
                     store.delete(path.rsplit("/",1)[1],body.get("confirm"));self.respond(200,{"deleted":True})
                 else: self.respond(404,{"error":"Not found"})
-            except (ValueError,OSError,RuntimeError,KeyError,TypeError) as e: self.error(e)
+            except (ValueError,OSError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError) as e: self.error(e)
         def do_PUT(self):
             self.connection.settimeout(120)
             if not self.allowed(True): return
@@ -365,7 +387,7 @@ def handler_factory(store,auth,origin,csrf):
                 match=re.fullmatch(r"/api/upload/([0-9a-f]{32})/(\d{1,4})",urlsplit(self.path).path)
                 if not match or self.headers.get("Transfer-Encoding") or self.headers.get("Content-Type")!="application/octet-stream": raise ValueError("Invalid upload request")
                 self.respond(200,store.upload(match[1],int(match[2]),int(self.headers.get("Content-Length","0")),self.rfile))
-            except (ValueError,OSError,RuntimeError,KeyError,TypeError) as e: self.error(e)
+            except (ValueError,OSError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError) as e: self.error(e)
     return Handler
 
 

@@ -39,8 +39,8 @@ On restart interrupted jobs block new computations until reviewed/deleted.
 Select an individual study folder using Chromium File System Access API.
 The application creates DunedinPACNI/study.json to preserve a random study
 identifier; original images are untouched. For NIfTI select one file. For
-DICOM select a folder containing only one series (dcm2niix required, reject
-multiple converted volumes). Supply exam date and contrast explicitly;
+DICOM select an individual series folder within the chosen study (a dedicated
+rootless dcm2niix image is required; reject multiple converted volumes). Supply exam date and contrast explicitly;
 native requires high-resolution anatomical T1. Do not select unrelated
 files. Maximum 2 GiB and 3000 files in this pilot. Upload is sequential,
 not resumable; incomplete job can be deleted. Disconnecting after
@@ -63,3 +63,5 @@ A selected series folder must remain the same for study ID reuse; copying
 study.json to another series is explicit operator responsibility.
 For demo use synthetic fixtures; real model/clinical/VDS acceptance
 is still required. No cloud inference is executed on GitHub runners.
+
+Build the isolated converter image explicitly with docker build -f docker/Dockerfile.dicom -t dunedinpacni-dicom:local . (no patient data in context). The service refuses host DICOM conversion. Select one study folder; its NIfTI and DICOM-series subfolders are scanned to a bounded depth of three.

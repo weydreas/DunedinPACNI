@@ -76,6 +76,41 @@ class CloudTests(unittest.TestCase):
         self.assertIsNone(worker.compare(ref,dict(var,pacni=.1))["contributions"])
         with self.assertRaises(ValueError):worker.compare(ref,dict(var,study_id="d"*32))
 
+    def test_http_auth_csrf_and_upload(self):
+        import base64
+        import threading
+        import http.client
+        from http.server import ThreadingHTTPServer
+        with mock.patch.object(server,"ITERATIONS",1), \
+             mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
+            auth={"salt":"ab"*32,"hash":server.password_hash("good",bytes.fromhex("ab"*32))}
+            http=ThreadingHTTPServer(("127.0.0.1",0),server.BaseHTTPRequestHandler)
+            port=http.server_port;origin="http://127.0.0.1:"+str(port)
+            http.RequestHandlerClass=server.handler_factory(self.store,auth,origin,"token")
+            thread=threading.Thread(target=http.serve_forever,daemon=True);thread.start()
+            def request(method,path,body=None,headers=None):
+                connection=http.client.HTTPConnection("127.0.0.1",port,timeout=10)
+                try:
+                    connection.request(method,path,body=body,headers=headers or {})
+                    response=connection.getresponse()
+                    return response.status,json.loads(response.read())
+                finally:connection.close()
+            try:
+                self.assertEqual(request("GET","/api/state")[0],401)
+                header={"Authorization":"Basic "+base64.b64encode(b"pacni:good").decode()}
+                self.assertEqual(request("GET","/api/state",headers=header)[0],200)
+                hdr=dict(header,**{"Content-Type":"application/json"})
+                self.assertEqual(request("POST","/api/job",json.dumps(self.request),hdr)[0],403)
+                hdr.update({"Origin":origin,"X-CSRF-Token":"token"})
+                status,job=request("POST","/api/job",json.dumps(self.request),hdr)
+                self.assertEqual(status,201)
+                hdr["Content-Type"]="application/octet-stream"
+                status,_=request("PUT","/api/upload/"+job["id"]+"/1",b"data",hdr)
+                self.assertEqual(status,200)
+                self.assertEqual(request("GET","/api/report/../../auth.json",headers=header)[0],400)
+            finally:
+                http.shutdown();http.server_close();thread.join(timeout=3)
+
     def test_auth(self):
         import base64
         with mock.patch.object(server,"ITERATIONS",1):
