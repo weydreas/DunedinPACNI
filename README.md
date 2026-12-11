@@ -752,3 +752,18 @@ snapshots. Set PACNI_VERBOSE=1 before starting the launcher to restore
 full console output (no screen clearing). First-time dependency and model
 setup may still display necessary installation/download messages. No
 percentage is invented for SynthSR inference or R scoring.
+
+
+### Paired morphometry audit
+
+Option 17 compares the verified native reference with all completed SynthSR
+reconstructions of the same study. Uses the existing local R image offline;
+no new FreeSurfer processing or downloads. The script loads each stats set
+separately, aligns by region name, runs the published no-GWR model for every
+variant, and verifies that the weighted regional differences reproduce the
+score delta. Unique comparison folders under results/<native>/comparisons/
+retain summary.csv, feature_deltas.csv, group_summary.csv,
+top_contributions.csv, and report.txt. Historical derivatives missing complete
+manifest metadata are explicitly marked. Percent differences are undefined
+for zero native values; eTIV is a separate descriptive measure. All outputs
+are research-only, not visual segmentation QC or evidence of causal effects.

@@ -135,6 +135,7 @@ function Show-StudyMenu([object]$SelectedScan) {
             Write-Host '14. Calculation history (all saved scores for this MRI)'
             Write-Host '15. Select existing SynthSR variant (no recomputation)'
             Write-Host '16. Score original MRI without GWR (separate experiment)'
+            Write-Host '17. Compare regional morphometry and PACNI contributions'
             Write-Host '0. Back to patient MRI list'
             $action = Read-Host 'Choose action'
             if ($action -eq '0') { break }
@@ -155,6 +156,7 @@ function Show-StudyMenu([object]$SelectedScan) {
                 '14' { Invoke-Pipeline 'history' $Study }
                 '15' { Invoke-Pipeline 'select-synthsr' $Study }
                 '16' { Invoke-Pipeline 'score-no-gwr' $Study }
+                '17' { Invoke-Pipeline 'compare-morphometry' $Study }
             }
         }
     } finally {

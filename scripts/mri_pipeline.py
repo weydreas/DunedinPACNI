@@ -854,6 +854,60 @@ def show_experiment_history(study):
     print("Different GWR modes and synthetic inputs are not interchangeable.")
 
 
+def compare_morphometry(study):
+    """Compare completed same-study reconstructions without touching inputs."""
+    native = subject_id(study)
+    # The reference must have verified native provenance.
+    provenance(study, active_input(study))
+    quality_gate(study)
+    pattern = re.compile(re.escape(native) + r"_synthsr_[0-9a-f]{8}$")
+    selected = [native]
+    notes = []
+    verified = {native + "_synthsr_" + v["source_sha256"][:8]: v
+                for v in upscaler().verified_variants(study)}
+    for folder in sorted(SUBJECTS.iterdir()):
+        if not pattern.fullmatch(folder.name):
+            continue
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        if not (folder / "scripts" / "recon-all.done").is_file():
+            continue
+        if any((folder / "scripts" / marker).is_file()
+               for marker in ("IsRunning.lh", "IsRunning.rh", "IsRunning.lh+rh")):
+            print("Skipping active or stale-locked reconstruction:", folder.name)
+            continue
+        if not all((folder / "stats" / name).is_file() for name in STATS):
+            print("Skipping incomplete stats:", folder.name)
+            continue
+        selected.append(folder.name)
+        item = verified.get(folder.name)
+        notes.append({"subject_id": folder.name,
+                      "source": item.get("source_description") if item else None,
+                      "derivative_manifest_verified": bool(item),
+                      "note": "Historical stats only; full provenance unavailable" if not item else
+                              "Derivative manifest verified; visual QC not performed"})
+    if len(selected) < 2:
+        raise PipelineError("No completed synthetic variants for this study")
+    check_docker()
+    root = RESULTS / native / "comparisons"
+    root.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix="morphometry-", dir=root))
+    (out / "sublist.csv").write_text("ID\n" + "\n".join(selected) + "\n", encoding="ascii")
+    write_json(out / "comparison.json", {"study": study.name, "native": native,
+               "variants": notes, "missing_gwr": True, "created_utc": datetime.now(timezone.utc).isoformat(),
+               "status": "started"})
+    script = Path(__file__).resolve().with_name("compare_morphometry.R")
+    sh(["docker", "run", "--rm", "--pull", "never", "--network", "none",
+        "--mount", "type=bind,source=" + str(SUBJECTS.resolve()) + ",target=/subjects,readonly",
+        "--mount", "type=bind,source=" + str(out.resolve()) + ",target=/results",
+        "--mount", "type=bind,source=" + str(script) + ",target=/audit.R,readonly",
+        R_IMAGE, "Rscript", "/audit.R", "/subjects", "/results"])
+    print((out / "report.txt").read_text(encoding="utf-8"), flush=True)
+    for note in notes:
+        print(note["subject_id"], "|", note["source"] or "Historical source unverified")
+    print("Comparison saved:", out)
+
+
 def compare_study_metadata():
     """Conservative cross-study consistency check; never claim validation
     when scanner/protocol metadata are absent. Optional per-study scan.json
@@ -914,7 +968,7 @@ def compare_study_metadata():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["list", "convert", "preflight", "recon", "qc", "score", "all", "compare", "report", "upscale", "all-synthsr", "report-synthsr", "upscale-status", "history", "select-synthsr", "score-no-gwr"])
+    parser.add_argument("command", choices=["list", "convert", "preflight", "recon", "qc", "score", "all", "compare", "report", "upscale", "all-synthsr", "report-synthsr", "upscale-status", "history", "select-synthsr", "score-no-gwr", "compare-morphometry"])
     parser.add_argument("study", nargs="?")
     args = parser.parse_args()
     if args.command == "compare":
@@ -953,6 +1007,9 @@ def main():
             upscaler().choose_variant(study)
         except Exception as error:
             raise PipelineError(str(error)) from error
+        return
+    if args.command == "compare-morphometry":
+        compare_morphometry(study)
         return
     if args.command == "score-no-gwr":
         score(study, force_no_gwr=True)

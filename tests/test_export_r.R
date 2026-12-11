@@ -21,3 +21,20 @@ failed <- tryCatch({
 }, error = function(e) TRUE)
 stopifnot(failed)
 cat("Synthetic ROI calculation passed; missing weighted ROI was rejected.\n")
+
+
+# Verify exact model contribution attribution independently of feature order.
+source("scripts/compare_morphometry.R", local=TRUE)
+changed <- fixture
+changed$ID <- "synthetic_variant"
+roi <- required[[1L]]
+changed[[roi]] <- changed[[roi]] + 0.125
+changed <- changed[,rev(names(changed)),drop=FALSE]
+a <- ExportDunedinPACNI(fixture,outdir=out_dir,missing_gwr=TRUE)
+b <- ExportDunedinPACNI(changed,outdir=out_dir,missing_gwr=TRUE)
+audit <- audit_pair(fixture,changed,coefs_dk)
+stopifnot(isTRUE(all.equal(sum(audit$pacni_delta),b$pacni[[1L]]-a$pacni[[1L]],tolerance=1e-8)))
+stopifnot(sum(audit$pacni_delta!=0)==1L)
+bad <- changed[,setdiff(names(changed),roi),drop=FALSE]
+stopifnot(tryCatch({audit_pair(fixture,bad,coefs_dk);FALSE},error=function(e) TRUE))
+cat("Paired attribution matches published model; feature-order and missing-feature tests passed.\n")
