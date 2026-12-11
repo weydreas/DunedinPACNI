@@ -1,0 +1,411 @@
+"""Private single-operator hybrid MRI server. Use VPN + TLS or SSH forwarding."""
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from datetime import date, datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+CODE=Path(__file__).resolve().parents[1]
+ID=re.compile(r"[0-9a-f]{32}\Z")
+METHODS={"native","synthsr","supersynth","clinical"}
+MODEL_ACTIONS={"status":("print_status()",""),"download-super":("download_super()",""),
+               "install-runtime":("install_runtime()","DOWNLOAD 8.2\n"),
+               "prepare-synthsr":("sr.prepare()",""),
+               "delete-synthsr":("remove_cache('synthsr')","DELETE synthsr\n"),
+               "delete-super":("remove_cache('supersynth')","DELETE supersynth\n"),
+               "delete-synthsr-image":("remove_synthsr_image()","DELETE IMAGE\n")}
+MAX_UPLOAD=2*1024**3
+MAX_FILES=3000
+ACTIVE={"uploading","running"}
+ITERATIONS=600_000
+
+
+def now(): return datetime.now(timezone.utc).isoformat()
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write(path,obj):
+    tmp=path.with_name("."+path.name+"-"+secrets.token_hex(8))
+    try:
+        with tmp.open("x",encoding="utf-8") as f:
+            json.dump(obj,f,ensure_ascii=False,allow_nan=False)
+            f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def checked_id(value):
+    if not isinstance(value,str) or not ID.fullmatch(value):
+        raise ValueError("Invalid identifier")
+    return value
+
+
+def private_root(path):
+    root=path.expanduser().resolve()
+    if root==CODE or CODE in root.parents or root in CODE.parents:
+        raise ValueError("Data directory must be outside source checkout")
+    root.mkdir(parents=True,exist_ok=True,mode=0o700)
+    if root.stat().st_mode & 0o077:
+        raise ValueError("Data directory must be private (chmod 700)")
+    return root
+
+
+def password_hash(password,salt):
+    return hashlib.pbkdf2_hmac("sha256",password.encode(),salt,ITERATIONS).hex()
+
+
+def initialize(root):
+    path=root/"auth.json"
+    if path.exists(): raise ValueError("Auth already configured")
+    pw=getpass.getpass("Web password (16+ characters): ")
+    if not 16<=len(pw)<=1024 or getpass.getpass("Repeat: ")!=pw:
+        raise ValueError("Password mismatch or insufficient length")
+    salt=secrets.token_bytes(32)
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,"w") as f: json.dump({"salt":salt.hex(),"hash":password_hash(pw,salt)},f)
+    print("Username: pacni")
+
+
+def authenticated(header,auth):
+    try:
+        if not header or not header.startswith("Basic ") or len(header)>4096: return False
+        user,sep,pw=base64.b64decode(header[6:],validate=True).decode().partition(":")
+        return bool(sep and user=="pacni" and len(pw)<=1024 and
+                    hmac.compare_digest(password_hash(pw,bytes.fromhex(auth["salt"])),auth["hash"]))
+    except (ValueError,TypeError,KeyError,UnicodeError): return False
+
+
+def clean_request(req):
+    if not isinstance(req,dict): raise ValueError("Invalid request")
+    study=checked_id(req.get("study_id"))
+    exam=req.get("exam_date")
+    if not isinstance(exam,str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",exam):
+        raise ValueError("Explicit examination date required")
+    if date.fromisoformat(exam)>date.today(): raise ValueError("Examination date in future")
+    method=req.get("method")
+    contrast=req.get("contrast")
+    fmt=req.get("format")
+    ext=req.get("extension")
+    count=req.get("count");total=req.get("bytes")
+    if method not in METHODS or contrast not in {"T1","T2","FLAIR","other"} or fmt not in {"nifti","dicom"}:
+        raise ValueError("Invalid method/contrast/format")
+    if method=="native" and contrast!="T1": raise ValueError("Native reconstruction requires T1")
+    if type(count)!=int or not 1<=count<=MAX_FILES or type(total)!=int or not 0<total<=MAX_UPLOAD:
+        raise ValueError("Upload exceeds pilot limits (2 GiB / 3000 files)")
+    if fmt=="nifti" and (count!=1 or ext not in (".nii",".nii.gz")):
+        raise ValueError("One NIfTI file required")
+    if fmt=="dicom": ext=".dcm"
+    if req.get("confirm") is not True: raise ValueError("Explicit transfer confirmation required")
+    return {"study_id":study,"exam_date":exam,"method":method,"contrast":contrast,
+            "format":fmt,"extension":ext,"count":count,"bytes":total}
+
+
+class Store:
+    def __init__(self,root):
+        self.root=root
+        self.jobs=root/"jobs";self.reports=root/"reports";self.shared=root/"shared"
+        for p in (self.jobs,self.reports,self.shared):
+            p.mkdir(exist_ok=True,mode=0o700)
+            if p.is_symlink() or p.stat().st_mode & 0o077: raise ValueError("Unsafe storage")
+        self.lock=threading.RLock()
+        self.active=None
+        self.interrupted=False
+        for p in self.jobs.iterdir():
+            if not ID.fullmatch(p.name) or not p.is_dir() or p.is_symlink(): continue
+            try:
+                meta=read(p/"job.json")
+                if meta["state"]=="running":
+                    meta["state"]="interrupted";write(p/"job.json",meta)
+                if meta["state"]=="interrupted": self.interrupted=True
+                if meta["state"]=="uploading":
+                    meta["state"]="abandoned_upload";write(p/"job.json",meta)
+            except (OSError,ValueError,KeyError): self.interrupted=True
+
+    def job(self,id):
+        path=self.jobs/checked_id(id)
+        if path.is_symlink() or not (path/"job.json").is_file(): raise ValueError("Unknown job")
+        return path
+
+    def require_available(self):
+        if self.active or self.interrupted: raise ValueError("Active/interrupted job must be resolved first")
+
+    def create(self,req):
+        clean=clean_request(req)
+        with self.lock:
+            self.require_available()
+            if shutil.disk_usage(self.root).free < clean["bytes"]+15*1024**3:
+                raise ValueError("Insufficient free data disk space")
+            id=secrets.token_hex(16);folder=self.jobs/id
+            folder.mkdir(mode=0o700);(folder/"input").mkdir(mode=0o700)
+            meta=dict(clean,id=id,state="uploading",received=0,files=0,created_utc=now())
+            write(folder/"job.json",meta);self.active=id
+            return meta
+
+    def upload(self,id,index,size,stream):
+        with self.lock:
+            folder=self.job(id);meta=read(folder/"job.json")
+            if self.active!=id or meta["state"]!="uploading": raise ValueError("Job not accepting upload")
+            if index!=meta["files"]+1 or index>meta["count"] or not 0<size<=meta["bytes"]-meta["received"]:
+                raise ValueError("Unexpected upload index or length")
+            target=folder/"input"/(f"{index:06d}"+meta["extension"]);tmp=target.with_suffix(".part")
+            if target.exists(): raise ValueError("File already uploaded")
+            try:
+                with tmp.open("xb") as out:
+                    remaining=size
+                    while remaining:
+                        chunk=stream.read(min(1024**2,remaining))
+                        if not chunk: raise ValueError("Incomplete upload")
+                        out.write(chunk);remaining-=len(chunk)
+                os.replace(tmp,target)
+                meta["files"]+=1;meta["received"]+=size
+                write(folder/"job.json",meta)
+            finally: tmp.unlink(missing_ok=True)
+            return meta
+
+    def start(self,id):
+        with self.lock:
+            folder=self.job(id);meta=read(folder/"job.json")
+            if self.active!=id or meta["state"]!="uploading" or meta["received"]!=meta["bytes"] or meta["files"]!=meta["count"]:
+                raise ValueError("Upload is incomplete")
+            meta.update(state="running",started_utc=now());write(folder/"job.json",meta)
+            self.launch(folder,meta)
+            return meta
+
+    def model(self,req):
+        action=req.get("action") if isinstance(req,dict) else None
+        if action not in MODEL_ACTIONS or (action!="status" and req.get("confirm") is not True):
+            raise ValueError("Unknown/unconfirmed model action")
+        with self.lock:
+            self.require_available()
+            id=secrets.token_hex(16);folder=self.jobs/id;folder.mkdir(mode=0o700)
+            meta={"id":id,"kind":"model","action":action,"state":"running","started_utc":now(),"created_utc":now()}
+            write(folder/"job.json",meta);self.active=id;self.launch(folder,meta)
+            return meta
+
+    def launch(self,folder,meta):
+        try: threading.Thread(target=self.worker,args=(folder,meta),daemon=False).start()
+        except BaseException:
+            meta["state"]="interrupted";write(folder/"job.json",meta)
+            self.active=None;self.interrupted=True;raise
+
+    def worker(self,folder,meta):
+        id=meta["id"]
+        try:
+            env=os.environ.copy();env.update(PYTHONUNBUFFERED="1",PACNI_VERBOSE="0")
+            if meta.get("kind")=="model":
+                expr,stdin=MODEL_ACTIONS[meta["action"]]
+                command=[sys.executable,"-c","import model_center as m; m."+expr]
+            else:
+                command=[sys.executable,str(CODE/"scripts"/"cloud_server.py"),"--worker",str(folder),str(self.shared)]
+                stdin=""
+            with (folder/"console.log").open("xb") as log:
+                result=subprocess.run(command,cwd=CODE/"scripts",env=env,input=stdin.encode(),
+                                      stdout=log,stderr=subprocess.STDOUT,check=False)
+            if result.returncode:
+                meta.update(state="failed",exit_code=result.returncode)
+            elif meta.get("kind")=="model":
+                meta["state"]="command_exited"
+            else:
+                report=read(folder/"report.json")
+                if report["id"]!=id or report["status"] not in {"complete","pacni_blocked"}:
+                    raise ValueError("Invalid worker report")
+                write(self.reports/(id+".json"),report)
+                meta["state"]=report["status"]
+                # Raw scans, reconstructed volumes, stats and logs are scratch;
+                # retain only report and job metadata after successful processing.
+                for name in ("input","converted","subjects","generated","scoring","logs","progress-history","report.json","console.log"):
+                    path=folder/name
+                    if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
+                    elif path.exists() or path.is_symlink(): path.unlink()
+                meta["scratch_removed"]=True
+        except BaseException as e:
+            meta.update(state="failed",error=type(e).__name__)
+        finally:
+            meta["finished_utc"]=now()
+            with self.lock:
+                try: write(folder/"job.json",meta)
+                finally: self.active=None
+
+    def list(self):
+        with self.lock:
+            jobs=[];reports=[]
+            for p in self.jobs.iterdir():
+                if ID.fullmatch(p.name) and not p.is_symlink():
+                    try: jobs.append(read(p/"job.json"))
+                    except (OSError,ValueError): pass
+            for p in self.reports.glob("*.json"):
+                if not ID.fullmatch(p.stem) or p.is_symlink(): continue
+                try:
+                    r=read(p)
+                    reports.append({k:r.get(k) for k in ("id","study_id","exam_date","started_utc","finished_utc","method","pacni","status","structural_qc")})
+                except (OSError,ValueError): pass
+            return {"active":self.active,"interrupted":self.interrupted,
+                    "jobs":sorted(jobs,key=lambda r:r.get("created_utc",""),reverse=True),
+                    "reports":sorted(reports,key=lambda r:r.get("finished_utc",""),reverse=True)}
+
+    def report(self,id):
+        from cloud_worker import compare
+        with self.lock:
+            r=read(self.reports/(checked_id(id)+".json"))
+            # Recompute comparisons on retrieval; no copied reference report is persisted.
+            if r["method"]!="native":
+                refs=[]
+                for p in self.reports.glob("*.json"):
+                    if not ID.fullmatch(p.stem) or p.is_symlink(): continue
+                    a=read(p)
+                    if a.get("method")=="native" and a.get("status")=="complete" and a.get("study_id")==r["study_id"] and a.get("exam_date")==r["exam_date"]:
+                        refs.append(a)
+                if refs:
+                    reference=max(refs,key=lambda a:a["finished_utc"])
+                    r["comparison"]=compare(reference,r)
+            return r
+
+    def output(self,id):
+        path=self.job(id)/"console.log"
+        if not path.is_file(): return ""
+        try:
+            with path.open("rb") as f:
+                f.seek(0,os.SEEK_END);f.seek(max(0,f.tell()-65536));return f.read().decode("utf-8","replace")
+        except FileNotFoundError: return ""
+
+    def delete(self,id,confirm):
+        if confirm!="DELETE": raise ValueError("Explicit DELETE confirmation required")
+        with self.lock:
+            folder=self.job(id)
+            meta=read(folder/"job.json")
+            if self.active==id and meta["state"]!="uploading": raise ValueError("Cannot delete active computation")
+            if meta["state"]=="interrupted":
+                # Never remove scratch under an orphaned Docker container.
+                r=subprocess.run(["docker","ps","-q"],capture_output=True,text=True,timeout=25)
+                if r.returncode or r.stdout.strip(): raise ValueError("Resolve active containers before deleting interrupted job")
+            if meta["state"]=="running": raise ValueError("Cannot delete active computation")
+            (self.reports/(id+".json")).unlink(missing_ok=True)
+            shutil.rmtree(folder)
+            if self.active==id: self.active=None
+            self.interrupted=any(read(p/"job.json").get("state")=="interrupted" for p in self.jobs.iterdir() if ID.fullmatch(p.name))
+
+
+def handler_factory(store,auth,origin,csrf):
+    host=urlsplit(origin).netloc
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self,*args): pass
+        def respond(self,status,payload,content_type="application/json; charset=utf-8",extra=None):
+            data=payload if isinstance(payload,bytes) else json.dumps(payload,ensure_ascii=False,allow_nan=False).encode()
+            self.send_response(status);self.send_header("Content-Type",content_type)
+            self.send_header("Content-Length",str(len(data)));self.send_header("Cache-Control","no-store")
+            self.send_header("X-Content-Type-Options","nosniff");self.send_header("X-Frame-Options","DENY")
+            self.send_header("Referrer-Policy","no-referrer")
+            self.send_header("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+            for k,v in (extra or {}).items(): self.send_header(k,v)
+            self.end_headers();self.wfile.write(data)
+        def allowed(self,write_request=False):
+            if self.headers.get("Host")!=host:
+                self.respond(403,{"error":"Invalid Host"});return False
+            if not authenticated(self.headers.get("Authorization"),auth):
+                self.respond(401,{"error":"Authentication required"},extra={"WWW-Authenticate":'Basic realm="DunedinPACNI"'});return False
+            if write_request and (self.headers.get("Origin")!=origin or not hmac.compare_digest(self.headers.get("X-CSRF-Token",""),csrf)):
+                self.respond(403,{"error":"Invalid request origin/token"});return False
+            return True
+        def json_body(self):
+            if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Type")!="application/json": raise ValueError("Invalid content type")
+            size=int(self.headers.get("Content-Length","0"))
+            if not 0<size<=8192: raise ValueError("Invalid request length")
+            return json.loads(self.rfile.read(size))
+        def error(self,e):
+            self.respond(400,{"error":str(e) if isinstance(e,ValueError) else type(e).__name__})
+        def do_GET(self):
+            self.connection.settimeout(30)
+            if not self.allowed(): return
+            path=urlsplit(self.path).path
+            try:
+                assets={"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/style.css":("style.css","text/css")}
+                if path in assets:
+                    name,mime=assets[path];self.respond(200,(CODE/"web"/name).read_bytes(),mime+"; charset=utf-8")
+                elif path=="/api/state": self.respond(200,dict(store.list(),csrf=csrf))
+                elif path.startswith("/api/report/"): self.respond(200,store.report(path.rsplit("/",1)[1]))
+                elif path.startswith("/api/output/"): self.respond(200,{"output":store.output(path.rsplit("/",1)[1])})
+                else: self.respond(404,{"error":"Not found"})
+            except (ValueError,OSError,RuntimeError,KeyError,TypeError) as e: self.error(e)
+        def do_POST(self):
+            self.connection.settimeout(30)
+            if not self.allowed(True): return
+            try:
+                body=self.json_body();path=urlsplit(self.path).path
+                if path=="/api/job": self.respond(201,store.create(body))
+                elif path=="/api/model": self.respond(202,store.model(body))
+                elif path.startswith("/api/start/"): self.respond(202,store.start(path.rsplit("/",1)[1]))
+                elif path.startswith("/api/delete/"):
+                    store.delete(path.rsplit("/",1)[1],body.get("confirm"));self.respond(200,{"deleted":True})
+                else: self.respond(404,{"error":"Not found"})
+            except (ValueError,OSError,RuntimeError,KeyError,TypeError) as e: self.error(e)
+        def do_PUT(self):
+            self.connection.settimeout(120)
+            if not self.allowed(True): return
+            try:
+                match=re.fullmatch(r"/api/upload/([0-9a-f]{32})/(\d{1,4})",urlsplit(self.path).path)
+                if not match or self.headers.get("Transfer-Encoding") or self.headers.get("Content-Type")!="application/octet-stream": raise ValueError("Invalid upload request")
+                self.respond(200,store.upload(match[1],int(match[2]),int(self.headers.get("Content-Length","0")),self.rfile))
+            except (ValueError,OSError,RuntimeError,KeyError,TypeError) as e: self.error(e)
+    return Handler
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data",type=Path);parser.add_argument("--init-password",action="store_true")
+    parser.add_argument("--bind",default="127.0.0.1");parser.add_argument("--port",type=int,default=18766)
+    parser.add_argument("--cert",type=Path);parser.add_argument("--key",type=Path)
+    parser.add_argument("--worker",nargs=2,type=Path,help=argparse.SUPPRESS)
+    args=parser.parse_args()
+    if os.name!="posix" or os.geteuid()==0: parser.error("Use dedicated non-root Linux user")
+    os.umask(0o077)
+    if args.worker:
+        from cloud_worker import run
+        job,shared=args.worker
+        write(job/"report.json",run(job,read(job/"job.json"),shared))
+        return
+    if not args.data: parser.error("--data required")
+    root=private_root(args.data)
+    if args.init_password: initialize(root);return
+    if args.bind!="127.0.0.1" and not(args.cert and args.key): parser.error("Non-loopback requires trusted TLS certificate and key")
+    if bool(args.cert)!=bool(args.key) or args.bind in ("0.0.0.0","::") or not 1024<=args.port<=65535:
+        parser.error("Use one explicit local/VPN address, valid port and certificate pair")
+    import ipaddress
+    ip=ipaddress.ip_address(args.bind)
+    if ip.version!=4 or not(ip.is_private or ip.is_loopback): parser.error("Private IPv4 address only")
+    auth_path=root/"auth.json"
+    if auth_path.is_symlink() or not auth_path.is_file() or auth_path.stat().st_mode & 0o077: parser.error("Initialize private auth first")
+    from synthsr_runtime import download_lock
+    origin=("https" if args.cert else "http")+"://"+args.bind+":"+str(args.port)
+    with download_lock(root/".server.lock"):
+        store=Store(root)
+        server=ThreadingHTTPServer((args.bind,args.port),handler_factory(store,read(auth_path),origin,secrets.token_hex(32)))
+        if args.cert:
+            ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(args.cert,args.key);server.socket=ctx.wrap_socket(server.socket,server_side=True)
+        print("Private console:",origin,flush=True)
+        try: server.serve_forever()
+        except KeyboardInterrupt: pass
+        finally: server.server_close()
+
+
+if __name__=="__main__": main()
