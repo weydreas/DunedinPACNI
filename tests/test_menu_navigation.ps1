@@ -9,6 +9,10 @@ $global:MenuTestIndex = 0
 
 function global:py {
     $tokens = @($args)
+    if ($tokens.Count -eq 2 -and [System.IO.Path]::GetFileName([string]$tokens[1]) -eq 'model_center.py') {
+        $global:LASTEXITCODE = 0
+        return 'TEST MODEL CENTER OPENED'
+    }
     if ($tokens.Count -lt 3) { throw 'Unexpected Python launcher arguments' }
     $scriptName = [System.IO.Path]::GetFileName([string]$tokens[1])
     $command = [string]$tokens[2]
@@ -104,6 +108,14 @@ function Test-MenuCase {
         }
     }
     [Console]::WriteLine('PASS: ' + $Count + ' patient MRI studies')
+}
+
+$global:MenuTestCount = 1
+$global:MenuTestAnswers = @('M', '0')
+$global:MenuTestIndex = 0
+$modelDisplay = (& $launcher 6>&1 | Out-String)
+if ($global:MenuTestIndex -ne 2 -or $modelDisplay -notmatch 'TEST MODEL CENTER OPENED') {
+    throw 'Model center route failed'
 }
 
 Test-MenuCase -Count 0 -Inputs @('1', '0', '0') -ChosenMRI ''

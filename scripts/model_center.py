@@ -1,5 +1,4 @@
 """Explicit local model management. No MRI access and no downloads on status."""
-import hashlib
 import importlib.util
 import json
 import os
@@ -85,6 +84,16 @@ def probe_runtime(image):
     return "SUPER_OK" in lines, "CLINICAL_OK" in lines
 
 
+def docker_memory_gib():
+    result = sr.capture(["docker", "info", "--format", "{{.MemTotal}}"])
+    if result.returncode:
+        raise RuntimeError("Docker memory limit unavailable")
+    value = int(result.stdout.strip())
+    if value <= 0:
+        raise RuntimeError("Invalid Docker memory limit")
+    return value / 1024**3
+
+
 def print_status(root=ROOT):
     w, _, part = cache_paths(root)
     print("Neural model center - local only")
@@ -103,6 +112,7 @@ def print_status(root=ROOT):
         print("FreeSurfer 8.2 runtime / clinical weights: UNKNOWN (Docker unavailable)")
         return
     try:
+        print("Docker Linux VM total RAM: {:.1f} GiB".format(docker_memory_gib()))
         image = runtime_id()
         print("FreeSurfer 8.2 shared runtime:", "PRESENT" if image else "MISSING")
         if image:
@@ -111,7 +121,7 @@ def print_status(root=ROOT):
             print("Recon-all-clinical required weights:", "PRESENT in shared image" if clinical_ok else "INCOMPLETE")
         else:
             print("Recon-all-clinical required weights: NOT AVAILABLE in selected runtime")
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print("Runtime inspection unavailable:", error)
     print("Presence does not certify successful inference. Docker disk may be on another drive.")
 
@@ -195,9 +205,13 @@ def remove_cache(kind, root=ROOT):
     if not existing or input("Type DELETE " + kind + " to confirm: ").strip() != "DELETE " + kind:
         print("Cancelled or nothing to remove.")
         return
-    require_idle()
-    for p in existing:
-        safe_path(p, root).unlink()
+    # Use the same lock as the downloader; do not delete an in-progress
+    # partial download or weights being published by another launcher.
+    lock = safe_path(paths[0].parent / ".download.lock", root)
+    with sr.download_lock(lock):
+        require_idle()
+        for p in existing:
+            safe_path(p, root).unlink(missing_ok=True)
     print("Cache removed. Existing inference outputs and calculations are unchanged.")
     if kind == "synthsr":
         print("Legacy SynthSR image can still contain the same weights. Explicitly preparing it can restore them.")

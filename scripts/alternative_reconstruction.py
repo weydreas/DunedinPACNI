@@ -1,20 +1,21 @@
 """Isolated experimental pipelines. All MRI inputs are mounted read-only."""
 import importlib.util
-import json
 import os
-import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-def run(study, method, pipeline):
-    def module(name):
-        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
+def module(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
+
+def run(study, method, pipeline):
+    if method not in ("supersynth", "clinical"):
+        raise ValueError("Unknown reconstruction method")
     mc = module("model_center")
     console = module("console_output")
     sr = pipeline.upscaler()
@@ -52,6 +53,11 @@ def run(study, method, pipeline):
     if method == "supersynth":
         print("SuperSynth on CPU, then standard FreeSurfer 7.4.1 and PACNI without GWR.")
         print("SuperSynth volume CSV in 8.2.0 omits label 24; do not use it as ICV.")
+        memory = mc.docker_memory_gib()
+        print("Docker Linux VM total RAM: {:.1f} GiB; 24-32 GiB recommended.".format(memory))
+        if memory < 24 and input("Memory may be insufficient. Type LOW RAM to proceed: ").strip() != "LOW RAM":
+            print("Cancelled before inference.")
+            return
     else:
         print("Direct clinical reconstruction; PACNI only if all required stats are present.")
     if input("Type RUN to confirm: ").strip() != "RUN":
@@ -138,6 +144,7 @@ def run(study, method, pipeline):
             if (folder / "scripts" / "IsRunning.lh+rh").exists():
                 raise pipeline.PipelineError("Clinical reconstruction still has running marker")
         meta["status"] = "reconstructed"
+        meta["reconstruction_complete"] = True
         save()
         for name in pipeline.STATS:
             path = folder / "stats" / name
@@ -153,6 +160,8 @@ def run(study, method, pipeline):
                 meta["reason"] = "Incomplete " + name
                 print("PACNI blocked:", meta["reason"])
                 return
+        meta["structural_qc"] = "pass"
+        save()
         print("Structural file QC: PASS. DunedinPACNI (no GWR) running.")
         (result / "sublist.csv").write_text("ID\n" + sid + "\n", encoding="ascii")
         execute(docker(r_image, "Rscript", "/opt/pacni/run_pacni.R", "/subjects", "/results", "TRUE",
@@ -165,6 +174,7 @@ def run(study, method, pipeline):
         meta["status"] = "complete"
         print("DunedinPACNI (no GWR; experimental):", format(meta["pacni"], ".7f"))
     except BaseException as error:
+        meta["failed_at_stage"] = meta["status"]
         meta["status"] = "failed"
         meta["reason"] = type(error).__name__
         raise

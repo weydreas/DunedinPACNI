@@ -54,6 +54,16 @@ class ModelCenterTests(unittest.TestCase):
         self.assertFalse(w.exists())
         self.assertEqual(keep.read_text(),"unchanged")
 
+    def test_locked_cache_refuses_deletion(self):
+        w, _, _ = mc.cache_paths(self.root)
+        w.parent.mkdir(parents=True)
+        w.write_bytes(b"test")
+        with mock.patch("builtins.input", return_value="DELETE supersynth"), \
+             mock.patch.object(mc.sr, "download_lock", side_effect=RuntimeError("busy")):
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                mc.remove_cache("supersynth", self.root)
+        self.assertTrue(w.is_file())
+
     def test_probe_is_offline_and_reports_models_independently(self):
         with mock.patch.object(mc.sr,"capture",return_value=mock.Mock(returncode=0,stdout="SUPER_OK\n")) as capture:
             self.assertEqual(mc.probe_runtime("sha256:fake"),(True,False))
