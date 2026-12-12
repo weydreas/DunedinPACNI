@@ -137,3 +137,32 @@ full DICOM validator or a pixel decoder.
   2 GiB per uploaded series. Re-check file size and modification time before
   transfer (not a cryptographic integrity guarantee); server computes source
   digest during processing. No patient data in tests or repository.
+
+## Reopening registered studies
+
+The **Choose from previously saved catalogs** control lists existing private
+server catalogs directly, including schema-1 catalogs created before this feature.
+No data migration or repeated registration is required. Entries are sorted by
+exam date, labeled as brain MRI studies in this application, and use the study
+ID to distinguish duplicate labels. Unknown dates remain unknown.
+
+Opening a catalog fetches metadata only. It does not provide access to the
+original file paths or pixels, and cannot start a calculation until the operator
+connects the original study folder. The browser checks the local study.json
+identifier, rescans the files and compares their relative file sets and structured
+metadata against the saved local revision mapping. If these match, the registered
+catalog and series IDs are retained for subsequent report provenance. This is
+not byte-level identity verification. If the mapping is missing or the scan
+differs, review and explicitly register a new revision. The original source
+folder and prior reports are not modified by server catalog browsing.
+
+New registrations may include an optional patient pseudonym derived locally from
+the DICOM PatientID and issuer with a browser-local HMAC key. Neither the raw
+identifier, issuer nor secret is uploaded. Conflicting identifiers block the
+mixed study. Missing or inconsistent identifiers and unavailable local key
+storage yield no pseudonym. Without an issuer the pseudonym is scoped to the
+study, not a cross-study patient identifier. Different browser profiles, origins
+or cleared local storage can generate different codes; this is not a master
+patient index or an identity verification mechanism. Legacy catalogs have no
+patient code until explicitly registered again with new metadata. Existing dates,
+series IDs and stored catalogs remain compatible.

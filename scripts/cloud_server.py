@@ -166,7 +166,10 @@ def clean_catalog(req):
     def dim(x):
         require(type(x)==int and 1<=x<=65535)
         return x
-    require(isinstance(req,dict) and set(req)=={"schema","study_id","catalog_id","homogeneity","series","confirm"})
+    required={"schema","study_id","catalog_id","homogeneity","series","confirm"}
+    require(isinstance(req,dict) and required<=set(req)<=required|{"patient_code"})
+    patient_code=req.get("patient_code")
+    if patient_code is not None: patient_code=checked_id(patient_code)
     require(type(req["schema"])==int and req["schema"]==1 and req["confirm"] is True)
     study=checked_id(req["study_id"]);revision=checked_id(req["catalog_id"])
     homogeneous=enum(req["homogeneity"],{"single_study","mixed","unverified"})
@@ -206,7 +209,7 @@ def clean_catalog(req):
                            acquisition=acquisition,shape=shape,voxel_mm=voxel,thickness_mm=thickness,
                            quality=quality,recommendation=rec,reason=reason,selectable=selectable))
     return dict(schema=1,study_id=study,catalog_id=revision,homogeneity=homogeneous,series=result,
-                source="client_header_inventory_unverified",saved_utc=now())
+                source="client_header_inventory_unverified",saved_utc=now(),**({"patient_code":patient_code} if patient_code else {}))
 
 
 class Store:
@@ -236,6 +239,31 @@ class Store:
         with self.lock:
             write(self.catalogs/(clean["study_id"]+".json"),clean)
         return {"catalog_id":clean["catalog_id"],"saved_utc":clean["saved_utc"]}
+
+    def list_catalogs(self):
+        # Schema-1 catalogs already on disk are listed without any migration.
+        # Only structured summary fields are returned; invalid records are counted.
+        with self.lock:
+            rows=[];skipped=0
+            for path in self.catalogs.glob("*.json"):
+                if not ID.fullmatch(path.stem) or path.is_symlink() or not path.is_file():
+                    skipped+=1;continue
+                try:
+                    if path.stat().st_size>256*1024: raise ValueError("Catalog too large")
+                    raw=read(path)
+                    req={k:raw[k] for k in ("schema","study_id","catalog_id","homogeneity","series")}
+                    req["confirm"]=True
+                    if "patient_code" in raw:req["patient_code"]=raw["patient_code"]
+                    clean=clean_catalog(req)
+                    if clean["study_id"]!=path.stem: raise ValueError("Catalog ID mismatch")
+                    dates=sorted({r["exam_date"] for r in clean["series"] if r["exam_date"]})
+                    rows.append({"study_id":clean["study_id"],"catalog_id":clean["catalog_id"],
+                                 "patient_code":clean.get("patient_code"),"exam_dates":dates,
+                                 "homogeneity":clean["homogeneity"],"series_count":len(clean["series"])})
+                except (ValueError,OSError,KeyError,TypeError,OverflowError):
+                    skipped+=1
+            rows.sort(key=lambda r:(r["exam_dates"][-1] if r["exam_dates"] else "",r["study_id"]),reverse=True)
+            return {"catalogs":rows,"skipped":skipped}
 
     def catalog(self,study):
         with self.lock:
@@ -489,6 +517,7 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
                 if path in assets:
                     name,mime=assets[path];self.respond(200,(CODE/"web"/name).read_bytes(),mime+"; charset=utf-8")
                 elif path=="/api/state": self.respond(200,dict(store.list(),csrf=csrf))
+                elif path=="/api/catalogs": self.respond(200,store.list_catalogs())
                 elif path.startswith("/api/catalog/"): self.respond(200,store.catalog(path.rsplit("/",1)[1]))
                 elif path.startswith("/api/report/"): self.respond(200,store.report(path.rsplit("/",1)[1]))
                 elif path.startswith("/api/output/"): self.respond(200,{"output":store.output(path.rsplit("/",1)[1])})

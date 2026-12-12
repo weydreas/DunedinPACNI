@@ -36,7 +36,7 @@ function fixture(ts,explicit,little,preamble=true){
   const prefix=Buffer.alloc(132);prefix.write("DICM",128);
   const ds=[d(8,0x16,"UI",uid),d(8,0x18,"UI","1.2.3.4.5"),
     d(8,0x20,"DA","20150712"),d(8,0x60,"CS","MR"),d(8,0x103e,"LO","T1 MPRAGE"),
-    d(0x10,0x10,"PN","PRIVATE^SYNTHETIC"),d(0x18,0x23,"CS","3D"),d(0x18,0x50,"DS","1"),
+    d(0x10,0x10,"PN","PRIVATE^SYNTHETIC"),d(0x10,0x20,"LO","TEST_PATIENT"),d(0x10,0x21,"LO","TEST_ISSUER"),d(0x18,0x23,"CS","3D"),d(0x18,0x50,"DS","1"),
     d(0x20,0xd,"UI","1.2.3"),d(0x20,0xe,"UI","1.2.3.4"),d(0x20,0x32,"DS","0\\0\\0"),
     d(0x20,0x37,"DS","1\\0\\0\\0\\1\\0"),d(0x28,0x10,"US",160),d(0x28,0x11,"US",160),
     d(0x28,0x30,"DS","1\\1"),d(0x7fe0,0x10,"OW","00")];
@@ -48,6 +48,7 @@ for(const [ts,explicit,little,preamble] of [
  const bytes=fixture(ts,explicit,little,preamble),h=I.parseDicom(bytes);
  assert.equal(h.rows,160);assert.equal(h.date,"20150712");assert.equal(h.series,"1.2.3.4");
  assert.ok(!JSON.stringify(h).includes("PRIVATE"));
+ assert.equal(h.patientId,"TEST_PATIENT");assert.equal(h.issuer,"TEST_ISSUER");
  assert.throws(()=>I.parseDicom(bytes.subarray(0,bytes.length-4)));
 }
 assert.throws(()=>I.parseDicom(fixture("1.2.840.10008.1.2.1.99",true,true)));
@@ -89,6 +90,87 @@ const gzip=require("node:zlib").gzipSync(nii);
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js")],check=True)
+
+    def test_registered_catalog_browser_helpers(self):
+        js = r"""
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const I=require(process.argv[1]);
+const code=fs.readFileSync(process.argv[2],"utf8");
+const start=code.indexOf("function displayDate("),end=code.indexOf("async function loadCatalogList(");
+assert.ok(start>=0&&end>start);
+const helpers=code.slice(start,end);
+const funcs=new Function(helpers+"\nreturn {displayDate,catalogLabel,savedDate};")();
+const study="a".repeat(32),revision="b".repeat(32),series="c".repeat(32);
+const row={series_id:series,format:"dicom",count:2,exam_date:"2015-07-12",contrast:"T1",agent:"unknown",acquisition:"3D",
+ shape:[160,160,160],voxel_mm:[1,1,1],thickness_mm:1,quality:"native_candidate",recommendation:"native",reason:"high_resolution",selectable:true};
+const saved={schema:1,study_id:study,catalog_id:revision,homogeneity:"single_study",series:[row]};
+const mapping={...saved,series:[{...row,files:["a/1","a/2"],label:"local"}]};
+const scanned=[{...row,series_id:"d".repeat(32),files:["a/2","a/1"]}];
+assert.deepEqual(I.matchCatalog(saved,mapping,scanned),[series]);
+assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],files:["a/2","a/3"]}]),null);
+assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],voxel_mm:[1,1,2]}]),null);
+assert.equal(I.matchCatalog(saved,{...mapping,catalog_id:"e".repeat(32)},scanned),null);
+assert.equal(I.matchCatalog(saved,null,scanned),null);
+assert.equal(I.matchCatalog(saved,{...mapping,study_id:"e".repeat(32)},scanned),null);
+assert.equal(funcs.savedDate(saved),"2015-07-12");
+assert.equal(funcs.savedDate({...saved,homogeneity:"mixed"}),null);
+assert.equal(funcs.catalogLabel({exam_dates:["2015-07-12"]}),"12.07.2015 · МРТ мозга");
+assert.match(funcs.catalogLabel({exam_dates:[],patient_code:"f".repeat(32)}),/ID ffffffffffff/);
+// Execute the actual picker and read-only catalog selection against a tiny DOM double.
+const listEnd=code.indexOf('$("catalogBrowse").addEventListener',end);
+const enableStart=code.indexOf("function enabled()"),enableEnd=code.indexOf('for(const id of ["exam","contrast","series","consent","method"])$(id).addEventListener',enableStart);
+assert.ok(listEnd>end&&enableEnd>enableStart);
+const ui=new Function("saved","assert",String.raw`
+const elements=new Map(),$=id=>{
+ if(!elements.has(id))elements.set(id,{value:"",checked:false,hidden:false,disabled:false,options:[],add(o){this.options.push(o);},replaceChildren(){this.options=[];}});
+ return elements.get(id);
+};
+const clear=id=>$(id).replaceChildren();
+const Option=function(label,value){this.label=label;this.value=value;};
+const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
+const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
+let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,currentReport=null,state={jobs:[]};
+let rendered=false;function renderInventory(){rendered=true;}
+const api=async path=>{assert.equal(path,"/api/catalogs");return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped:0};};
+`+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+String.raw`
+return (async()=>{
+ await loadCatalogList();
+ assert.equal($("catalogSelect").options.length,2);
+ assert.equal($("catalogSelect").options[1].value,saved.study_id);
+ assert.match($("catalogSelect").options[1].label,/12\.07\.2015 · МРТ мозга/);
+ showRegisteredCatalog(saved);
+ assert.equal(folder,null);
+ assert.equal(studyId,saved.study_id);
+ assert.equal(catalogSaved,true);
+ assert.equal(choices.length,1);
+ assert.equal(rendered,true);
+ assert.equal($("run").disabled,true);
+ assert.equal($("catalogSave").disabled,true);
+ assert.equal($("catalogReconnect").hidden,false);
+ assert.equal($("exam").value,"2015-07-12");
+})();
+`)(saved,assert);
+const a={patientId:"SYNTHETIC_1",issuer:"SYNTHETIC_HOSPITAL"};
+assert.deepEqual(I.patientIdentity([a,a]),{identity:[a.patientId,a.issuer],mixed:false});
+assert.equal(I.patientIdentity([a,{patientId:"SYNTHETIC_2",issuer:a.issuer}]).mixed,true);
+assert.equal(I.patientIdentity([a,{}]).identity,null);
+assert.equal(I.patientIdentity([{}]).identity,null);
+const crypto=require("node:crypto").webcrypto;
+const store=new Map(),storage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)};
+(async()=>{
+ await ui;
+ const id=await I.patientCode([a.patientId,a.issuer],study,storage,crypto);
+ assert.match(id,/^[a-f0-9]{32}$/);
+ assert.equal(await I.patientCode([a.patientId,a.issuer],"e".repeat(32),storage,crypto),id);
+ assert.notEqual(await I.patientCode([a.patientId,"OTHER_ISSUER"],study,storage,crypto),id);
+ assert.notEqual(await I.patientCode([a.patientId,""],study,storage,crypto),await I.patientCode([a.patientId,""],"e".repeat(32),storage,crypto));
+ assert.equal(await I.patientCode(null,study,storage,crypto),null);
+ assert.equal(await I.patientCode([a.patientId,a.issuer],study,{getItem(){throw Error("denied")}},crypto),null);
+ assert.ok(!JSON.stringify([...store]).includes(a.patientId));
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js"),str(ROOT/"web"/"app.js")],check=True)
 
 
 class CatalogServerTests(unittest.TestCase):
@@ -135,6 +217,28 @@ class CatalogServerTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.store.save_catalog(req)
         self.assertEqual(list(self.store.catalogs.iterdir()),[])
 
+
+    def test_list_legacy_and_patient_code_catalogs(self):
+        legacy=self.store.save_catalog(self.request)
+        new_study="d"*32
+        self.store.save_catalog(dict(self.request,study_id=new_study,catalog_id="e"*32,patient_code="f"*32))
+        result=self.store.list_catalogs()
+        self.assertEqual(result["skipped"],0)
+        rows={r["study_id"]:r for r in result["catalogs"]}
+        self.assertEqual(rows["a"*32]["catalog_id"],legacy["catalog_id"])
+        self.assertIsNone(rows["a"*32]["patient_code"])
+        self.assertEqual(rows["a"*32]["exam_dates"],["2015-07-12"])
+        self.assertEqual(rows["a"*32]["series_count"],1)
+        self.assertEqual(rows[new_study]["patient_code"],"f"*32)
+        self.assertNotIn("patient_code",self.store.catalog("a"*32))
+        for changes in ({"patient_code":"raw-id"},{"patient_code":123},{"patient_id":"raw-id"}):
+            with self.assertRaises(ValueError):self.store.save_catalog(dict(self.request,**changes))
+        (self.store.catalogs/("1"*32+".json")).write_text("broken")
+        self.assertEqual(self.store.list_catalogs()["skipped"],1)
+        self.assertEqual(len(self.store.list_catalogs()["catalogs"]),2)
+        self.store.delete_catalog(new_study,"DELETE")
+        self.assertEqual(len(self.store.list_catalogs()["catalogs"]),1)
+
     def test_catalog_http_access(self):
         import base64
         import threading
@@ -154,12 +258,16 @@ class CatalogServerTests(unittest.TestCase):
                     return response.status,response.read()
                 finally:connection.close()
             try:
+                self.assertEqual(request("GET","/api/catalogs")[0],401)
                 self.assertEqual(request("POST","/api/catalog",json.dumps(self.request))[0],401)
                 hdr={"Authorization":"Basic "+base64.b64encode(b"pacni:good").decode(),"Content-Type":"application/json"}
                 self.assertEqual(request("POST","/api/catalog",json.dumps(self.request),hdr)[0],403)
                 hdr.update({"Origin":origin,"X-CSRF-Token":"token"})
                 self.assertEqual(request("GET","/mri_inventory.js",headers=hdr)[0],200)
                 self.assertEqual(request("POST","/api/catalog",json.dumps(self.request),hdr)[0],201)
+                status,body=request("GET","/api/catalogs",headers=hdr)
+                self.assertEqual(status,200)
+                self.assertEqual(json.loads(body)["catalogs"][0]["study_id"],self.request["study_id"])
                 self.assertEqual(request("GET","/api/catalog/"+self.request["study_id"])[0],401)
                 status,body=request("GET","/api/catalog/"+self.request["study_id"],headers=hdr)
                 self.assertEqual(status,200)
