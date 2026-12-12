@@ -40,6 +40,51 @@ function fixture(le){
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"brain_viewer.js")],check=True)
 
+    def test_anatomical_plane_labels_require_valid_orientation(self):
+        js=r"""
+const assert=require("node:assert/strict"),viewer=require(process.argv[1]);
+function make(le){
+ const a=new Uint8Array(360),d=new DataView(a.buffer);
+ d.setInt32(0,348,le);[3,2,2,2,1,1,1,1].forEach((v,i)=>d.setInt16(40+2*i,v,le));
+ d.setInt16(70,2,le);d.setInt16(72,8,le);[1,1,1].forEach((v,i)=>d.setFloat32(80+i*4,v,le));d.setFloat32(108,352,le);a[123]=2;a.set([110,43,49,0],344);return [a,d];
+}
+for(const le of [true,false]){
+ const [a,d]=make(le),unknown=["Ось I","Ось J","Ось K"],expected=["Сагиттальная","Корональная","Аксиальная"];
+ assert.deepEqual(viewer.parse(a).planeNames,unknown);
+ d.setInt16(252,1,le);assert.deepEqual(viewer.parse(a).planeNames,expected);
+ d.setInt16(254,1,le);
+ function mat(m){m.forEach((row,r)=>row.forEach((v,i)=>d.setFloat32(280+r*16+i*4,v,le)));}
+ mat([[0,-2,0],[0,0,3],[1,0,0]]);
+ assert.deepEqual(viewer.parse(a).planeNames,["Аксиальная","Сагиттальная","Корональная"]);
+ mat([[1,0,0],[0,.8,-.6],[0,.6,.8]]);assert.deepEqual(viewer.parse(a).planeNames,unknown);
+ mat([[1,1,0],[0,0,0],[0,0,1]]);assert.deepEqual(viewer.parse(a).planeNames,unknown);
+ mat([[1,0,0],[0,1,0],[0,0,NaN]]);assert.deepEqual(viewer.parse(a).planeNames,unknown);
+ d.setInt16(254,0,le);d.setFloat32(264,Math.sqrt(.5),le);
+ assert.deepEqual(viewer.parse(a).planeNames,["Корональная","Сагиттальная","Аксиальная"]);
+}
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"brain_viewer.js")],check=True)
+
+    def test_single_plane_switch_retains_slice_and_contrast(self):
+        js=r"""
+const assert=require("node:assert/strict"),viewer=require(process.argv[1]);
+global.ImageData=class {constructor(data,width,height){this.data=data;this.width=width;this.height=height;}};
+const nodes=[];
+function el(tag){const n={tag,children:[],events:{},attributes:{},classList:{add(){},toggle(){}},append(...x){this.children.push(...x)},setAttribute(k,v){this.attributes[k]=v},addEventListener(k,f){this.events[k]=f},getContext(){return {putImageData(){},drawImage(){}}}};nodes.push(n);return n;}
+const host=el("host");host.ownerDocument={createElement:el};
+viewer.mount(host,{shape:[4,6,8],voxel:[1,1,1],value:(i,j,k)=>i+j+k,window:[0,20],planeNames:["Сагиттальная","Корональная","Аксиальная"]});
+const slider=nodes.find(x=>x.type==="range"),buttons=nodes.filter(x=>["Сагиттальная","Корональная","Аксиальная"].includes(x.textContent)),canvas=nodes.find(x=>x.className==="brain-large-canvas");
+assert.equal(buttons.length,3);assert.equal(nodes.filter(x=>x.tag==="canvas").length,2);
+assert.equal(slider.max,"3");slider.value="1";slider.events.input();
+buttons[2].events.click();assert.equal(slider.max,"7");assert.equal(slider.value,"4");
+canvas.events.wheel({deltaY:1,preventDefault(){}});assert.equal(slider.value,"5");
+buttons[0].events.click();assert.equal(slider.value,"1");
+buttons[2].events.click();assert.equal(slider.value,"5");
+assert.equal(buttons[2].attributes["aria-pressed"],"true");
+assert.equal(nodes.filter(x=>x.type==="number")[1].value,"20");
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"brain_viewer.js")],check=True)
+
     def test_viewer_tabs_open_select_close_and_reuse(self):
         js=r"""
 const assert=require("node:assert/strict"),fs=require("node:fs");
