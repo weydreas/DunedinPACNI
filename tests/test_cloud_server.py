@@ -97,6 +97,59 @@ class CloudTests(unittest.TestCase):
         self.assertIsNone(worker.compare(ref,dict(var,pacni=.1))["contributions"])
         with self.assertRaises(ValueError):worker.compare(ref,dict(var,study_id="d"*32))
 
+    def test_tls_stalled_handshake_does_not_block_https(self):
+        import socket
+        import ssl
+        import shutil
+        import subprocess
+        import threading
+        import time
+        from http.client import HTTPSConnection
+        openssl=shutil.which("openssl")
+        if not openssl and sys.platform=="win32":
+            candidate=Path("C:/Program Files/Git/usr/bin/openssl.exe")
+            if candidate.is_file(): openssl=str(candidate)
+        self.assertIsNotNone(openssl,"OpenSSL required for generated TLS regression certificate")
+        cert,key,config=(self.root/name for name in ("test-cert.pem","test-key.pem","openssl.cnf"))
+        config.write_text("[req]\n distinguished_name = dn\n [dn]\n CN = localhost\n",encoding="ascii")
+        subprocess.run([openssl,"req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                        "-subj","/CN=localhost","-config",str(config),"-keyout",str(key),"-out",str(cert)],
+                       check=True,capture_output=True,timeout=30)
+        ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert,key)
+        auth={"salt":"ab"*32,"hash":server.password_hash("good",bytes.fromhex("ab"*32))}
+        entered=threading.Event()
+        class TestServer(server.CloudHTTPServer):
+            handshake_timeout=4
+            max_connections=2
+            def process_request_thread(self,request,address):
+                entered.set()
+                super().process_request_thread(request,address)
+        http=TestServer(("127.0.0.1",0),server.BaseHTTPRequestHandler,ctx)
+        http.RequestHandlerClass=server.handler_factory(self.store,auth,"https://127.0.0.1:"+str(http.server_port),"token")
+        thread=threading.Thread(target=http.serve_forever,daemon=True);thread.start()
+        raw=socket.create_connection(http.server_address,timeout=5)
+        try:
+            self.assertTrue(entered.wait(2))
+            # The first client sends no TLS bytes. A second must still receive HTTP.
+            conn=HTTPSConnection("127.0.0.1",http.server_port,context=ssl._create_unverified_context(),timeout=2)
+            try:
+                conn.request("GET","/api/state")
+                response=conn.getresponse();self.assertEqual(response.status,401);response.read()
+            finally:conn.close()
+            # The stalled socket is actively closed after the bounded handshake.
+            self.assertEqual(raw.recv(1),b"")
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                if http.connection_slots.acquire(blocking=False):
+                    if http.connection_slots.acquire(blocking=False):
+                        http.connection_slots.release();http.connection_slots.release();break
+                    http.connection_slots.release()
+                time.sleep(.02)
+            else:self.fail("Connection slots were not returned")
+        finally:
+            raw.close();http.shutdown();http.server_close();thread.join(timeout=3)
+
     def test_http_auth_csrf_and_upload(self):
         import base64
         import threading
@@ -230,6 +283,15 @@ class CloudTests(unittest.TestCase):
             info=report["reconstruction"]
             summary=next(r for r in self.store.list()["reports"] if r["id"]==id)
             self.assertEqual(summary["reconstruction"],info)
+            self.assertNotIn("source_series",summary)
+            report["source_inventory"]={"catalog_id":"1"*32,"series":{"series_id":"2"*32,"private":"not a summary field"}}
+            server.write(self.store.reports/(id+".json"),report)
+            summary=next(r for r in self.store.list()["reports"] if r["id"]==id)
+            self.assertEqual(summary["source_series"],{"catalog_id":"1"*32,"series_id":"2"*32})
+            report["source_inventory"]["series"]["series_id"]="invalid"
+            server.write(self.store.reports/(id+".json"),report)
+            summary=next(r for r in self.store.list()["reports"] if r["id"]==id)
+            self.assertNotIn("source_series",summary)
             self.assertEqual(info["sha256"],hashlib.sha256(data).hexdigest())
             self.assertEqual(info["filename"],"supersynth-"+id+".nii.gz")
             f,descriptor=self.store.open_reconstruction(id)

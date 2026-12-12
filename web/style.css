@@ -8,3 +8,9 @@
 #inventory table{min-width:860px;table-layout:fixed}#inventory th:nth-child(1){width:25%}#inventory th:nth-child(2){width:17%}#inventory th:nth-child(3){width:20%}#inventory th:nth-child(4){width:38%}.series-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.series-actions button{white-space:nowrap}main{max-width:1280px}
 
 .processing-progress{margin:12px 0;padding:12px;border:1px solid #34404c;border-radius:6px}.processing-progress progress{display:block;margin:8px 0}.processing-progress p{font-size:13px;color:#a7b6c4;margin:4px 0}
+
+/* A provenance branch stays inside the same table, with a visible connector. */
+#inventory .derived-child{background:#202d38}
+#inventory td.derived-branch{position:relative;padding-left:28px}
+#inventory td.derived-branch::before{content:"";position:absolute;left:11px;top:0;width:10px;height:20px;border-left:2px solid #7693a8;border-bottom:2px solid #7693a8;border-bottom-left-radius:3px}
+#inventory .derived-child:has(+ .derived-child) td.derived-branch::after{content:"";position:absolute;left:11px;top:20px;bottom:0;border-left:2px solid #7693a8}

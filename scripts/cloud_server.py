@@ -489,6 +489,15 @@ class Store:
                             f.close()
                             summary["reconstruction"]=descriptor
                             summary["reconstruction_geometry"]=r.get("reconstruction_geometry")
+                            # Expose only opaque provenance IDs, not DICOM headers or paths.
+                            source=r.get("source_inventory")
+                            series=source.get("series") if isinstance(source,dict) else None
+                            if isinstance(series,dict):
+                                try:
+                                    summary["source_series"]={"catalog_id":checked_id(source.get("catalog_id")),
+                                                              "series_id":checked_id(series.get("series_id"))}
+                                except ValueError:
+                                    pass
                         except (OSError,ValueError,KeyError,TypeError):
                             pass
                     reports.append(summary)
@@ -644,6 +653,52 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
     return Handler
 
 
+class CloudHTTPServer(ThreadingHTTPServer):
+    """Bound connection workers; TLS negotiation must not block the accept loop."""
+    request_queue_size = 64
+    max_connections = 32
+    handshake_timeout = 5
+    header_timeout = 30
+
+    def __init__(self, address, handler, tls_context=None):
+        self.tls_context = tls_context
+        self.connection_slots = threading.BoundedSemaphore(self.max_connections)
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self.connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        # The listener is a plain socket. Only the worker negotiates TLS.
+        try:
+            try:
+                request.settimeout(self.handshake_timeout)
+                if self.tls_context is not None:
+                    request = self.tls_context.wrap_socket(
+                        request, server_side=True, do_handshake_on_connect=False)
+                    request.do_handshake()
+                request.settimeout(self.header_timeout)
+            except OSError:
+                self.shutdown_request(request)
+                return
+            except Exception:
+                try:
+                    self.handle_error(request, client_address)
+                finally:
+                    self.shutdown_request(request)
+                return
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data",type=Path);parser.add_argument("--init-password",action="store_true")
@@ -678,10 +733,11 @@ def main():
         parser.error(str(exc))
     with download_lock(root/".server.lock"):
         store=Store(root)
-        server=ThreadingHTTPServer((args.bind,args.port),handler_factory(store,read(auth_path),origin,secrets.token_hex(32),args.proxy_peer))
+        ctx=None
         if args.cert:
             ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(args.cert,args.key);server.socket=ctx.wrap_socket(server.socket,server_side=True)
+            ctx.load_cert_chain(args.cert,args.key)
+        server=CloudHTTPServer((args.bind,args.port),handler_factory(store,read(auth_path),origin,secrets.token_hex(32),args.proxy_peer),ctx)
         print("Private console:",origin,flush=True)
         try: server.serve_forever()
         except KeyboardInterrupt: pass

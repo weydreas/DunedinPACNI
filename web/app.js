@@ -83,7 +83,20 @@ function selectSeries(){
 }
 $("series").addEventListener("change",selectSeries);
 function studyArtifacts(reports,id){return (reports||[]).filter(r=>r.study_id===id&&validId(r.id)&&["supersynth","synthsr"].includes(r.method)&&r.reconstruction?.available===true);}
+function artifactParent(r){
+  const source=r.source_series;
+  if(!catalog||!validId(source?.catalog_id)||!validId(source?.series_id)||catalog.catalog_id!==source.catalog_id)return null;
+  const matches=choices.filter(c=>!c.synthetic&&c.series_id===source.series_id);
+  return matches.length===1?matches[0]:null;
+}
+function artifactSignature(reports){return JSON.stringify(reports.map(r=>[r.id,r.reconstruction,r.reconstruction_geometry,r.source_series]));}
 function renderInventory(){
+  const artifacts=studyArtifacts(state.reports,studyId),linked=new Map(),unlinked=[];
+  for(const r of artifacts){
+    const parent=artifactParent(r);
+    if(parent){if(!linked.has(parent))linked.set(parent,[]);linked.get(parent).push(r);}
+    else unlinked.push(r);
+  }
   const previous=$("series").value;
   clear("series");$("series").add(new Option("Выбрать серию",""));clear("inventory");
   const tableEl=node("table"),head=node("thead"),tr=node("tr");
@@ -106,11 +119,15 @@ function renderInventory(){
     const actions=node("div");actions.className="series-actions";
     const btn=node("button","Выбрать");btn.type="button";btn.disabled=!c.selectable&&!c.synthetic;btn.addEventListener("click",()=>{if(scanning||uploading||catalogBusy||exporting)return;$("series").value=String(i);selectSeries();});actions.append(btn);q.append(actions);
     row.append(a,b,g,q);tbody.append(row);
+    for(const r of linked.get(c)||[])renderArtifact(r,c);
   });
-  const artifacts=studyArtifacts(state.reports,studyId);
-  for(const r of artifacts){
+  for(const r of unlinked)renderArtifact(r,null);
+  function renderArtifact(r,parent){
     const row=node("tr"),a=node("td"),b=node("td"),g=node("td"),q=node("td");
+    row.className=parent?"derived-child":"derived-unlinked";
+    if(parent)a.className="derived-branch";
     a.append(node("strong",methodNames[r.method]+" · "+r.id.slice(0,8)));
+    a.append(node("p",parent?"Из исходной серии: "+parent.label:"Исходная серия не подтверждена в этом каталоге"));
     const badge=node("span","Синтетические данные");badge.className="synthetic-tag";a.append(badge);
     a.append(node("p",r.exam_date),node("p","На VDS · "+(r.reconstruction.bytes/1024**2).toFixed(1)+" МиБ"));
     b.append(node("strong","T1 / синтез"),node("p","Контраст не применим"));
@@ -124,7 +141,7 @@ function renderInventory(){
     }
     q.append(actions);row.append(a,b,g,q);tbody.append(row);
   }
-  renderedArtifacts=JSON.stringify(artifacts.map(r=>[r.id,r.reconstruction,r.reconstruction_geometry]));
+  renderedArtifacts=artifactSignature(artifacts);
   tableEl.append(tbody);$("inventory").append(tableEl);
   $("series").value=previous!==""&&choices[Number(previous)]&&(choices[Number(previous)].selectable||choices[Number(previous)].synthetic)?previous:"";
   $("inventoryPanel").hidden=false;
@@ -452,7 +469,7 @@ function showReport(r,server){
 async function refresh(){
   state=await api("/api/state");csrf=state.csrf;$("connection").textContent="VDS подключён";
   $("reportCount").textContent=state.reports.length;
-  if(catalog&&!scanning&&!catalogBusy&&!uploading&&!exporting&&renderedArtifacts!==JSON.stringify(studyArtifacts(state.reports,studyId).map(r=>[r.id,r.reconstruction,r.reconstruction_geometry])))renderInventory();
+  if(catalog&&!scanning&&!catalogBusy&&!uploading&&!exporting&&renderedArtifacts!==artifactSignature(studyArtifacts(state.reports,studyId)))renderInventory();
   clear("reportList");
   for(const r of state.reports){
     const row=node("div");row.className="report";
