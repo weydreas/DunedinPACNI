@@ -118,7 +118,7 @@ assert.equal(funcs.savedDate({...saved,homogeneity:"mixed"}),null);
 assert.equal(funcs.catalogLabel({exam_dates:["2015-07-12"]}),"12.07.2015 · МРТ мозга");
 assert.match(funcs.catalogLabel({exam_dates:[],patient_code:"f".repeat(32)}),/ID ffffffffffff/);
 // Execute the actual picker and read-only catalog selection against a tiny DOM double.
-const listEnd=code.indexOf('$("catalogBrowse").addEventListener',end);
+const listEnd=code.indexOf('$("catalogSelect").addEventListener("change",safe(()=>changeCatalog',end);
 const enableStart=code.indexOf("function enabled()"),enableEnd=code.indexOf('for(const id of ["exam","contrast","series","consent","method"])$(id).addEventListener',enableStart);
 assert.ok(listEnd>end&&enableEnd>enableStart);
 const ui=new Function("saved","assert",String.raw`
@@ -130,16 +130,19 @@ const clear=id=>$(id).replaceChildren();
 const Option=function(label,value){this.label=label;this.value=value;};
 const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
-let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,currentReport=null,state={jobs:[]};
+let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,currentReport=null,state={jobs:[],active:"running-job"};
 let rendered=false;function renderInventory(){rendered=true;}
-const api=async path=>{assert.equal(path,"/api/catalogs");return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped:0};};
+let calls=[];const api=async path=>{calls.push(path);if(path==="/api/catalogs")return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped:0};if(path==="/api/catalog/"+saved.study_id)return saved;throw Error("unexpected API "+path);};
 `+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+String.raw`
 return (async()=>{
  await loadCatalogList();
- assert.equal($("catalogSelect").options.length,2);
- assert.equal($("catalogSelect").options[1].value,saved.study_id);
- assert.match($("catalogSelect").options[1].label,/12\.07\.2015 · МРТ мозга/);
- showRegisteredCatalog(saved);
+ assert.equal($("catalogSelect").options.length,3);
+ assert.equal($("catalogSelect").options[0].disabled,true);
+ assert.equal($("catalogSelect").options[1].value,"__none__");
+ assert.equal($("catalogSelect").options[2].value,saved.study_id);
+ assert.match($("catalogSelect").options[2].label,/12\.07\.2015 · МРТ мозга/);
+ assert.equal(catalogListReady,true);
+ await changeCatalog(saved.study_id);
  assert.equal(folder,null);
  assert.equal(studyId,saved.study_id);
  assert.equal(catalogSaved,true);
@@ -149,6 +152,28 @@ return (async()=>{
  assert.equal($("catalogSave").disabled,true);
  assert.equal($("catalogReconnect").hidden,false);
  assert.equal($("exam").value,"2015-07-12");
+ assert.equal($("catalogSelect").value,saved.study_id);
+ await loadCatalogList();
+ assert.equal($("catalogSelect").value,saved.study_id);
+ $("consent").checked=true;$("series").value="0";$("uploadText").textContent="old";
+ currentReport={study_id:saved.study_id};$("detail").hidden=false;
+ const n=calls.length;
+ await changeCatalog("__none__");
+ assert.equal(calls.length,n);assert.equal(state.active,"running-job");
+ assert.equal(folder,null);assert.equal(studyId,null);assert.equal(catalog,null);assert.equal(catalogSaved,false);
+ assert.equal(choices.length,0);assert.equal(catalogDate,null);assert.equal(currentReport,null);
+ assert.equal($("catalogSelect").value,"");assert.equal($("exam").value,"");assert.equal($("series").value,"");
+ assert.equal($("consent").checked,false);assert.equal($("uploadText").textContent,"");
+ assert.equal($("inventoryPanel").hidden,true);assert.equal($("detail").hidden,true);
+ assert.equal($("run").disabled,true);assert.equal($("catalogReconnect").hidden,true);
+ assert.equal($("catalogSave").disabled,true);assert.equal($("catalogDelete").disabled,true);
+ // Local (not registered) selection can also be explicitly cleared.
+ folder={name:"local"};studyId=saved.study_id;catalog={...saved};choices=[...saved.series];
+ await changeCatalog("__none__");assert.equal(folder,null);assert.equal(catalog,null);assert.equal(calls.length,n);
+ // Selecting nothing during an upload does not detach its source.
+ folder={name:"local"};uploading=true;await changeCatalog("__none__");assert.notEqual(folder,null);uploading=false;
+ // A registered catalog can be selected again after clearing.
+ await changeCatalog(saved.study_id);assert.equal(studyId,saved.study_id);
 })();
 `)(saved,assert);
 const a={patientId:"SYNTHETIC_1",issuer:"SYNTHETIC_HOSPITAL"};

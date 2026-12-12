@@ -166,3 +166,10 @@ or cleared local storage can generate different codes; this is not a master
 patient index or an identity verification mechanism. Legacy catalogs have no
 patient code until explicitly registered again with new metadata. Existing dates,
 series IDs and stored catalogs remain compatible.
+
+The registered catalog picker is a single dropdown beside the folder picker.
+It loads the existing server registry automatically and refreshes after registration
+or deletion. **Nothing selected** detaches the current study in the browser,
+clears its local selection and consent, and leaves original files, registered
+catalogs, reports and server-side running jobs untouched. Selection is disabled
+during scanning/upload, so an in-flight transfer cannot lose its source.
