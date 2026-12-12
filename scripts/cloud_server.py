@@ -133,8 +133,11 @@ def clean_request(req):
         raise ValueError("One NIfTI file required")
     if fmt=="dicom": ext=".dcm"
     if req.get("confirm") is not True: raise ValueError("Explicit transfer confirmation required")
-    return {"study_id":study,"exam_date":exam,"method":method,"contrast":contrast,
-            "format":fmt,"extension":ext,"count":count,"bytes":total}
+    clean={"study_id":study,"exam_date":exam,"method":method,"contrast":contrast,
+           "format":fmt,"extension":ext,"count":count,"bytes":total}
+    if "catalog_id" in req or "series_id" in req:
+        clean.update(catalog_id=checked_id(req.get("catalog_id")),series_id=checked_id(req.get("series_id")))
+    return clean
 
 
 CATALOG_REASONS={"metadata_missing","unsupported_dicom","heterogeneous","geometry_missing","duplicate_or_gap",
@@ -154,7 +157,7 @@ def clean_catalog(req):
         require(isinstance(x,str) and x in values)
         return x
     def scalar(x):
-        require(type(x) in (int,float) and math.isfinite(x) and 0<x<=10000)
+        require(type(x) in (int,float) and 0<x<=10000 and math.isfinite(x))
         return x
     def vector(x,element):
         if x is None: return None
@@ -257,6 +260,14 @@ class Store:
         clean=clean_request(req)
         with self.lock:
             self.require_available()
+            if "catalog_id" in clean:
+                inventory=self.catalog(clean["study_id"])
+                if inventory["catalog_id"]!=clean["catalog_id"]:
+                    raise ValueError("Catalog changed; rescan and save again")
+                rows=[r for r in inventory["series"] if r["series_id"]==clean["series_id"]]
+                if len(rows)!=1 or not rows[0]["selectable"] or rows[0]["format"]!=clean["format"] or rows[0]["count"]!=clean["count"]:
+                    raise ValueError("Selected series does not match the saved catalog")
+                clean["source_inventory"]={"catalog_id":inventory["catalog_id"],"series":rows[0],"source":inventory["source"]}
             if shutil.disk_usage(self.root).free < clean["bytes"]+15*1024**3:
                 raise ValueError("Insufficient free data disk space")
             id=secrets.token_hex(16);folder=self.jobs/id
