@@ -114,12 +114,12 @@ class Sources:
 
     def publish_view(self,folder,meta):
         p,_=self.descriptor(*(meta[k] for k in ("study_id","catalog_id","series_id")))
+        if (p/"view.json").exists(): return  # immutable first validated conversion
         src=folder/"source-view.nii.gz"
         if src.is_symlink() or not src.is_file(): return
         size=src.stat().st_size
         if not 0<size<=MAX_VIEW: raise ValueError("Source view exceeds limit")
         info={"bytes":size,"sha256":digest(src)}
-        if (p/"view.json").exists(): return  # immutable first validated conversion
         with tempfile.TemporaryDirectory(dir=p,prefix=".view-") as tmp:
             from pathlib import Path
             t=Path(tmp);f=t/"view.nii.gz"
