@@ -22,7 +22,7 @@ function tab(name){
 }
 for(const b of document.querySelectorAll("[data-tab]")) b.addEventListener("click",()=>tab(b.dataset.tab));
 function enabled(){
-  $("pick").disabled=scanning||uploading||catalogBusy;
+  $("pick").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy;
   $("series").disabled=scanning||uploading;
   for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
   $("save").disabled=scanning||uploading||!currentReport||!folder||studyId!==currentReport.study_id;
@@ -52,7 +52,7 @@ async function localIndex(){
     }catch(e){$("localReports").append(node("p","Не удалось прочитать один локальный отчёт."));}
   }
 }
-const inventoryReasons={metadata_missing:"Недостаточно метаданных",unsupported_dicom:"Неподдерживаемый тип DICOM (например multi-frame/derived)",heterogeneous:"Неоднородная серия или повторяющиеся экземпляры",geometry_missing:"Геометрия не подтверждена",duplicate_or_gap:"Повторяющиеся срезы / неравномерный шаг",coverage_or_dimensions:"Недостаточный объём или неподдерживаемые размеры",non_anatomical:"Не анатомическая серия для этого конвейера",high_resolution:"Высокое разрешение T1; восстановление по геометрии не требуется",resolution_or_contrast:"Рекомендуется восстановление T1 через SuperSynth",manual_review:"Требуется ручная проверка контраста / происхождения",derived_source:"Метаданные указывают на производное изображение",unreadable:"Не удалось разобрать заголовок",mixed_study:"Папка содержит разные исследования / даты",incomplete_group:"В папке серии есть нераспознанные DICOM"};
+const inventoryReasons={metadata_missing:"Недостаточно метаданных",unsupported_dicom:"Неподдерживаемый тип DICOM (например multi-frame/derived)",heterogeneous:"Неоднородная серия или повторяющиеся экземпляры",geometry_missing:"Геометрия не подтверждена",duplicate_or_gap:"Повторяющиеся срезы / неравномерный шаг",coverage_or_dimensions:"Недостаточный объём или неподдерживаемые размеры",non_anatomical:"Не анатомическая серия для этого конвейера",high_resolution:"Высокое разрешение T1; восстановление по геометрии не требуется",resolution_or_contrast:"Рекомендуется восстановление T1 через SuperSynth",manual_review:"Требуется ручная проверка контраста / происхождения",derived_source:"Метаданные указывают на производное изображение",unreadable:"Не удалось разобрать заголовок",mixed_study:"Папка содержит разные исследования / даты",incomplete_group:"В папке серии есть нераспознанные DICOM",upload_limit:"Превышен лимит передачи (2 ГиБ / 3000 файлов)"};
 const inventoryQuality={native_candidate:"Высокое разрешение",restoration_candidate:"Требуется восстановление",unknown:"Не подтверждено"};
 const agentLabels={documented:"Указан в метаданных",unknown:"Не установлено"};
 const seriesData=c=>({series_id:c.series_id,format:c.format,count:c.handles.length,exam_date:c.exam_date,contrast:c.contrast,agent:c.agent,acquisition:c.acquisition,shape:c.shape,voxel_mm:c.voxel_mm,thickness_mm:c.thickness_mm,quality:c.quality,recommendation:c.recommendation,reason:c.reason,selectable:c.selectable});
@@ -62,7 +62,7 @@ function selectSeries(){
   $("contrast").value=c&&c.contrast!=="unknown"?c.contrast:"";
   $("method").value=c?.recommendation||"supersynth";
   $("selectionInfo").textContent=c?[
-    inventoryReasons[c.reason],c.exam_date?"Дата из заголовка / sidecar":catalogDate?"Дата предложена по соседним DICOM; подтвердите": "Дата не определена; укажите по оригиналу",
+    inventoryReasons[c.reason],c.exam_date?"Дата из заголовка / sidecar":catalogDate?"Дата предложена по метаданным исследования; подтвердите": "Дата не определена; укажите по оригиналу",
     "Контрастный препарат: "+agentLabels[c.agent],"Контраст и дату подтвердите; метод можно изменить."
   ].join(" · "):"";
   $("consent").checked=false;enabled();
@@ -79,7 +79,7 @@ function renderInventory(){
     option.disabled=!c.selectable;option.className="quality-"+c.quality;$("series").add(option);
     const row=node("tr");row.className="quality-"+c.quality;
     const a=node("td"),b=node("td"),g=node("td"),q=node("td");
-    a.append(node("strong",c.label),node("p",c.exam_date||"Дата неизвестна"));
+    a.append(node("strong",c.label),node("p",c.exam_date||"Дата неизвестна"),node("p",c.handles.length+" файл(ов) · "+(c.size/1024**2).toFixed(1)+" МиБ"));
     b.append(node("strong",(c.contrast==="unknown"?"Не определён":c.contrast)+" / "+c.acquisition),node("p",agentLabels[c.agent]));
     g.append(node("strong",geom),node("p",c.shape?c.shape.join(" × "):"Размеры неизвестны"));
     if(c.thickness_mm)g.append(node("p","Толщина: "+c.thickness_mm+" мм"));
@@ -107,7 +107,11 @@ $("pick").addEventListener("click",safe(async()=>{
     }catch(e){if(e.name!=="NotFoundError")throw e;studyId=uuid();await writeFile(dir,"study.json",JSON.stringify({schema:1,study_id:studyId},null,2));}
     let visited=0,ignored=0;
     const groups=new Map(),unreadableDirs=new Set(),studies=new Set(),dates=new Set();
-    function add(format,entries,meta,label,extension){choices.push({format,extension,handles:entries.map(x=>x.h),paths:entries.map(x=>x.path),snapshots:entries.map(x=>({size:x.size,lastModified:x.lastModified})),series_id:uuid(),label,...meta});}
+    function add(format,entries,meta,label,extension){
+      const size=entries.reduce((sum,x)=>sum+(x.size||0),0);
+      if(meta.selectable&&(entries.length>3000||size>2*1024**3||size===0))meta={...meta,quality:"unknown",recommendation:null,reason:"upload_limit",selectable:false};
+      choices.push({format,extension,handles:entries.map(x=>x.h),paths:entries.map(x=>x.path),snapshots:entries.map(x=>({size:x.size,lastModified:x.lastModified})),size,series_id:uuid(),label,...meta});
+    }
     async function walk(current,prefix,depth){
       for await(const [name,h] of current.entries()){
         if(++visited>6000)throw Error("Слишком большая папка. Выберите более узкую папку исследования.");
@@ -156,12 +160,13 @@ $("pick").addEventListener("click",safe(async()=>{
     const mixed=studies.size>1||dates.size>1;
     const homogeneity=mixed?"mixed":studies.size===1&&!unreadableDirs.size?"single_study":"unverified";
     if(mixed)choices=choices.map(c=>({...c,quality:"unknown",recommendation:null,reason:"mixed_study",selectable:false}));
-    catalogDate=!mixed&&studies.size===1&&dates.size===1&&!unreadableDirs.size?[...dates][0]:null;
+    catalogDate=!mixed&&dates.size===1&&!unreadableDirs.size&&(studies.size===1||choices.length>0&&choices.every(c=>c.exam_date))?[...dates][0]:null;
     const rank={native_candidate:0,restoration_candidate:1,unknown:2};
     choices.sort((a,b)=>rank[a.quality]-rank[b.quality]||a.label.localeCompare(b.label));
     catalog={schema:1,study_id:studyId,catalog_id:uuid(),homogeneity,series:choices.map(seriesData)};
     await writeFile(dir,"series-catalog.json",JSON.stringify({...catalog,series:choices.map(c=>({...seriesData(c),label:c.label,files:c.paths}))},null,2));
-    renderInventory();
+    renderInventory();$("exam").value=catalogDate||"";
+    if(catalogDate)$("selectionInfo").textContent="Дата предложена по метаданным исследования; подтвердите при выборе серии.";
     $("sourceInfo").textContent="Найдены серии: "+choices.length+" · прочие файлы: "+ignored+" · "+(mixed?"Несколько исследований/дат: выберите одну папку исследования":homogeneity==="single_study"?"Один обнаруженный DICOM Study UID; принадлежность NIfTI отдельно не доказана":"Однородность всего исследования не подтверждена");
     $("catalogStatus").textContent="Каталог сохранён локально: DunedinPACNI/series-catalog.json. На VDS пока не передан.";
     await localIndex();
@@ -172,7 +177,11 @@ $("catalogSave").addEventListener("click",safe(async()=>{
   if(!catalog||scanning||uploading||catalogBusy)return;
   if(!confirm("Сохранить на VDS псевдонимный каталог с датами обследования и техническими параметрами? Имена файлов, описания и DICOM UID не передаются. Каталог содержит чувствительные данные."))return;
   const snapshot=catalog;catalogBusy=true;enabled();
-  try{const saved=await api("/api/catalog",{...snapshot,confirm:true});
+  try{
+    // Keep an exact local mapping for a saved revision, even after a later scan.
+    const dir=await privateDir();
+    await writeFile(dir,"series-catalog-"+snapshot.catalog_id+".json",JSON.stringify({...snapshot,series:choices.map(c=>({...seriesData(c),label:c.label,files:c.paths}))},null,2));
+    const saved=await api("/api/catalog",{...snapshot,confirm:true});
     if(saved.catalog_id!==snapshot.catalog_id)throw Error("Не удалось подтвердить сохранение каталога");
     catalogSaved=true;
     $("catalogStatus").textContent="Каталог сохранён на VDS и локально.";
@@ -202,7 +211,7 @@ $("run").addEventListener("click",safe(async()=>{
   try{
     const files=await Promise.all(c.handles.map(h=>h.getFile()));const total=files.reduce((n,f)=>n+f.size,0);
     if(files.some((f,i)=>f.size!==c.snapshots[i].size||f.lastModified!==c.snapshots[i].lastModified))throw Error("Файлы изменились после сканирования. Повторно выберите папку.");
-    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"))return;
+    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==request.method?" Метод отличается от рекомендации каталога.":"")))return;
     $("upload").hidden=false;$("upload").value=0;
     const job=await api("/api/job",{...request,count:files.length,bytes:total});
     selectedJob=job.id;let previous=0;
