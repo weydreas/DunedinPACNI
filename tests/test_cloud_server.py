@@ -179,6 +179,114 @@ class CloudTests(unittest.TestCase):
             finally:
                 http.shutdown();http.server_close();thread.join(timeout=3)
 
+
+    def test_synthetic_retention_and_independent_delete(self):
+        import gzip
+        import hashlib
+        data=gzip.compress(b"synthetic test fixture")
+        for retain in (False,True):
+            self.request.update(method="supersynth",retain_reconstruction=retain)
+            j=self.create();id=j["id"];folder=self.store.job(id)
+            self.store.upload(id,1,4,io.BytesIO(b"data"))
+            with mock.patch.object(self.store,"launch"): meta=self.store.start(id)
+            def complete(*args,**kwargs):
+                (folder/"generated").mkdir()
+                (folder/"generated"/"T1.nii.gz").write_bytes(data)
+                server.write(folder/"report.json",{"id":id,"status":"complete","method":"supersynth",
+                    "study_id":j["study_id"],"exam_date":j["exam_date"]})
+                return mock.Mock(returncode=0)
+            with mock.patch.object(server.subprocess,"run",side_effect=complete),mock.patch.object(server,"no_active_job_container"):
+                self.store.worker(folder,meta)
+            report=server.read(self.store.reports/(id+".json"))
+            self.assertEqual(self.store.list()["active"],None)
+            self.assertTrue(server.read(folder/"job.json")["scratch_removed"])
+            self.assertFalse((folder/"generated").exists())
+            self.assertFalse((folder/"input").exists())
+            if not retain:
+                self.assertNotIn("reconstruction",report)
+                with self.assertRaises(ValueError):self.store.open_reconstruction(id)
+                continue
+            info=report["reconstruction"]
+            self.assertEqual(info["sha256"],hashlib.sha256(data).hexdigest())
+            self.assertEqual(info["filename"],"supersynth-"+id+".nii.gz")
+            f,descriptor=self.store.open_reconstruction(id)
+            with f:self.assertEqual(f.read(),data)
+            self.assertEqual(descriptor,info)
+            with self.assertRaises(ValueError):self.store.delete_reconstruction(id,"no")
+            self.store.delete_reconstruction(id,"DELETE")
+            self.assertFalse((folder/"reconstruction.nii.gz").exists())
+            self.assertFalse(server.read(self.store.reports/(id+".json"))["reconstruction"]["available"])
+            self.assertEqual(server.read(self.store.reports/(id+".json"))["reconstruction"]["sha256"],info["sha256"])
+            with self.assertRaises(ValueError):self.store.open_reconstruction(id)
+
+    def test_retention_failure_preserves_scratch(self):
+        self.request.update(method="supersynth",retain_reconstruction=True)
+        j=self.create();id=j["id"];folder=self.store.job(id)
+        self.store.upload(id,1,4,io.BytesIO(b"data"))
+        with mock.patch.object(self.store,"launch"):meta=self.store.start(id)
+        def complete(*args,**kwargs):
+            (folder/"generated").mkdir()
+            (folder/"generated"/"T1.nii.gz").write_bytes(b"not gzip")
+            server.write(folder/"report.json",{"id":id,"status":"pacni_blocked"})
+            return mock.Mock(returncode=0)
+        with mock.patch.object(server.subprocess,"run",side_effect=complete),mock.patch.object(server,"no_active_job_container"):
+            self.store.worker(folder,meta)
+        report=server.read(self.store.reports/(id+".json"))
+        self.assertIn("reconstruction_error",report)
+        self.assertFalse(server.read(folder/"job.json")["scratch_removed"])
+        self.assertTrue((folder/"generated"/"T1.nii.gz").exists())
+
+    def test_reconstruction_request_validation(self):
+        for req in (dict(self.request,retain_reconstruction=True),
+                    dict(self.request,method="supersynth",retain_reconstruction="true")):
+            with self.assertRaises(ValueError):server.clean_request(req)
+        self.assertTrue(server.clean_request(dict(self.request,method="supersynth",retain_reconstruction=True))["retain_reconstruction"])
+        self.assertFalse(server.clean_request(self.request)["retain_reconstruction"])
+
+    def test_reconstruction_http_is_private_and_scoped(self):
+        import base64
+        import gzip
+        import hashlib
+        import threading
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        self.request.update(method="supersynth",retain_reconstruction=True)
+        j=self.create();id=j["id"];folder=self.store.job(id)
+        data=gzip.compress(b"synthetic")
+        (folder/"reconstruction.nii.gz").write_bytes(data)
+        server.write(folder/"job.json",dict(j,state="complete"))
+        self.store.active=None
+        server.write(self.store.reports/(id+".json"),{"id":id,"reconstruction":{
+            "synthetic":True,"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest(),
+            "filename":"supersynth-"+id+".nii.gz","available":True}})
+        with mock.patch.object(server,"ITERATIONS",1):
+            auth={"salt":"ab"*32,"hash":server.password_hash("good",bytes.fromhex("ab"*32))}
+            http=ThreadingHTTPServer(("127.0.0.1",0),server.BaseHTTPRequestHandler)
+            port=http.server_port;origin="http://127.0.0.1:"+str(port)
+            http.RequestHandlerClass=server.handler_factory(self.store,auth,origin,"token")
+            thread=threading.Thread(target=http.serve_forever,daemon=True);thread.start()
+            def request(method,path,headers=None,body=None):
+                connection=HTTPConnection("127.0.0.1",port,timeout=10)
+                try:
+                    connection.request(method,path,body=body,headers=headers or {})
+                    r=connection.getresponse();return r.status,r.read(),r.getheader("Cache-Control")
+                finally:connection.close()
+            try:
+                path="/api/reconstruction/"+id
+                hdr={"Authorization":"Basic "+base64.b64encode(b"pacni:good").decode()}
+                self.assertEqual(request("GET",path)[0],401)
+                self.assertEqual(request("GET",path,hdr),(200,data,"no-store"))
+                self.assertEqual(request("GET","/api/reconstruction/../auth.json",hdr)[0],400)
+                delete="/api/reconstruction-delete/"+id
+                payload=json.dumps({"confirm":"DELETE"})
+                hdr["Content-Type"]="application/json"
+                self.assertEqual(request("POST",delete,hdr,payload)[0],403)
+                hdr.update({"Origin":origin,"X-CSRF-Token":"token"})
+                self.assertEqual(request("POST",delete,hdr,payload)[0],200)
+                self.assertEqual(request("GET",path,hdr)[0],400)
+            finally:
+                http.shutdown();http.server_close();thread.join(timeout=3)
+
     def test_auth(self):
         import base64
         with mock.patch.object(server,"ITERATIONS",1):
