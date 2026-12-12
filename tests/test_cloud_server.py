@@ -193,7 +193,7 @@ class CloudTests(unittest.TestCase):
                 (folder/"generated").mkdir()
                 (folder/"generated"/"T1.nii.gz").write_bytes(data)
                 server.write(folder/"report.json",{"id":id,"status":"complete","method":"supersynth",
-                    "study_id":j["study_id"],"exam_date":j["exam_date"]})
+                    "study_id":j["study_id"],"exam_date":j["exam_date"],"finished_utc":server.now()})
                 return mock.Mock(returncode=0)
             with mock.patch.object(server.subprocess,"run",side_effect=complete),mock.patch.object(server,"no_active_job_container"):
                 self.store.worker(folder,meta)
