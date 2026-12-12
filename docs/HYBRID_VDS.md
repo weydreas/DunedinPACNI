@@ -173,3 +173,12 @@ or deletion. **Nothing selected** detaches the current study in the browser,
 clears its local selection and consent, and leaves original files, registered
 catalogs, reports and server-side running jobs untouched. Selection is disabled
 during scanning/upload, so an in-flight transfer cannot lose its source.
+
+
+## Exporting synthetic MRI
+
+For SynthSR / SuperSynth, explicitly check the reconstruction-retention option before launching a job. By default only the research report survives successful processing. With retention selected, a completed job (including a published `pacni_blocked` report) preserves the validated synthetic T1 NIfTI, up to 256 MiB compressed, in private job storage; original inputs, other generated files and ordinary scratch are still cleaned up. A failed computation or retention failure keeps scratch for troubleshooting; a failed pipeline does not publish an export through the report API.
+
+Open the report and connect the matching original study folder to enable the local export. The browser verifies the byte length and SHA-256, saves the volume to `DunedinPACNI-synthetic/<method>-<job-id>.nii.gz`, checks the saved file again and writes a JSON provenance sidecar. Conflicting existing files are not overwritten. The authenticated server copy remains available until explicitly deleted; deleting just that copy preserves the report and its digest. Neither the synthetic volume nor its provenance is a clinical validation of the reconstruction.
+
+Reselect the local study folder to scan exported data and explicitly register the updated catalog if desired. Known synthetic series (explicit metadata or recognizable synthesis names) display a yellow badge and cannot be selected as original acquisitions. A derived/secondary tag alone does not establish AI synthesis, and undocumented synthetic data may remain undetected. Older registered catalogs continue to work; they need rescanning and re-registration to acquire the new provenance flag.

@@ -80,6 +80,15 @@ const geometry=I.niftiHeader(nii);assert.deepEqual(geometry,{shape:[160,160,160]
 assert.equal(I.analyzeNifti(geometry).quality,"unknown");
 assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"T1",MRAcquisitionType:"3D"}).quality,"native_candidate");
 assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"SynthSR T1",MRAcquisitionType:"3D"}).selectable,false);
+assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"SynthSR T1",MRAcquisitionType:"3D"}).synthetic,true);
+assert.equal(I.analyzeNifti(geometry,{},"SuperSynth-012345.nii.gz").synthetic,true);
+assert.equal(I.analyzeNifti(geometry,{Synthetic:true}).synthetic,true);
+assert.equal(I.analyzeNifti(geometry,{DunedinPACNI:{synthetic:true}}).synthetic,true);
+assert.equal(I.analyzeNifti(geometry,{ImageType:["DERIVED","SECONDARY"]}).synthetic,undefined);
+assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"T1",MRAcquisitionType:"3D"},"T1.nii.gz").synthetic,undefined);
+assert.equal(I.analyzeDicom(volume(1,160,{description:"SuperSynth T1"})).synthetic,true);
+assert.equal(I.analyzeDicom(volume(1,160,{description:"SuperSynth T1"})).selectable,false);
+assert.equal(I.analyzeDicom(volume(1,160,{imageType:"DERIVED\\SECONDARY"})).synthetic,undefined);
 assert.equal(I.dateValue("20150230"),null);assert.equal(I.dateValue("20150712"),"2015-07-12");
 const gzip=require("node:zlib").gzipSync(nii);
 (async()=>{
@@ -112,6 +121,7 @@ assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],files:["a/2","a/3"]}])
 assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],voxel_mm:[1,1,2]}]),null);
 assert.equal(I.matchCatalog(saved,{...mapping,catalog_id:"e".repeat(32)},scanned),null);
 assert.equal(I.matchCatalog(saved,null,scanned),null);
+assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],synthetic:true}]),null);
 assert.equal(I.matchCatalog(saved,{...mapping,study_id:"e".repeat(32)},scanned),null);
 assert.equal(funcs.savedDate(saved),"2015-07-12");
 assert.equal(funcs.savedDate({...saved,homogeneity:"mixed"}),null);
@@ -130,7 +140,7 @@ const clear=id=>$(id).replaceChildren();
 const Option=function(label,value){this.label=label;this.value=value;};
 const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
-let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,currentReport=null,state={jobs:[],active:"running-job"};
+let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,currentReport=null,state={jobs:[],active:"running-job"};
 let rendered=false;function renderInventory(){rendered=true;}
 let calls=[];const api=async path=>{calls.push(path);if(path==="/api/catalogs")return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped:0};if(path==="/api/catalog/"+saved.study_id)return saved;throw Error("unexpected API "+path);};
 `+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+String.raw`
@@ -196,6 +206,39 @@ const store=new Map(),storage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js"),str(ROOT/"web"/"app.js")],check=True)
+
+    def test_browser_verified_reconstruction_export(self):
+        js = r"""
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const crypto=require("node:crypto").webcrypto;
+const code=fs.readFileSync(process.argv[1],"utf8");
+const start=code.indexOf("async function digestBlob("),end=code.indexOf('$("saveReconstruction").addEventListener',start);
+assert.ok(start>=0&&end>start);
+const {digestBlob,saveVerifiedReconstruction}=new Function("crypto",code.slice(start,end)+"\nreturn {digestBlob,saveVerifiedReconstruction};")(crypto);
+const files=new Map();let writes=0;
+const dir={async getFileHandle(name,opts){
+ if(!files.has(name)){
+   if(!opts?.create)throw Object.assign(Error("missing"),{name:"NotFoundError"});
+   files.set(name,new Blob());
+ }
+ return {async getFile(){return files.get(name);},async createWritable(){return {
+ async write(blob){writes++;files.set(name,blob);},async close(){},async abort(){}
+ };}};
+}};
+(async()=>{
+ const blob=new Blob(["synthetic fixture"]),info={bytes:blob.size,sha256:await digestBlob(blob)};
+ await assert.rejects(saveVerifiedReconstruction(dir,"output.nii.gz",blob,{...info,sha256:"0".repeat(64)}));
+ assert.equal(writes,0);assert.equal(files.size,0);
+ await saveVerifiedReconstruction(dir,"output.nii.gz",blob,info);
+ assert.equal(writes,1);
+ await saveVerifiedReconstruction(dir,"output.nii.gz",blob,info);assert.equal(writes,1);
+ files.set("output.nii.gz",new Blob(["conflicting data"]));
+ await assert.rejects(saveVerifiedReconstruction(dir,"output.nii.gz",blob,info));
+ assert.equal(writes,1);assert.equal(await files.get("output.nii.gz").text(),"conflicting data");
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
 
 
 class CatalogServerTests(unittest.TestCase):
@@ -263,6 +306,14 @@ class CatalogServerTests(unittest.TestCase):
         self.assertEqual(len(self.store.list_catalogs()["catalogs"]),2)
         self.store.delete_catalog(new_study,"DELETE")
         self.assertEqual(len(self.store.list_catalogs()["catalogs"]),1)
+
+    def test_synthetic_catalog_roundtrip(self):
+        row=dict(self.series,synthetic=True,selectable=False,quality="unknown",recommendation=None,reason="derived_source")
+        self.store.save_catalog(dict(self.request,series=[row]))
+        self.assertTrue(self.store.catalog(self.request["study_id"])["series"][0]["synthetic"])
+        self.assertEqual(self.store.list_catalogs()["skipped"],0)
+        for bad in (dict(self.series,synthetic=True),dict(row,synthetic="true")):
+            with self.assertRaises(ValueError):self.store.save_catalog(dict(self.request,series=[bad]))
 
     def test_catalog_http_access(self):
         import base64
