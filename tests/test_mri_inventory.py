@@ -151,7 +151,7 @@ let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalo
 let rendered=false;function renderInventory(){rendered=true;}
 let connections=[];async function openFolder(expected,handle=null){connections.push([expected.study_id,handle]);folder=handle||{name:"manual"};enabled();}
 let calls=[];const api=async path=>{calls.push(path);if(path==="/api/catalogs")return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped:0};if(path==="/api/catalog/"+saved.study_id)return saved;throw Error("unexpected API "+path);};
-`+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+code.slice(code.indexOf("async function reconnectFolder()"),code.indexOf('for(const id of ["catalogReconnect","reconnectNearRun"])$(id).addEventListener'))+String.raw`
+`+code.slice(code.indexOf("function sourceFor("),code.indexOf("function sourcePath("))+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+code.slice(code.indexOf("async function reconnectFolder()"),code.indexOf('for(const id of ["catalogReconnect","reconnectNearRun"])$(id).addEventListener'))+String.raw`
 return (async()=>{
  await loadCatalogList();
  assert.equal($("catalogSelect").options.length,3);
@@ -169,6 +169,11 @@ return (async()=>{
  assert.equal($("run").disabled,true);
  assert.equal($("catalogSave").disabled,true);
  assert.equal($("catalogReconnect").hidden,false);
+ state.active=null;state.sources=[{study_id:saved.study_id,catalog_id:saved.catalog_id,series_id:saved.series[0].series_id}];
+ $("series").value="0";$("contrast").value="T1";$("consent").checked=true;enabled();
+ assert.equal($("run").disabled,false);
+ state.active="running-job";state.sources=[];$("series").value="";$("consent").checked=false;enabled();
+ assert.equal($("run").disabled,true);
  assert.equal($("exam").value,"2015-07-12");
  assert.equal($("catalogSelect").value,saved.study_id);
  await loadCatalogList();
@@ -276,7 +281,7 @@ const dir={async getFileHandle(name,opts){
 const assert=require("node:assert/strict");
 const fs=require("node:fs");
 const code=fs.readFileSync(process.argv[1],"utf8");
-const start=code.indexOf("function studyArtifacts("),end=code.indexOf("function displayDate(",start);
+const start=code.indexOf("function sourceFor("),end=code.indexOf("function displayDate(",start);
 assert.ok(start>=0&&end>start);
 const view=new Function("assert",String.raw`
 const id="a".repeat(32),studyId="b".repeat(32),other="c".repeat(32);
@@ -289,12 +294,12 @@ const choices=[{label:"original",series_id:seriesId,format:"dicom",count:2,contr
 {label:"synthetic local",format:"nifti",count:1,contrast:"T1",acquisition:"unknown",agent:"unknown",quality:"unknown",synthetic:true,selectable:false,reason:"derived_source"}];
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
 const methodNames={supersynth:"SuperSynth"},agentLabels={unknown:"Без отметки о контрасте"},inventoryQuality={native_candidate:"HQ",unknown:"unknown"},inventoryReasons={high_resolution:"HQ",derived_source:"derived"};
-let renderedArtifacts="",folder={},scanning=false,uploading=false,catalogBusy=false,exporting=false;
+let renderedArtifacts="",renderedSources="",folder={},scanning=false,uploading=false,catalogBusy=false,exporting=false;
 let calls=[],selected=0;
 function selectSeries(){selected++}
 function safe(fn){return fn}
 function artifactAction(id,action){calls.push([id,action])}
-function node(tag,text){return {tag,textContent:text,children:[],options:[],value:"",append(...x){this.children.push(...x)},add(x){this.options.push(x)},addEventListener(_,fn){this.click=fn}}}
+function node(tag,text){return {tag,textContent:text,children:[],options:[],value:"",append(...x){this.children.push(...x)},prepend(...x){this.children.unshift(...x)},add(x){this.options.push(x)},addEventListener(_,fn){this.click=fn}}}
 const elems=new Map(),$=id=>{if(!elems.has(id))elems.set(id,node(id));return elems.get(id)};
 function clear(id){$(id).children=[];$(id).options=[];$(id).value=""}
 function Option(label,value){this.label=label;this.value=value}
@@ -327,6 +332,13 @@ choices.splice(1,1);
 state.reports=[];renderInventory();
 assert.equal($("inventory").children[0].children[1].children.length,2);
 assert.equal($("series").value,"0");
+catalog={catalog_id:catalogId};state.sources=[{study_id:studyId,catalog_id:catalogId,series_id:seriesId,bytes:1024,count:2,view:{bytes:512}}];
+renderInventory();
+const original=$("inventory").children[0].children[1].children[0];
+assert.deepEqual(actions(original).map(b=>b.textContent),["Открыть","Выбрать","Удалить с VDS"]);
+assert.equal(actions(original)[0].disabled,false);
+state.sources[0].view=null;renderInventory();
+assert.equal(actions($("inventory").children[0].children[1].children[0])[0].disabled,true);
 `);view(assert);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
