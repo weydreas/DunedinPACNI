@@ -23,11 +23,15 @@ function tab(name){
 for(const b of document.querySelectorAll("[data-tab]")) b.addEventListener("click",()=>tab(b.dataset.tab));
 function enabled(){
   $("pick").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy;
-  $("series").disabled=scanning||uploading;
+  $("catalogBrowse").disabled=scanning||uploading||catalogBusy;
+  $("catalogSelect").disabled=scanning||uploading||catalogBusy;
+  $("catalogReconnect").hidden=Boolean(folder)||!catalog||!catalogSaved;
+  $("catalogReconnect").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy;
+  $("series").disabled=scanning||uploading||catalogBusy;
   for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
   $("save").disabled=scanning||uploading||!currentReport||!folder||studyId!==currentReport.study_id;
-  $("catalogSave").disabled=!catalog||scanning||uploading||catalogBusy||!catalog.series.length;
-  $("catalogDelete").disabled=!catalog||scanning||uploading||catalogBusy;
+  $("catalogSave").disabled=!folder||!catalog||scanning||uploading||catalogBusy||!catalog.series.length;
+  $("catalogDelete").disabled=!catalog||(!folder&&!catalogSaved)||scanning||uploading||catalogBusy;
   $("run").disabled=Boolean(scanning||catalogBusy||!choices[Number($("series").value)]?.selectable||state.active||state.interrupted||uploading||!folder||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
   for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||state.interrupted||uploading||scanning||catalogBusy);
   const j=state.jobs.find(x=>x.id===$("jobs").value);
@@ -79,32 +83,89 @@ function renderInventory(){
     option.disabled=!c.selectable;option.className="quality-"+c.quality;$("series").add(option);
     const row=node("tr");row.className="quality-"+c.quality;
     const a=node("td"),b=node("td"),g=node("td"),q=node("td");
-    a.append(node("strong",c.label),node("p",c.exam_date||"Дата неизвестна"),node("p",c.handles.length+" файл(ов) · "+(c.size/1024**2).toFixed(1)+" МиБ"));
+    a.append(node("strong",c.label),node("p",c.exam_date||"Дата неизвестна"),node("p",(c.handles?.length??c.count)+" файл(ов)"+(Number.isFinite(c.size)?" · "+(c.size/1024**2).toFixed(1)+" МиБ":"")));
     b.append(node("strong",(c.contrast==="unknown"?"Не определён":c.contrast)+" / "+c.acquisition),node("p",agentLabels[c.agent]));
     g.append(node("strong",geom),node("p",c.shape?c.shape.join(" × "):"Размеры неизвестны"));
     if(c.thickness_mm)g.append(node("p","Толщина: "+c.thickness_mm+" мм"));
     const tag=node("strong",inventoryQuality[c.quality]);tag.className="quality-label";
     q.append(tag,node("p",inventoryReasons[c.reason]));
-    if(c.selectable){const btn=node("button","Выбрать");btn.type="button";btn.addEventListener("click",()=>{if(scanning||uploading)return;$("series").value=String(i);selectSeries();});q.append(btn);}
+    if(c.selectable){const btn=node("button","Выбрать");btn.type="button";btn.addEventListener("click",()=>{if(scanning||uploading||catalogBusy)return;$("series").value=String(i);selectSeries();});q.append(btn);}
     row.append(a,b,g,q);tbody.append(row);
   });
   tableEl.append(tbody);$("inventory").append(tableEl);
   $("inventoryPanel").hidden=false;
+  $("inventoryTitle").textContent=folder?"Каталог серий · локальное сканирование":"Каталог серий · зарегистрирован на VDS";
 }
-$("pick").addEventListener("click",safe(async()=>{
+function displayDate(s){return s&&/^\d{4}-\d{2}-\d{2}$/.test(s)?s.split("-").reverse().join("."):"Дата неизвестна";}
+function catalogLabel(row){
+  const dates=(row.exam_dates||[]).map(displayDate).join(" / ")||"Дата неизвестна";
+  return dates+" · МРТ мозга"+(row.patient_code?" · ID "+row.patient_code.slice(0,12):"")+(row.homogeneity==="mixed"?" · смешанное исследование":"");
+}
+function savedDate(c){
+  const dates=new Set(c.series.map(s=>s.exam_date).filter(Boolean));
+  return c.homogeneity!=="mixed"&&dates.size===1?[...dates][0]:null;
+}
+function showRegisteredCatalog(saved){
+  if(!saved||!validId(saved.study_id)||!validId(saved.catalog_id)||!Array.isArray(saved.series))throw Error("Некорректный зарегистрированный каталог");
+  folder=null;studyId=saved.study_id;catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
+  choices=saved.series.map((s,i)=>({...s,label:"Серия "+(i+1)+" · "+s.format.toUpperCase()+" · "+s.series_id.slice(0,8)}));
+  $("folder").textContent="Зарегистрированный каталог · "+displayDate(catalogDate)+" · МРТ мозга"+(saved.patient_code?" · ID "+saved.patient_code.slice(0,12):"");
+  $("sourceInfo").textContent="Снимки не подключены. Для расчёта или сохранения отчёта рядом с МРТ подключите исходную папку.";
+  $("catalogStatus").textContent="Метаданные загружены с VDS. Изображения остаются на локальном носителе.";
+  $("selectionInfo").textContent="";$("contrast").value="";$("exam").value=catalogDate||"";$("consent").checked=false;
+  $("localReports").textContent="Подключите исходную папку для просмотра локальных отчётов.";
+  renderInventory();enabled();
+}
+async function loadCatalogList(){
+  const data=await api("/api/catalogs");
+  clear("catalogSelect");$("catalogSelect").add(new Option("Выберите исследование",""));
+  const labels=data.catalogs.map(catalogLabel),counts=new Map();
+  for(const label of labels)counts.set(label,(counts.get(label)||0)+1);
+  data.catalogs.forEach((row,i)=>{
+    const label=labels[i]+(counts.get(labels[i])>1?" · исследование "+row.study_id.slice(0,8):"")+" · "+row.series_count+" сер.";
+    $("catalogSelect").add(new Option(label,row.study_id));
+  });
+  $("catalogListStatus").textContent=(data.catalogs.length?"Зарегистрировано: "+data.catalogs.length:"Пока нет зарегистрированных каталогов.")+(data.skipped?" · Не удалось прочитать записей: "+data.skipped:"");
+  $("catalogBrowser").hidden=false;
+}
+$("catalogBrowse").addEventListener("click",safe(async()=>{
+  if(scanning||uploading||catalogBusy)return;
+  catalogBusy=true;enabled();
+  try{await loadCatalogList();}finally{catalogBusy=false;enabled();}
+}));
+$("catalogSelect").addEventListener("change",safe(async()=>{
+  const id=$("catalogSelect").value;
+  if(!validId(id)||scanning||uploading||catalogBusy)return;
+  catalogBusy=true;enabled();
+  try{const saved=await api("/api/catalog/"+id);if(saved.study_id!==id)throw Error("ID каталога не совпадает");showRegisteredCatalog(saved);}
+  finally{catalogBusy=false;enabled();}
+}));
+async function openFolder(expected=null){
   if(scanning||uploading||catalogBusy)return;
   if(!window.showDirectoryPicker)throw Error("Нужен Chromium-браузер и безопасный контекст (HTTPS или localhost).");
-  const selected=await window.showDirectoryPicker({mode:"readwrite"});
-  scanning=true;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;studyId=null;choices=[];clear("series");clear("inventory");
+  scanning=true;enabled();
+  let selected;
+  try{
+    selected=await window.showDirectoryPicker({mode:"readwrite"});
+    if(expected){
+      const privateFolder=await selected.getDirectoryHandle("DunedinPACNI");
+      const file=await (await privateFolder.getFileHandle("study.json")).getFile();
+      if(file.size>8192)throw Error("Некорректный study.json");
+      const identity=JSON.parse(await file.text());
+      if(identity.study_id!==expected.study_id)throw Error("Это другая папка. Выберите исходную папку зарегистрированного исследования.");
+    }
+  }catch(e){scanning=false;enabled();if(e.name==="AbortError")return;throw e;}
+  catalog=null;catalogDate=null;catalogSaved=false;folder=selected;studyId=null;choices=[];clear("series");clear("inventory");
+  if(!expected)$("catalogSelect").value="";
   $("inventoryPanel").hidden=true;$("catalogStatus").textContent="";$("selectionInfo").textContent="";$("exam").value="";$("contrast").value="";$("consent").checked=false;
   $("folder").textContent="Подключено: "+folder.name;clear("localReports");enabled();
   try{
     const dir=await privateDir();
     try{
       const h=await dir.getFileHandle("study.json"),s=JSON.parse(await (await h.getFile()).text());
-      if(!validId(s.study_id))throw Error("Некорректный локальный study.json");
+      if(!validId(s.study_id)||expected&&s.study_id!==expected.study_id)throw Error("Некорректный или другой локальный study.json");
       studyId=s.study_id;
-    }catch(e){if(e.name!=="NotFoundError")throw e;studyId=uuid();await writeFile(dir,"study.json",JSON.stringify({schema:1,study_id:studyId},null,2));}
+    }catch(e){if(expected||e.name!=="NotFoundError")throw e;studyId=uuid();await writeFile(dir,"study.json",JSON.stringify({schema:1,study_id:studyId},null,2));}
     let visited=0,ignored=0;
     const groups=new Map(),unreadableDirs=new Set(),studies=new Set(),dates=new Set();
     function add(format,entries,meta,label,extension){
@@ -157,25 +218,50 @@ $("pick").addEventListener("click",safe(async()=>{
       add("dicom",entries,meta,(first.prefix||"Корень")+" · "+description+" ("+entries.length+")",".dcm");
     }
     if(choices.length>300)throw Error("Более 300 серий. Выберите более узкую папку.");
-    const mixed=studies.size>1||dates.size>1;
+    const patient=MRIInventory.patientIdentity([...groups.values()].flatMap(entries=>entries.map(x=>x.header)));
+    const mixed=studies.size>1||dates.size>1||patient.mixed;
     const homogeneity=mixed?"mixed":studies.size===1&&!unreadableDirs.size?"single_study":"unverified";
     if(mixed)choices=choices.map(c=>({...c,quality:"unknown",recommendation:null,reason:"mixed_study",selectable:false}));
     catalogDate=!mixed&&dates.size===1&&!unreadableDirs.size&&(studies.size===1||choices.length>0&&choices.every(c=>c.exam_date))?[...dates][0]:null;
     const rank={native_candidate:0,restoration_candidate:1,unknown:2};
     choices.sort((a,b)=>rank[a.quality]-rank[b.quality]||a.label.localeCompare(b.label));
     catalog={schema:1,study_id:studyId,catalog_id:uuid(),homogeneity,series:choices.map(seriesData)};
+    if(!mixed&&!unreadableDirs.size&&patient.identity){
+      let code=null;try{code=await MRIInventory.patientCode(patient.identity,studyId,window.localStorage,crypto);}catch(_){}
+      if(code)catalog.patient_code=code;
+    }
+    if(expected){
+      let mapping=null;
+      try{
+        const file=await (await dir.getFileHandle("series-catalog-"+expected.catalog_id+".json")).getFile();
+        if(file.size<=4*1024**2)mapping=JSON.parse(await file.text());
+      }catch(_){}
+      const identityCompatible=!expected.patient_code||catalog.patient_code===expected.patient_code;
+      const matches=identityCompatible&&homogeneity===expected.homogeneity?MRIInventory.matchCatalog(expected,mapping,choices.map(c=>({...seriesData(c),files:c.paths}))):null;
+      if(matches){
+        choices.forEach((c,i)=>c.series_id=matches[i]);
+        catalog={...catalog,catalog_id:expected.catalog_id,series:choices.map(seriesData)};
+        if(expected.patient_code)catalog.patient_code=expected.patient_code;
+        catalogSaved=true;
+      }
+    }
     await writeFile(dir,"series-catalog.json",JSON.stringify({...catalog,series:choices.map(c=>({...seriesData(c),label:c.label,files:c.paths}))},null,2));
     renderInventory();$("exam").value=catalogDate||"";
     if(catalogDate)$("selectionInfo").textContent="Дата предложена по метаданным исследования; подтвердите при выборе серии.";
-    $("sourceInfo").textContent="Найдены серии: "+choices.length+" · прочие файлы: "+ignored+" · "+(mixed?"Несколько исследований/дат: выберите одну папку исследования":homogeneity==="single_study"?"Один обнаруженный DICOM Study UID; принадлежность NIfTI отдельно не доказана":"Однородность всего исследования не подтверждена");
-    $("catalogStatus").textContent="Каталог сохранён локально: DunedinPACNI/series-catalog.json. На VDS пока не передан.";
+    $("sourceInfo").textContent="Найдены серии: "+choices.length+" · прочие файлы: "+ignored+" · "+(mixed?"Разные исследования, даты или PatientID: выберите одну папку исследования":homogeneity==="single_study"?"Один обнаруженный DICOM Study UID; принадлежность NIfTI отдельно не доказана":"Однородность всего исследования не подтверждена");
+    $("catalogStatus").textContent=catalogSaved?"Исходная папка подключена. Состав и метаданные совпадают с зарегистрированным каталогом.":expected?"Исходная папка подключена, но сохранённая привязка не подтверждена. Проверьте и зарегистрируйте новый каталог.":"Каталог сохранён локально: DunedinPACNI/series-catalog.json. На VDS пока не передан.";
     await localIndex();
-  }catch(e){choices=[];catalog=null;catalogDate=null;clear("series");$("inventoryPanel").hidden=true;$("sourceInfo").textContent="Сканирование не завершено.";throw e;}
-  finally{scanning=false;enabled();}
-}));
+  }catch(e){
+    if(expected)showRegisteredCatalog(expected);
+    else{choices=[];catalog=null;catalogDate=null;clear("series");$("inventoryPanel").hidden=true;$("sourceInfo").textContent="Сканирование не завершено.";}
+    throw e;
+  }finally{scanning=false;enabled();}
+}
+$("pick").addEventListener("click",safe(()=>openFolder()));
+$("catalogReconnect").addEventListener("click",safe(()=>openFolder(catalogSaved&&!folder?catalog:null)));
 $("catalogSave").addEventListener("click",safe(async()=>{
-  if(!catalog||scanning||uploading||catalogBusy)return;
-  if(!confirm("Сохранить на VDS псевдонимный каталог с датами обследования и техническими параметрами? Имена файлов, описания и DICOM UID не передаются. Каталог содержит чувствительные данные."))return;
+  if(!folder||!catalog||scanning||uploading||catalogBusy)return;
+  if(!confirm("Зарегистрировать на VDS каталог с датами, техническими параметрами и псевдонимным ID пациента (если определён)? Имена, исходный PatientID, описания, DICOM UID и снимки не передаются. Каталог содержит чувствительные данные."))return;
   const snapshot=catalog;catalogBusy=true;enabled();
   try{
     // Keep an exact local mapping for a saved revision, even after a later scan.
@@ -184,14 +270,15 @@ $("catalogSave").addEventListener("click",safe(async()=>{
     const saved=await api("/api/catalog",{...snapshot,confirm:true});
     if(saved.catalog_id!==snapshot.catalog_id)throw Error("Не удалось подтвердить сохранение каталога");
     catalogSaved=true;
-    $("catalogStatus").textContent="Каталог сохранён на VDS и локально.";
+    $("catalogStatus").textContent="Каталог зарегистрирован на VDS и сохранён локально.";
+    if(!$("catalogBrowser").hidden)await loadCatalogList();
   }finally{catalogBusy=false;enabled();}
 }));
 $("catalogDelete").addEventListener("click",safe(async()=>{
   if(!catalog||scanning||uploading||catalogBusy)return;
   if(!confirm("Удалить только серверный каталог этого исследования? Локальные файлы и отчёты не изменятся."))return;
   catalogBusy=true;enabled();
-  try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;$("catalogStatus").textContent="Серверный каталог удалён. Локальный сохранён.";}
+  try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;if(!folder)$("inventoryTitle").textContent="Каталог серий · удалён с VDS";$("catalogStatus").textContent="Серверный каталог удалён. Локальные файлы не изменены.";if(!$("catalogBrowser").hidden)await loadCatalogList();}
   finally{catalogBusy=false;enabled();}
 }));
 function uploadFile(id,index,file,previous,total){
