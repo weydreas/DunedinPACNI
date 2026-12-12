@@ -119,6 +119,11 @@ const saved={schema:1,study_id:study,catalog_id:revision,homogeneity:"single_stu
 const mapping={...saved,series:[{...row,files:["a/1","a/2"],label:"local"}]};
 const scanned=[{...row,series_id:"d".repeat(32),files:["a/2","a/1"]}];
 assert.deepEqual(I.matchCatalog(saved,mapping,scanned),[series]);
+const added={...scanned[0],series_id:"e".repeat(32),files:["b/1","b/2"],size_bytes:1234};
+assert.deepEqual(I.matchCatalog(saved,mapping,[added,{...scanned[0],size_bytes:2048}],true),[null,series]);
+assert.equal(I.matchCatalog(saved,mapping,[added],true),null);
+assert.equal(I.matchCatalog(saved,mapping,[...scanned,added,added],true),null);
+assert.equal(I.matchCatalog({...saved,series:[{...row,size_bytes:2048}]},mapping,[{...scanned[0],size_bytes:2049}],true),null);
 assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],files:["a/2","a/3"]}]),null);
 assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],voxel_mm:[1,1,2]}]),null);
 assert.equal(I.matchCatalog(saved,{...mapping,catalog_id:"e".repeat(32)},scanned),null);
@@ -301,13 +306,13 @@ const rows=$("inventory").children[0].children[1].children;
 assert.equal(rows.length,3);
 const actions=row=>row.children[3].children.at(-1).children;
 assert.deepEqual(actions(rows[0]).map(b=>b.textContent),["Выбрать"]);
-assert.deepEqual(actions(rows[1]).map(b=>b.textContent),["Открыть","Выбрать","Скачать","Удалить с VDS"]);
+assert.deepEqual(actions(rows[1]).map(b=>b.textContent),["Открыть","Выбрать","Удалить с VDS"]);
 assert.deepEqual(actions(rows[2]).map(b=>b.textContent),["Выбрать"]);
 assert.equal(rows[1].className,"derived-child");
 assert.equal(rows[1].children[0].children[2].textContent,"Синтетические данные");
 assert.equal(rows[2].children[0].children[1].textContent,"Синтетические данные");
 for(const b of actions(rows[1]))b.click();
-assert.deepEqual(calls,[[id,"view"],[id,"open"],[id,"download"],[id,"delete"]]);
+assert.deepEqual(calls,[[id,"view"],[id,"open"],[id,"delete"]]);
 const otherOriginal={...choices[0],label:"second original",series_id:seriesId2};
 choices.splice(1,0,otherOriginal);
 const repeat={...report,id:"4".repeat(32)},second={...report,id:"5".repeat(32),source_series:{catalog_id:catalogId,series_id:seriesId2}},unknown={...report,id:"6".repeat(32),source_series:undefined},stale={...report,id:"7".repeat(32),source_series:{catalog_id:"8".repeat(32),series_id:seriesId}};
@@ -379,6 +384,30 @@ class CatalogServerTests(unittest.TestCase):
         self.store.delete_catalog("a"*32,"DELETE")
         self.assertTrue((self.store.job(job["id"])/"job.json").is_file())
         with self.assertRaises(ValueError):self.store.catalog("a"*32)
+
+    def test_reindex_preserves_ids_and_existing_data(self):
+        self.store.save_catalog(self.request)
+        original=self.store.catalog(self.request["study_id"])
+        report=self.store.reports/("f"*32+".json")
+        report.write_bytes(b"synthetic report sentinel")
+        second=dict(self.series,series_id="e"*32,size_bytes=2048)
+        updated=dict(self.series,size_bytes=1024)
+        self.store.save_catalog(dict(self.request,series=[second,updated]))
+        saved=self.store.catalog(self.request["study_id"])
+        self.assertEqual(saved["catalog_id"],original["catalog_id"])
+        self.assertEqual(saved["series"],[updated,second])
+        self.assertEqual(report.read_bytes(),b"synthetic report sentinel")
+        for req in (dict(self.request,catalog_id="d"*32,series=[updated,second]),
+                    dict(self.request,series=[updated]),
+                    dict(self.request,series=[dict(updated,size_bytes=9),second]),
+                    dict(self.request,series=[dict(updated,count=159),second]),
+                    dict(self.request,series=[dict(updated,size_bytes=True),second])):
+            with self.assertRaises(ValueError):self.store.save_catalog(req)
+            self.assertEqual(self.store.catalog(self.request["study_id"]),saved)
+        self.store.save_catalog(dict(self.request,series=[self.series,second]))
+        self.assertEqual(self.store.catalog(self.request["study_id"])["series"],[updated,second])
+        self.assertEqual(self.store.list_catalogs()["skipped"],0)
+        self.assertEqual(report.read_bytes(),b"synthetic report sentinel")
 
     def test_no_free_text_or_forged_quality(self):
         for row in [dict(self.series,filename="private.dcm"),dict(self.series,patient_name="secret"),
