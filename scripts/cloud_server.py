@@ -32,6 +32,7 @@ MODEL_ACTIONS={"status":("print_status()",""),"download-super":("download_super(
                "delete-synthsr-image":("remove_synthsr_image()","DELETE IMAGE\n")}
 MAX_UPLOAD=2*1024**3
 MAX_FILES=3000
+MAX_RECONSTRUCTION=256*1024**2
 ACTIVE={"uploading","running"}
 ITERATIONS=600_000
 MIN_PASSWORD_LENGTH=12
@@ -135,6 +136,10 @@ def clean_request(req):
     if req.get("confirm") is not True: raise ValueError("Explicit transfer confirmation required")
     clean={"study_id":study,"exam_date":exam,"method":method,"contrast":contrast,
            "format":fmt,"extension":ext,"count":count,"bytes":total}
+    retain=req.get("retain_reconstruction",False)
+    if type(retain)!=bool or (retain and method not in {"supersynth","synthsr"}):
+        raise ValueError("Invalid reconstruction retention request")
+    clean["retain_reconstruction"]=retain
     if "catalog_id" in req or "series_id" in req:
         clean.update(catalog_id=checked_id(req.get("catalog_id")),series_id=checked_id(req.get("series_id")))
     return clean
@@ -176,7 +181,8 @@ def clean_catalog(req):
     rows=req["series"];require(isinstance(rows,list) and 1<=len(rows)<=300)
     result=[];seen=set();total=0
     for row in rows:
-        require(isinstance(row,dict) and set(row)==CATALOG_KEYS)
+        require(isinstance(row,dict) and CATALOG_KEYS<=set(row)<=CATALOG_KEYS|{"synthetic"})
+        synthetic=row.get("synthetic",False);require(type(synthetic)==bool)
         sid=checked_id(row["series_id"]);require(sid not in seen);seen.add(sid)
         fmt=enum(row["format"],{"nifti","dicom"})
         count=row["count"];require(type(count)==int and 1<=count<=6000 and (fmt!="nifti" or count==1))
@@ -205,9 +211,10 @@ def clean_catalog(req):
                     contrast!="other" and reason in {"high_resolution","resolution_or_contrast","manual_review"})
             if rec=="native": require(max(*voxel,thickness or 0)<=1.2 and max(voxel)/min(voxel)<=1.3)
         else: require(rec is None and quality=="unknown")
+        if synthetic: require(not selectable and quality=="unknown" and rec is None)
         result.append(dict(series_id=sid,format=fmt,count=count,exam_date=exam,contrast=contrast,agent=agent,
                            acquisition=acquisition,shape=shape,voxel_mm=voxel,thickness_mm=thickness,
-                           quality=quality,recommendation=rec,reason=reason,selectable=selectable))
+                           quality=quality,recommendation=rec,reason=reason,selectable=selectable,**({"synthetic":True} if synthetic else {})))
     return dict(schema=1,study_id=study,catalog_id=revision,homogeneity=homogeneous,series=result,
                 source="client_header_inventory_unverified",saved_utc=now(),**({"patient_code":patient_code} if patient_code else {}))
 
@@ -296,7 +303,7 @@ class Store:
                 if len(rows)!=1 or not rows[0]["selectable"] or rows[0]["format"]!=clean["format"] or rows[0]["count"]!=clean["count"]:
                     raise ValueError("Selected series does not match the saved catalog")
                 clean["source_inventory"]={"catalog_id":inventory["catalog_id"],"series":rows[0],"source":inventory["source"]}
-            if shutil.disk_usage(self.root).free < clean["bytes"]+15*1024**3:
+            if shutil.disk_usage(self.root).free < clean["bytes"]+15*1024**3+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0):
                 raise ValueError("Insufficient free data disk space")
             id=secrets.token_hex(16);folder=self.jobs/id
             folder.mkdir(mode=0o700);(folder/"input").mkdir(mode=0o700)
@@ -373,11 +380,19 @@ class Store:
                 report=read(folder/"report.json")
                 if report["id"]!=id or report["status"] not in {"complete","pacni_blocked"}:
                     raise ValueError("Invalid worker report")
+                retain_failed=False
+                if meta.get("retain_reconstruction"):
+                    try:
+                        report["reconstruction"]=self.retain_reconstruction(folder,meta)
+                    except (OSError,ValueError,subprocess.SubprocessError) as e:
+                        report["reconstruction_error"]=type(e).__name__
+                        retain_failed=True
                 write(self.reports/(id+".json"),report)
                 meta["state"]=report["status"]
                 # Raw scans, reconstructed volumes, stats and logs are scratch;
                 # retain only report and job metadata after successful processing.
                 try:
+                    if retain_failed: raise ValueError("Reconstruction retention failed; scratch preserved")
                     no_active_job_container(id)
                     for name in ("input","converted","subjects","generated","scoring","logs","progress-history","report.json","console.log"):
                         path=folder/name
@@ -395,6 +410,59 @@ class Store:
             with self.lock:
                 try: write(folder/"job.json",meta)
                 finally: self.active=None
+
+    def retain_reconstruction(self,folder,meta):
+        # The worker has validated the synthetic 1 mm NIfTI before morphometry.
+        # Publish only a requested, completed reconstruction, never the input.
+        if meta["method"] not in {"supersynth","synthsr"}:
+            raise ValueError("Not a synthetic reconstruction")
+        no_active_job_container(meta["id"])
+        generated=folder/"generated"
+        src=generated/"T1.nii.gz"
+        if generated.is_symlink() or src.is_symlink() or not src.is_file():
+            raise ValueError("Missing synthetic output")
+        size=src.stat().st_size
+        if not 0<size<=MAX_RECONSTRUCTION: raise ValueError("Reconstruction exceeds export limit")
+        with src.open("rb") as f:
+            if f.read(2)!=b"\x1f\x8b": raise ValueError("Expected gzip NIfTI")
+            f.seek(0)
+            digest=hashlib.sha256()
+            for chunk in iter(lambda:f.read(1024**2),b""): digest.update(chunk)
+        target=folder/"reconstruction.nii.gz"
+        if target.exists() or target.is_symlink(): raise ValueError("Reconstruction already retained")
+        src.chmod(0o600)
+        os.replace(src,target)
+        return {"synthetic":True,"bytes":size,"sha256":digest.hexdigest(),
+                "filename":meta["method"]+"-"+meta["id"]+".nii.gz","available":True}
+
+    def open_reconstruction(self,id):
+        with self.lock:
+            folder=self.job(id);meta=read(folder/"job.json")
+            if meta["state"] not in {"complete","pacni_blocked"} or self.active==id:
+                raise ValueError("Reconstruction is not ready")
+            report=read(self.reports/(id+".json"))
+            info=report.get("reconstruction")
+            path=folder/"reconstruction.nii.gz"
+            if not info or info.get("available") is not True or path.is_symlink() or not path.is_file():
+                raise ValueError("No retained reconstruction")
+            f=path.open("rb")
+            size=os.fstat(f.fileno()).st_size
+            if size!=info["bytes"] or not 0<size<=MAX_RECONSTRUCTION:
+                f.close();raise ValueError("Invalid reconstruction size")
+            return f,info
+
+    def delete_reconstruction(self,id,confirm):
+        if confirm!="DELETE": raise ValueError("Explicit DELETE confirmation required")
+        with self.lock:
+            folder=self.job(id);meta=read(folder/"job.json")
+            if self.active==id or meta["state"] not in {"complete","pacni_blocked"}:
+                raise ValueError("Reconstruction is not ready")
+            report_path=self.reports/(id+".json");report=read(report_path)
+            if not report.get("reconstruction"): raise ValueError("No retained reconstruction")
+            # Preserve the digest and provenance in the research report.
+            (folder/"reconstruction.nii.gz").unlink(missing_ok=True)
+            report["reconstruction"]["available"]=False
+            write(report_path,report)
 
     def list(self):
         with self.lock:
@@ -481,15 +549,17 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
     host=urlsplit(origin).netloc
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args): pass
-        def respond(self,status,payload,content_type="application/json; charset=utf-8",extra=None):
-            data=payload if isinstance(payload,bytes) else json.dumps(payload,ensure_ascii=False,allow_nan=False).encode()
+        def response_headers(self,status,size,content_type,extra=None):
             self.send_response(status);self.send_header("Content-Type",content_type)
-            self.send_header("Content-Length",str(len(data)));self.send_header("Cache-Control","no-store")
+            self.send_header("Content-Length",str(size));self.send_header("Cache-Control","no-store")
             self.send_header("X-Content-Type-Options","nosniff");self.send_header("X-Frame-Options","DENY")
             self.send_header("Referrer-Policy","no-referrer")
             self.send_header("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
             for k,v in (extra or {}).items(): self.send_header(k,v)
-            self.end_headers();self.wfile.write(data)
+            self.end_headers()
+        def respond(self,status,payload,content_type="application/json; charset=utf-8",extra=None):
+            data=payload if isinstance(payload,bytes) else json.dumps(payload,ensure_ascii=False,allow_nan=False).encode()
+            self.response_headers(status,len(data),content_type,extra);self.wfile.write(data)
         def allowed(self,write_request=False):
             # Trust the socket peer, never client-supplied forwarding headers.
             if proxy_peer and self.client_address[0]!=proxy_peer:
@@ -519,6 +589,13 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
                 elif path=="/api/state": self.respond(200,dict(store.list(),csrf=csrf))
                 elif path=="/api/catalogs": self.respond(200,store.list_catalogs())
                 elif path.startswith("/api/catalog/"): self.respond(200,store.catalog(path.rsplit("/",1)[1]))
+                elif path.startswith("/api/reconstruction/"):
+                    f,info=store.open_reconstruction(path.rsplit("/",1)[1])
+                    with f:
+                        try:
+                            self.response_headers(200,info["bytes"],"application/octet-stream",{"Content-Disposition":'attachment; filename="'+info["filename"]+'"'})
+                            shutil.copyfileobj(f,self.wfile,1024**2)
+                        except OSError: pass  # interrupted client download; retain file
                 elif path.startswith("/api/report/"): self.respond(200,store.report(path.rsplit("/",1)[1]))
                 elif path.startswith("/api/output/"): self.respond(200,{"output":store.output(path.rsplit("/",1)[1])})
                 else: self.respond(404,{"error":"Not found"})
@@ -534,6 +611,8 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
                     store.delete_catalog(path.rsplit("/",1)[1],body.get("confirm") if isinstance(body,dict) else None);self.respond(200,{"deleted":True})
                 elif path=="/api/model": self.respond(202,store.model(body))
                 elif path.startswith("/api/start/"): self.respond(202,store.start(path.rsplit("/",1)[1]))
+                elif path.startswith("/api/reconstruction-delete/"):
+                    store.delete_reconstruction(path.rsplit("/",1)[1],body.get("confirm") if isinstance(body,dict) else None);self.respond(200,{"deleted":True})
                 elif path.startswith("/api/delete/"):
                     store.delete(path.rsplit("/",1)[1],body.get("confirm"));self.respond(200,{"deleted":True})
                 else: self.respond(404,{"error":"Not found"})
