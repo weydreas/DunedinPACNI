@@ -42,6 +42,63 @@ class CloudTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.delete(id,"DELETE")
 
 
+    def test_original_retention_reuse_and_independent_deletion(self):
+        study="a"*32;catalog="b"*32;series="c"*32
+        row={"series_id":series,"format":"nifti","count":1,"exam_date":"2020-01-01",
+             "contrast":"T1","agent":"unknown","acquisition":"3D","shape":[160,160,160],
+             "voxel_mm":[1,1,1],"thickness_mm":1,"quality":"native_candidate",
+             "recommendation":"native","reason":"high_resolution","selectable":True,"size_bytes":4}
+        self.store.save_catalog({"schema":1,"study_id":study,"catalog_id":catalog,
+            "homogeneity":"single_study","series":[row],"confirm":True})
+        req=dict(self.request,catalog_id=catalog,series_id=series,retain_source=True)
+        with mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
+            j=self.store.create(req)
+            self.store.upload(j["id"],1,4,io.BytesIO(b"data"))
+            with mock.patch.object(self.store,"launch"):
+                self.store.start(j["id"])
+            p=self.store.job(j["id"])
+            (p/"source-view.nii.gz").write_bytes(b"test preview")
+            source=self.store.list()["sources"][0]
+            self.assertEqual(source["bytes"],4)
+            self.assertEqual(source["view"]["bytes"],12)
+            handle,info=self.store.open_source_view(study,catalog,series)
+            with handle:self.assertEqual(handle.read(),b"test preview")
+            with self.assertRaises(ValueError):self.store.delete_source(study,catalog,series,"DELETE")
+            self.store.active=None
+            with self.assertRaises(ValueError):self.store.delete_catalog(study,"DELETE")
+            # Model jobs receive independent scratch copies, not aliases.
+            reuse=dict(self.request,catalog_id=catalog,series_id=series,reuse_source=True,method="supersynth")
+            j2=self.store.create(reuse)
+            p2=self.store.job(j2["id"])
+            self.assertEqual(j2["received"],4)
+            self.assertEqual(j2["files"],1)
+            self.assertEqual((p2/"input"/"000001.nii.gz").read_bytes(),b"data")
+            (p2/"input"/"000001.nii.gz").write_bytes(b"edit")
+            source_path=self.store.sources.path(study,catalog,series)
+            self.assertEqual((source_path/"000001.nii.gz").read_bytes(),b"data")
+            self.store.delete(j2["id"],"DELETE")
+            (source_path/"000001.nii.gz").write_bytes(b"bad!")
+            with self.assertRaises(ValueError):self.store.create(reuse)
+            (source_path/"000001.nii.gz").write_bytes(b"data")
+            self.assertIsNone(self.store.active)
+            j3=self.store.create(req)
+            self.store.upload(j3["id"],1,4,io.BytesIO(b"diff"))
+            with self.assertRaises(ValueError):self.store.start(j3["id"])
+            self.store.delete(j3["id"],"DELETE")
+            report=self.store.reports/("d"*32+".json");report.write_bytes(b"keep report")
+            derivative=p/"reconstruction.nii.gz";derivative.write_bytes(b"keep derived")
+            with self.assertRaises(ValueError):self.store.delete_source(study,catalog,series,"no")
+            self.store.delete_source(study,catalog,series,"DELETE")
+            self.assertEqual(self.store.sources.list(),[])
+            self.assertEqual(report.read_bytes(),b"keep report")
+            self.assertEqual(derivative.read_bytes(),b"keep derived")
+            with self.assertRaises(ValueError):self.store.create(reuse)
+
+    def test_original_retention_requires_registered_identity_and_explicit_flags(self):
+        for changes in ({"retain_source":True},{"reuse_source":True},{"retain_source":"yes"},
+                        {"catalog_id":"b"*32,"series_id":"c"*32,"retain_source":True,"reuse_source":True}):
+            with self.assertRaises(ValueError):server.clean_request(dict(self.request,**changes))
+
     def test_processing_stage_is_independent_of_console_and_terminal_state(self):
         import cloud_progress
         self.request.update(method="supersynth")
