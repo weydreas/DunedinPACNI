@@ -36,7 +36,7 @@ function fixture(ts,explicit,little,preamble=true){
   const prefix=Buffer.alloc(132);prefix.write("DICM",128);
   const ds=[d(8,0x16,"UI",uid),d(8,0x18,"UI","1.2.3.4.5"),
     d(8,0x20,"DA","20150712"),d(8,0x60,"CS","MR"),d(8,0x103e,"LO","T1 MPRAGE"),
-    d(0x10,0x10,"PN","PRIVATE^SYNTHETIC"),d(0x18,0x23,"CS","3D"),d(0x18,0x50,"DS","1"),
+    d(0x10,0x10,"PN","PRIVATE^SYNTHETIC"),d(0x10,0x20,"LO","TEST_PATIENT"),d(0x10,0x21,"LO","TEST_ISSUER"),d(0x18,0x23,"CS","3D"),d(0x18,0x50,"DS","1"),
     d(0x20,0xd,"UI","1.2.3"),d(0x20,0xe,"UI","1.2.3.4"),d(0x20,0x32,"DS","0\\0\\0"),
     d(0x20,0x37,"DS","1\\0\\0\\0\\1\\0"),d(0x28,0x10,"US",160),d(0x28,0x11,"US",160),
     d(0x28,0x30,"DS","1\\1"),d(0x7fe0,0x10,"OW","00")];
@@ -48,6 +48,7 @@ for(const [ts,explicit,little,preamble] of [
  const bytes=fixture(ts,explicit,little,preamble),h=I.parseDicom(bytes);
  assert.equal(h.rows,160);assert.equal(h.date,"20150712");assert.equal(h.series,"1.2.3.4");
  assert.ok(!JSON.stringify(h).includes("PRIVATE"));
+ assert.equal(h.patientId,"TEST_PATIENT");assert.equal(h.issuer,"TEST_ISSUER");
  assert.throws(()=>I.parseDicom(bytes.subarray(0,bytes.length-4)));
 }
 assert.throws(()=>I.parseDicom(fixture("1.2.840.10008.1.2.1.99",true,true)));
