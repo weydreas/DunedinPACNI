@@ -315,6 +315,10 @@ class Store:
         if confirm!="DELETE": raise ValueError("Explicit DELETE confirmation required")
         with self.lock:
             checked_id(study)
+            if self.active:
+                job=read(self.job(self.active)/"job.json")
+                if job.get("study_id")==study and job.get("retain_source"):
+                    raise ValueError("Cannot remove catalog during original retention")
             if any(p.name.startswith(study+"-") for p in self.sources.root.iterdir()):
                 raise ValueError("Delete retained originals explicitly before removing catalog")
             (self.catalogs/(study+".json")).unlink(missing_ok=True)
