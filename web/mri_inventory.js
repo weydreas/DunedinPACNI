@@ -1,10 +1,10 @@
-/* Local, bounded header inventory. No network, no pixel decoding, no patient tags. */
+/* Local, bounded header inventory. No network or pixel decoding. Patient ID/issuer are used locally only. */
 "use strict";
 const MRIInventory=(()=>{
 const LIMIT=2*1024*1024, UID=/^[0-9]+(?:\.[0-9]+)+$/, MR="1.2.840.10008.5.1.4.1.1.4";
 const longVR=new Set(["OB","OD","OF","OL","OV","OW","SQ","SV","UC","UN","UR","UT","UV"]);
 const shortVR=new Set(["AE","AS","AT","CS","DA","DS","DT","FD","FL","IS","LO","LT","PN","SH","SL","SS","ST","TM","UI","UL","US"]);
-const fields={"00080016":"sopClass","00080018":"sop","00080020":"date","00080060":"modality","00080008":"imageType","0008103e":"description","00181030":"protocol","00180024":"sequence","00180023":"acquisition","00180010":"agent","00180050":"thickness","00180088":"spacing","00180080":"tr","00180081":"te","00180082":"ti","0020000d":"study","0020000e":"series","00200052":"frame","00200032":"position","00200037":"orientation","00280008":"frames","00280010":"rows","00280011":"cols","00280030":"pixel"};
+const fields={"00100020":"patientId","00100021":"issuer","00080016":"sopClass","00080018":"sop","00080020":"date","00080060":"modality","00080008":"imageType","0008103e":"description","00181030":"protocol","00180024":"sequence","00180023":"acquisition","00180010":"agent","00180050":"thickness","00180088":"spacing","00180080":"tr","00180081":"te","00180082":"ti","0020000d":"study","0020000e":"series","00200052":"frame","00200032":"position","00200037":"orientation","00280008":"frames","00280010":"rows","00280011":"cols","00280030":"pixel"};
 const finite=(x)=>typeof x==="number"&&Number.isFinite(x);
 const positive=(x)=>finite(x)&&x>0;
 const number=x=>typeof x==="string"&&x.trim()!==""&&Number.isFinite(Number(x))?Number(x):null;
@@ -180,6 +180,57 @@ function analyzeNifti(geometry,meta={}){
   // Sidecar is not proof of original acquisition or image quality; no green if provenance unknown.
   return classify(m);
 }
-return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base};
+
+function patientIdentity(headers){
+  if(!headers.length)return {identity:null,mixed:false};
+  const ids=new Set(headers.filter(h=>h.patientId).map(h=>JSON.stringify([h.patientId,h.issuer||""])));
+  const mixed=ids.size>1;
+  if(mixed||ids.size!==1||headers.some(h=>!h.patientId))return {identity:null,mixed};
+  return {identity:JSON.parse([...ids][0]),mixed:false};
+}
+async function patientCode(identity,studyId,storage,webCrypto){
+  if(!identity)return null;
+  try{
+    // Installation-local secret: never send PatientID, issuer, or key to VDS.
+    const name="pacni.patient-key.v1";
+    let hex=storage.getItem(name);
+    if(!/^[a-f0-9]{64}$/.test(hex||"")){
+      hex=Array.from(webCrypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,"0")).join("");
+      storage.setItem(name,hex);
+    }
+    const raw=Uint8Array.from(hex.match(/../g),x=>parseInt(x,16));
+    const key=await webCrypto.subtle.importKey("raw",raw,{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+    // Without an issuing authority, do not assert cross-study patient linkage.
+    const message=JSON.stringify(["pacni-v1",identity[0],identity[1]||"",identity[1]?"":studyId]);
+    const mac=await webCrypto.subtle.sign("HMAC",key,new TextEncoder().encode(message));
+    return Array.from(new Uint8Array(mac).slice(0,16),x=>x.toString(16).padStart(2,"0")).join("");
+  }catch(_){return null;}
+}
+function matchCatalog(saved,mapping,scanned){
+  // The local mapping is never used to open paths. Compare it to a fresh scan.
+  // Match exact relative file sets AND all structured series metadata.
+  if(!mapping||mapping.schema!==1||mapping.study_id!==saved.study_id||mapping.catalog_id!==saved.catalog_id||
+      mapping.homogeneity!==saved.homogeneity||!Array.isArray(mapping.series)||!Array.isArray(saved.series)||
+      mapping.series.length!==saved.series.length||scanned.length!==saved.series.length)return null;
+  const keys=["format","count","exam_date","contrast","agent","acquisition","shape","voxel_mm","thickness_mm","quality","recommendation","reason","selectable"];
+  const same=(a,b)=>a&&b&&keys.every(k=>JSON.stringify(a[k])===JSON.stringify(b[k]));
+  const files=r=>Array.isArray(r?.files)&&r.files.length===r.count&&r.files.every(x=>typeof x==="string")&&new Set(r.files).size===r.files.length?JSON.stringify([...r.files].sort()):null;
+  const ids=new Set(),byFiles=new Map();
+  for(const row of mapping.series){
+    const original=saved.series.find(x=>x.series_id===row?.series_id);
+    const f=files(row);
+    if(!f||!original||!same(row,original)||ids.has(row.series_id)||byFiles.has(f))return null;
+    ids.add(row.series_id);byFiles.set(f,original);
+  }
+  const matches=[];
+  for(const row of scanned){
+    const f=files(row),original=byFiles.get(f);
+    if(!f||!same(row,original))return null;
+    matches.push(original.series_id);byFiles.delete(f);
+  }
+  return byFiles.size===0?matches:null;
+}
+
+return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog};
 })();
 if(typeof module!=="undefined")module.exports=MRIInventory;
