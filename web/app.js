@@ -34,11 +34,12 @@ async function openViewer(r){
   if(viewerTabs.has(id)){tab(id);return;}
   if(viewerTabs.size>=4)throw Error("Закройте одну из четырёх вкладок просмотра.");
   const header=node("span");header.className="viewer-tab";
-  const select=node("button",id.slice(0,8));select.type="button";select.dataset.tab=id;select.title=id;select.addEventListener("click",()=>tab(id));
+  const short=r.original?"Оригинал "+r.original.series_id.slice(0,8):id.slice(0,8);
+  const select=node("button",short);select.type="button";select.dataset.tab=id;select.title=id;select.addEventListener("click",()=>tab(id));
   const close=node("button","×");close.type="button";close.className="viewer-close";close.setAttribute("aria-label","Закрыть "+id.slice(0,8));close.addEventListener("click",()=>closeViewer(id));
   header.append(select,close);$("brainNav").append(header);
   const panel=node("section");panel.className="brain-viewer";
-  panel.append(node("h2",(methodNames[r.method]||r.method)+" · "+id.slice(0,8)));
+  panel.append(node("h2",r.original?short:(methodNames[r.method]||r.method)+" · "+short));
   const note=node("p",(r.original?"Измеренное МРТ · конвертация формата без нейросети":"Синтетическое МРТ")+" · исследовательский просмотр, не диагностический инструмент.");note.className="muted";panel.append(note);
   const body=node("div");body.append(node("p","Загрузка и проверка NIfTI…"));panel.append(body);$("viewerHost").append(panel);
   const controller=new AbortController(),v={header,panel,controller};viewerTabs.set(id,v);tab(id);
@@ -171,7 +172,8 @@ function renderInventory(){
     const stored=sourceFor(c);
     if(c.synthetic){const badge=node("span","Синтетические данные");badge.className="synthetic-tag";a.append(badge);}
     a.append(node("p",c.exam_date||"Дата неизвестна"),node("p",(c.handles?.length??c.count)+" файл(ов)"+(Number.isFinite(c.size??c.size_bytes)?" · "+((c.size??c.size_bytes)/1024**2).toFixed(1)+" МиБ":" · размер неизвестен")));
-    a.append(node("p",stored?"На VDS · "+(stored.bytes/1024**2).toFixed(1)+" МиБ":"Оригинал на VDS не сохранён"));
+    a.append(node("p",stored?"На VDS · "+(stored.bytes/1024**2).toFixed(1)+" МиБ (оригинал)":"Оригинал на VDS не сохранён"));
+    if(stored?.view)a.append(node("p","Том для просмотра · "+(stored.view.bytes/1024**2).toFixed(1)+" МиБ"));
     b.append(node("strong",(c.contrast==="unknown"?"Не определён":c.contrast)+" / "+c.acquisition),node("p",agentLabels[c.agent]));
     g.append(node("strong",geom),node("p",c.shape?c.shape.join(" × ")+" вокс.":"Размеры неизвестны"));
     if(c.thickness_mm)g.append(node("p","Толщина: "+c.thickness_mm+" мм"));
@@ -347,6 +349,11 @@ async function openFolder(expected=null,provided=null,reindex=false){
       if(!validId(s.study_id)||expected&&s.study_id!==expected.study_id)throw Error("Некорректный или другой локальный study.json");
       studyId=s.study_id;
     }catch(e){if(expected||e.name!=="NotFoundError")throw e;studyId=uuid();await writeFile(dir,"study.json",JSON.stringify({schema:1,study_id:studyId},null,2));}
+    if(!expected){
+      // A folder selected directly can already belong to a registered catalog.
+      const list=await api("/api/catalogs");
+      if(list.catalogs.some(c=>c.study_id===studyId))expected=await api("/api/catalog/"+studyId);
+    }
     let visited=0,ignored=0;
     const groups=new Map(),unreadableDirs=new Set(),studies=new Set(),dates=new Set();
     function add(format,entries,meta,label,extension){
@@ -412,13 +419,17 @@ async function openFolder(expected=null,provided=null,reindex=false){
       if(code)catalog.patient_code=code;
     }
     if(expected){
-      let mapping=null;
-      try{
-        const file=await (await dir.getFileHandle("series-catalog-"+expected.catalog_id+".json")).getFile();
-        if(file.size<=4*1024**2)mapping=JSON.parse(await file.text());
-      }catch(_){}
       const identityCompatible=!expected.patient_code||catalog.patient_code===expected.patient_code;
-      const matches=identityCompatible&&homogeneity===expected.homogeneity?MRIInventory.matchCatalog(expected,mapping,choices.map(c=>({...seriesData(c),files:c.paths})),reindex):null;
+      let matches=null;
+      if(identityCompatible&&homogeneity===expected.homogeneity){
+        for(const name of ["series-catalog-"+expected.catalog_id+".json","series-catalog-pending-"+expected.catalog_id+".json"]){
+          try{
+            const file=await (await dir.getFileHandle(name)).getFile();
+            if(file.size<=4*1024**2)matches=MRIInventory.matchCatalog(expected,JSON.parse(await file.text()),choices.map(c=>({...seriesData(c),files:c.paths})),reindex);
+          }catch(_){}
+          if(matches)break;
+        }
+      }
       if(matches){
         choices.forEach((c,i)=>{if(matches[i])c.series_id=matches[i];});
         if(reindex){const order=new Map(expected.series.map((r,i)=>[r.series_id,i]));choices.sort((a,b)=>(order.get(a.series_id)??Infinity)-(order.get(b.series_id)??Infinity));}
@@ -429,19 +440,19 @@ async function openFolder(expected=null,provided=null,reindex=false){
           const snapshot={...catalog,series:choices.map(c=>({...seriesData(c),label:c.label,files:c.paths}))};
           // Stage the local mapping before publishing the additive server update.
           // The previous revision mapping remains intact until server acceptance.
-          await writeFile(dir,"series-catalog-reindex-"+uuid()+".json",JSON.stringify(snapshot,null,2));
+          await writeFile(dir,"series-catalog-pending-"+catalog.catalog_id+".json",JSON.stringify(snapshot,null,2));
           const saved=await api("/api/catalog",{...catalog,confirm:true});
           if(saved.catalog_id!==catalog.catalog_id)throw Error("Не удалось подтвердить повторную индексацию");
           expected=catalog;
           await writeFile(dir,"series-catalog-"+catalog.catalog_id+".json",JSON.stringify(snapshot,null,2));
         }
-      }else if(reindex)throw Error("Прежние серии или идентичность исследования не подтверждены. Каталог на VDS не изменён.");
+      }else throw Error("Прежние серии или идентичность исследования не подтверждены. Каталог на VDS не изменён.");
     }
     await writeFile(dir,"series-catalog.json",JSON.stringify({...catalog,series:choices.map(c=>({...seriesData(c),label:c.label,files:c.paths}))},null,2));
     renderInventory();$("exam").value=catalogDate||"";
     if(catalogDate)$("selectionInfo").textContent="Дата предложена по метаданным исследования; подтвердите при выборе серии.";
     $("sourceInfo").textContent="Найдены серии: "+choices.length+" · прочие файлы: "+ignored+" · "+(mixed?"Разные исследования, даты или PatientID: выберите одну папку исследования":homogeneity==="single_study"?"Один обнаруженный DICOM Study UID; принадлежность NIfTI отдельно не доказана":"Однородность всего исследования не подтверждена");
-    $("catalogStatus").textContent=catalogSaved?(reindex?"Каталог дополнен; прежние серии и результаты сохранены.":"Исходная папка подключена. Состав и метаданные совпадают с зарегистрированным каталогом."):expected?"Исходная папка подключена, но сохранённая привязка не подтверждена. Проверьте и зарегистрируйте новый каталог.":"Каталог сохранён локально: DunedinPACNI/series-catalog.json. На VDS пока не передан.";
+    $("catalogStatus").textContent=catalogSaved?(reindex?"Каталог дополнен; прежние серии и результаты сохранены.":"Исходная папка подключена. Состав и метаданные совпадают с зарегистрированным каталогом."):"Каталог сохранён локально: DunedinPACNI/series-catalog.json. На VDS пока не передан.";
     if(reindex){catalogListReady=false;await loadCatalogList();}
     await localIndex();
     const remembered=await folderStorage(studyId,folder);
