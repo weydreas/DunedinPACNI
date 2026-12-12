@@ -142,7 +142,7 @@ def clean_request(req):
 
 CATALOG_REASONS={"metadata_missing","unsupported_dicom","heterogeneous","geometry_missing","duplicate_or_gap",
                  "coverage_or_dimensions","non_anatomical","high_resolution","resolution_or_contrast",
-                 "manual_review","derived_source","unreadable","mixed_study","incomplete_group"}
+                 "manual_review","derived_source","unreadable","mixed_study","incomplete_group","upload_limit"}
 CATALOG_KEYS={"series_id","format","count","exam_date","contrast","agent","acquisition","shape","voxel_mm",
               "thickness_mm","quality","recommendation","reason","selectable"}
 
