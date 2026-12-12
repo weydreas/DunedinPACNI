@@ -259,6 +259,8 @@ def run(job, meta, shared):
             "morphometry":morphology,"pacni":None,"features":None,
             "status":"pacni_blocked","structural_qc":"fail",
             "note":"Research only. PACNI is a pace score, not age in years. Synthetic/clinical inputs are not validated for longitudinal clinical use."}
+    if meta.get("source_inventory") is not None:
+        report["source_inventory"]=meta["source_inventory"]
     counts=morphology["stats_rows"]
     if counts["aseg"]<35 or counts["lh"]<30 or counts["rh"]<30:
         report["reason"]="Missing/incomplete standard FreeSurfer statistics"

@@ -92,3 +92,48 @@ checks, backend certificate verification, and deny from outside the VPN
 with no medical data before actual use. Stop any running job before changing
 service configuration. Direct backend access is intentionally rejected
 when proxy mode is active.
+
+
+## Local study inventory (browser pilot)
+
+Selecting a study folder reads bounded DICOM and NIfTI-1 headers locally and writes
+`DunedinPACNI/series-catalog.json` beside the study. It does not upload images.
+DICOM is grouped by StudyInstanceUID and SeriesInstanceUID, not folder names.
+The catalog checks per-instance UID uniqueness, common image orientation and
+matrix, pixel spacing, projected slice positions, gaps, acquisition/date/contrast
+consistency and rough field of view. Mixed study UIDs or dates block selection.
+Unknown or unsupported series remain visible with a reason; the scanner is not a
+full DICOM validator or a pixel decoder.
+
+- Green: candidate 3D T1, maximum spacing/thickness <= 1.2 mm, spacing
+  anisotropy <= 1.3, reasonable dimensions/FOV, no documented injected agent.
+- Red: supported anatomical series needing resolution or contrast synthesis
+  (SuperSynth candidate). Red is not a medical assessment of scan quality.
+- Gray: incomplete, unsupported or ambiguous metadata; some single-volume
+  series can be selected after manual confirmation, while mixed or geometrically
+  invalid series cannot. The operator may deliberately override a recommendation.
+- Sequence contrast is inferred from protocol/series metadata, not pixel content;
+  contrast agent evidence is a separate field. Missing agent tags do not establish
+  absence of injection. The date comes from StudyDate or a matching NIfTI JSON
+  sidecar; a shared date from nearby DICOM is only a suggestion for an NIfTI.
+- Pilot supports classic single-frame MR DICOM (implicit/explicit VR little
+  endian, explicit big endian, common encapsulated transfer syntaxes for header
+  inspection) and NIfTI-1 in explicit millimeter units. Enhanced/multiframe,
+  mosaic, derived images, unsupported encodings and unreadable headers need
+  local review/conversion; header parsing is bounded at 2 MiB per DICOM.
+  Whole-image QC, complete pixel checks, artifact assessment and detection of
+  missing end slices are not implemented. Coverage is a coarse geometry check.
+- The separate **Save catalog on VDS** action sends only a fixed structured
+  allowlist (random study/series/revision IDs, date, acquisition, geometry,
+  enums/counts/recommendations). No raw tags, UIDs, descriptions, file names,
+  paths or pixels are sent. Exact dates and geometry remain sensitive even
+  with pseudonymous identifiers. Storage is private under `data/catalogs/`
+  outside the checkout; one latest catalog per study. A revision-specific local
+  copy retains the file mapping; if a saved revision is used to launch a job,
+  its selected metadata is retained in the job and report. Deleting the catalog
+  does not delete reports or local files. Image upload still requires separate
+  consent and the server still independently converts/checks the selected volume.
+- Limits: 6000 directory entries, 8 nested levels, 300 series; 3000 files /
+  2 GiB per uploaded series. Re-check file size and modification time before
+  transfer (not a cryptographic integrity guarantee); server computes source
+  digest during processing. No patient data in tests or repository.

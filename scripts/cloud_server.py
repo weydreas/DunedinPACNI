@@ -133,15 +133,87 @@ def clean_request(req):
         raise ValueError("One NIfTI file required")
     if fmt=="dicom": ext=".dcm"
     if req.get("confirm") is not True: raise ValueError("Explicit transfer confirmation required")
-    return {"study_id":study,"exam_date":exam,"method":method,"contrast":contrast,
-            "format":fmt,"extension":ext,"count":count,"bytes":total}
+    clean={"study_id":study,"exam_date":exam,"method":method,"contrast":contrast,
+           "format":fmt,"extension":ext,"count":count,"bytes":total}
+    if "catalog_id" in req or "series_id" in req:
+        clean.update(catalog_id=checked_id(req.get("catalog_id")),series_id=checked_id(req.get("series_id")))
+    return clean
+
+
+CATALOG_REASONS={"metadata_missing","unsupported_dicom","heterogeneous","geometry_missing","duplicate_or_gap",
+                 "coverage_or_dimensions","non_anatomical","high_resolution","resolution_or_contrast",
+                 "manual_review","derived_source","unreadable","mixed_study","incomplete_group","upload_limit"}
+CATALOG_KEYS={"series_id","format","count","exam_date","contrast","agent","acquisition","shape","voxel_mm",
+              "thickness_mm","quality","recommendation","reason","selectable"}
+
+
+def clean_catalog(req):
+    # Fixed allowlist: never persist client paths, raw tags, UIDs, descriptions,
+    # arbitrary strings or pixel data. Exact dates are still sensitive.
+    import math
+    def require(ok):
+        if not ok: raise ValueError("Invalid series catalog")
+    def enum(x,values):
+        require(isinstance(x,str) and x in values)
+        return x
+    def scalar(x):
+        require(type(x) in (int,float) and 0<x<=10000 and math.isfinite(x))
+        return x
+    def vector(x,element):
+        if x is None: return None
+        require(isinstance(x,list) and len(x)==3)
+        return [element(v) for v in x]
+    def dim(x):
+        require(type(x)==int and 1<=x<=65535)
+        return x
+    require(isinstance(req,dict) and set(req)=={"schema","study_id","catalog_id","homogeneity","series","confirm"})
+    require(type(req["schema"])==int and req["schema"]==1 and req["confirm"] is True)
+    study=checked_id(req["study_id"]);revision=checked_id(req["catalog_id"])
+    homogeneous=enum(req["homogeneity"],{"single_study","mixed","unverified"})
+    rows=req["series"];require(isinstance(rows,list) and 1<=len(rows)<=300)
+    result=[];seen=set();total=0
+    for row in rows:
+        require(isinstance(row,dict) and set(row)==CATALOG_KEYS)
+        sid=checked_id(row["series_id"]);require(sid not in seen);seen.add(sid)
+        fmt=enum(row["format"],{"nifti","dicom"})
+        count=row["count"];require(type(count)==int and 1<=count<=6000 and (fmt!="nifti" or count==1))
+        total+=count;require(total<=6000)
+        exam=row["exam_date"]
+        if exam is not None:
+            require(isinstance(exam,str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}",exam)))
+            require(date.fromisoformat(exam)<=date.today())
+        contrast=enum(row["contrast"],{"T1","T2","FLAIR","other","unknown"})
+        agent=enum(row["agent"],{"documented","unknown"})
+        acquisition=enum(row["acquisition"],{"2D","3D","unknown"})
+        shape=vector(row["shape"],dim);voxel=vector(row["voxel_mm"],scalar)
+        thickness=None if row["thickness_mm"] is None else scalar(row["thickness_mm"])
+        quality=enum(row["quality"],{"native_candidate","restoration_candidate","unknown"})
+        rec=row["recommendation"]
+        require(rec is None or isinstance(rec,str) and rec in {"native","supersynth"})
+        reason=enum(row["reason"],CATALOG_REASONS)
+        selectable=row["selectable"];require(type(selectable)==bool)
+        require((shape is None)==(voxel is None))
+        require((quality=="native_candidate" and rec=="native" and reason=="high_resolution" and contrast=="T1" and acquisition=="3D" and agent!="documented") or
+                (quality=="restoration_candidate" and rec=="supersynth" and reason=="resolution_or_contrast" and contrast in {"T1","T2","FLAIR"}) or
+                (quality=="unknown" and rec is None))
+        if selectable:
+            require(homogeneous!="mixed" and shape is not None and voxel is not None and
+                    min(shape)>=8 and math.prod(shape)<=512**3 and min(a*b for a,b in zip(shape,voxel))>=90 and
+                    contrast!="other" and reason in {"high_resolution","resolution_or_contrast","manual_review"})
+            if rec=="native": require(max(*voxel,thickness or 0)<=1.2 and max(voxel)/min(voxel)<=1.3)
+        else: require(rec is None and quality=="unknown")
+        result.append(dict(series_id=sid,format=fmt,count=count,exam_date=exam,contrast=contrast,agent=agent,
+                           acquisition=acquisition,shape=shape,voxel_mm=voxel,thickness_mm=thickness,
+                           quality=quality,recommendation=rec,reason=reason,selectable=selectable))
+    return dict(schema=1,study_id=study,catalog_id=revision,homogeneity=homogeneous,series=result,
+                source="client_header_inventory_unverified",saved_utc=now())
 
 
 class Store:
     def __init__(self,root):
         self.root=root
-        self.jobs=root/"jobs";self.reports=root/"reports";self.shared=root/"shared"
-        for p in (self.jobs,self.reports,self.shared):
+        self.jobs=root/"jobs";self.reports=root/"reports";self.shared=root/"shared";self.catalogs=root/"catalogs"
+        for p in (self.jobs,self.reports,self.shared,self.catalogs):
             p.mkdir(exist_ok=True,mode=0o700)
             if p.is_symlink() or (os.name=="posix" and p.stat().st_mode & 0o077): raise ValueError("Unsafe storage")
         self.lock=threading.RLock()
@@ -158,6 +230,24 @@ class Store:
                     meta["state"]="abandoned_upload";write(p/"job.json",meta)
             except (OSError,ValueError,KeyError): self.interrupted=True
 
+
+    def save_catalog(self,req):
+        clean=clean_catalog(req)
+        with self.lock:
+            write(self.catalogs/(clean["study_id"]+".json"),clean)
+        return {"catalog_id":clean["catalog_id"],"saved_utc":clean["saved_utc"]}
+
+    def catalog(self,study):
+        with self.lock:
+            path=self.catalogs/(checked_id(study)+".json")
+            if path.is_symlink() or not path.is_file(): raise ValueError("No saved catalog")
+            return read(path)
+
+    def delete_catalog(self,study,confirm):
+        if confirm!="DELETE": raise ValueError("Explicit DELETE confirmation required")
+        with self.lock:
+            (self.catalogs/(checked_id(study)+".json")).unlink(missing_ok=True)
+
     def job(self,id):
         path=self.jobs/checked_id(id)
         if path.is_symlink() or not (path/"job.json").is_file(): raise ValueError("Unknown job")
@@ -170,6 +260,14 @@ class Store:
         clean=clean_request(req)
         with self.lock:
             self.require_available()
+            if "catalog_id" in clean:
+                inventory=self.catalog(clean["study_id"])
+                if inventory["catalog_id"]!=clean["catalog_id"]:
+                    raise ValueError("Catalog changed; rescan and save again")
+                rows=[r for r in inventory["series"] if r["series_id"]==clean["series_id"]]
+                if len(rows)!=1 or not rows[0]["selectable"] or rows[0]["format"]!=clean["format"] or rows[0]["count"]!=clean["count"]:
+                    raise ValueError("Selected series does not match the saved catalog")
+                clean["source_inventory"]={"catalog_id":inventory["catalog_id"],"series":rows[0],"source":inventory["source"]}
             if shutil.disk_usage(self.root).free < clean["bytes"]+15*1024**3:
                 raise ValueError("Insufficient free data disk space")
             id=secrets.token_hex(16);folder=self.jobs/id
@@ -375,10 +473,10 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
             if write_request and (self.headers.get("Origin")!=origin or not hmac.compare_digest(self.headers.get("X-CSRF-Token",""),csrf)):
                 self.respond(403,{"error":"Invalid request origin/token"});return False
             return True
-        def json_body(self):
+        def json_body(self,max_size=8192):
             if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Type")!="application/json": raise ValueError("Invalid content type")
             size=int(self.headers.get("Content-Length","0"))
-            if not 0<size<=8192: raise ValueError("Invalid request length")
+            if not 0<size<=max_size: raise ValueError("Invalid request length")
             return json.loads(self.rfile.read(size))
         def error(self,e):
             self.respond(400,{"error":str(e) if isinstance(e,ValueError) else type(e).__name__})
@@ -387,10 +485,11 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
             if not self.allowed(): return
             path=urlsplit(self.path).path
             try:
-                assets={"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/style.css":("style.css","text/css")}
+                assets={"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/mri_inventory.js":("mri_inventory.js","text/javascript"),"/style.css":("style.css","text/css")}
                 if path in assets:
                     name,mime=assets[path];self.respond(200,(CODE/"web"/name).read_bytes(),mime+"; charset=utf-8")
                 elif path=="/api/state": self.respond(200,dict(store.list(),csrf=csrf))
+                elif path.startswith("/api/catalog/"): self.respond(200,store.catalog(path.rsplit("/",1)[1]))
                 elif path.startswith("/api/report/"): self.respond(200,store.report(path.rsplit("/",1)[1]))
                 elif path.startswith("/api/output/"): self.respond(200,{"output":store.output(path.rsplit("/",1)[1])})
                 else: self.respond(404,{"error":"Not found"})
@@ -399,8 +498,11 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
             self.connection.settimeout(30)
             if not self.allowed(True): return
             try:
-                body=self.json_body();path=urlsplit(self.path).path
+                path=urlsplit(self.path).path;body=self.json_body(256*1024 if path=="/api/catalog" else 8192)
                 if path=="/api/job": self.respond(201,store.create(body))
+                elif path=="/api/catalog": self.respond(201,store.save_catalog(body))
+                elif path.startswith("/api/catalog-delete/"):
+                    store.delete_catalog(path.rsplit("/",1)[1],body.get("confirm") if isinstance(body,dict) else None);self.respond(200,{"deleted":True})
                 elif path=="/api/model": self.respond(202,store.model(body))
                 elif path.startswith("/api/start/"): self.respond(202,store.start(path.rsplit("/",1)[1]))
                 elif path.startswith("/api/delete/"):
