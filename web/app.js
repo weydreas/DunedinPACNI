@@ -1,7 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
 let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
-let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false;
+let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="";
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
 const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",clinical:"Recon-all-clinical"};
@@ -65,7 +65,7 @@ async function localIndex(){
 }
 const inventoryReasons={metadata_missing:"Недостаточно метаданных",unsupported_dicom:"Неподдерживаемый тип DICOM (например multi-frame/derived)",heterogeneous:"Неоднородная серия или повторяющиеся экземпляры",geometry_missing:"Геометрия не подтверждена",duplicate_or_gap:"Повторяющиеся срезы / неравномерный шаг",coverage_or_dimensions:"Недостаточный объём или неподдерживаемые размеры",non_anatomical:"Не анатомическая серия для этого конвейера",high_resolution:"Высокое разрешение T1; восстановление по геометрии не требуется",resolution_or_contrast:"Рекомендуется восстановление T1 через SuperSynth",manual_review:"Требуется ручная проверка контраста / происхождения",derived_source:"Метаданные указывают на производное изображение",unreadable:"Не удалось разобрать заголовок",mixed_study:"Папка содержит разные исследования / даты",incomplete_group:"В папке серии есть нераспознанные DICOM",upload_limit:"Превышен лимит передачи (2 ГиБ / 3000 файлов)"};
 const inventoryQuality={native_candidate:"Высокое разрешение",restoration_candidate:"Требуется восстановление",unknown:"Не подтверждено"};
-const agentLabels={documented:"Указан в метаданных",unknown:"Не установлено"};
+const agentLabels={documented:"С контрастом",absent:"Без контраста",unknown:"Без отметки о контрасте"};
 const seriesData=c=>({series_id:c.series_id,format:c.format,count:c.handles.length,exam_date:c.exam_date,contrast:c.contrast,agent:c.agent,acquisition:c.acquisition,shape:c.shape,voxel_mm:c.voxel_mm,thickness_mm:c.thickness_mm,quality:c.quality,recommendation:c.recommendation,reason:c.reason,selectable:c.selectable,...(c.synthetic?{synthetic:true}:{})});
 function selectSeries(){
   const c=$( "series").value===""?null:choices[Number($("series").value)];
@@ -74,34 +74,56 @@ function selectSeries(){
   $("method").value=c?.recommendation||"supersynth";
   $("selectionInfo").textContent=c?[
     inventoryReasons[c.reason],c.exam_date?"Дата из заголовка / sidecar":catalogDate?"Дата предложена по метаданным исследования; подтвердите": "Дата не определена; укажите по оригиналу",
-    "Контрастный препарат: "+agentLabels[c.agent],"Контраст и дату подтвердите; метод можно изменить."
+    "Контраст: "+agentLabels[c.agent],c.synthetic?"Синтетическая серия: повторный расчёт как оригинала недоступен.":"Сигнал и дату подтвердите; метод можно изменить."
   ].join(" · "):"";
   $("consent").checked=false;$("retain").checked=false;enabled();
 }
 $("series").addEventListener("change",selectSeries);
+function studyArtifacts(reports,id){return (reports||[]).filter(r=>r.study_id===id&&validId(r.id)&&["supersynth","synthsr"].includes(r.method)&&r.reconstruction?.available===true);}
 function renderInventory(){
+  const previous=$("series").value;
   clear("series");$("series").add(new Option("Выбрать серию",""));clear("inventory");
   const tableEl=node("table"),head=node("thead"),tr=node("tr");
-  for(const name of ["Серия / дата","Сигнал / препарат","Геометрия","Рекомендация"])tr.append(node("th",name));
+  for(const name of ["Серия / дата","Сигнал / контраст","Геометрия вокселей","Рекомендация / действия"])tr.append(node("th",name));
   head.append(tr);tableEl.append(head);const tbody=node("tbody");
   choices.forEach((c,i)=>{
     const geom=c.voxel_mm?c.voxel_mm.join(" × ")+" мм": "—";
     const option=new Option((c.quality==="native_candidate"?"● ":c.quality==="restoration_candidate"?"▲ ":"? ")+c.label+(c.synthetic?" · Синтетические данные":"")+" · "+c.contrast+" · "+geom,String(i));
-    option.disabled=!c.selectable;option.className="quality-"+c.quality;$("series").add(option);
+    option.disabled=!c.selectable&&!c.synthetic;option.className="quality-"+c.quality;$("series").add(option);
     const row=node("tr");row.className="quality-"+c.quality;
     const a=node("td"),b=node("td"),g=node("td"),q=node("td");
     a.append(node("strong",c.label));
     if(c.synthetic){const badge=node("span","Синтетические данные");badge.className="synthetic-tag";a.append(badge);}
     a.append(node("p",c.exam_date||"Дата неизвестна"),node("p",(c.handles?.length??c.count)+" файл(ов)"+(Number.isFinite(c.size)?" · "+(c.size/1024**2).toFixed(1)+" МиБ":"")));
     b.append(node("strong",(c.contrast==="unknown"?"Не определён":c.contrast)+" / "+c.acquisition),node("p",agentLabels[c.agent]));
-    g.append(node("strong",geom),node("p",c.shape?c.shape.join(" × "):"Размеры неизвестны"));
+    g.append(node("strong",geom),node("p",c.shape?c.shape.join(" × ")+" вокс.":"Размеры неизвестны"));
     if(c.thickness_mm)g.append(node("p","Толщина: "+c.thickness_mm+" мм"));
     const tag=node("strong",inventoryQuality[c.quality]);tag.className="quality-label";
     q.append(tag,node("p",inventoryReasons[c.reason]));
-    if(c.selectable){const btn=node("button","Выбрать");btn.type="button";btn.addEventListener("click",()=>{if(scanning||uploading||catalogBusy)return;$("series").value=String(i);selectSeries();});q.append(btn);}
+    const actions=node("div");actions.className="series-actions";
+    const btn=node("button","Выбрать");btn.type="button";btn.disabled=!c.selectable&&!c.synthetic;btn.addEventListener("click",()=>{if(scanning||uploading||catalogBusy||exporting)return;$("series").value=String(i);selectSeries();});actions.append(btn);q.append(actions);
     row.append(a,b,g,q);tbody.append(row);
   });
+  const artifacts=studyArtifacts(state.reports,studyId);
+  for(const r of artifacts){
+    const row=node("tr"),a=node("td"),b=node("td"),g=node("td"),q=node("td");
+    a.append(node("strong",methodNames[r.method]+" · "+r.id.slice(0,8)));
+    const badge=node("span","Синтетические данные");badge.className="synthetic-tag";a.append(badge);
+    a.append(node("p",r.exam_date),node("p","На VDS · "+(r.reconstruction.bytes/1024**2).toFixed(1)+" МиБ"));
+    b.append(node("strong","T1 / синтез"),node("p","Контраст не применим"));
+    const geo=r.reconstruction_geometry;
+    g.append(node("strong",geo?.voxel_mm?.join(" × ")?geo.voxel_mm.join(" × ")+" мм":"—"),node("p",geo?.shape?.join(" × ")?geo.shape.join(" × ")+" вокс.":"Геометрия не записана"));
+    q.append(node("p","Восстановленное изображение; не оригинал"));
+    const actions=node("div");actions.className="series-actions";
+    for(const [label,action] of [["Выбрать","open"],["Скачать","download"],["Удалить с VDS","delete"]]){
+      const btn=node("button",label);btn.type="button";if(action==="delete")btn.className="danger";
+      btn.addEventListener("click",safe(()=>artifactAction(r.id,action)));actions.append(btn);
+    }
+    q.append(actions);row.append(a,b,g,q);tbody.append(row);
+  }
+  renderedArtifacts=JSON.stringify(artifacts.map(r=>[r.id,r.reconstruction,r.reconstruction_geometry]));
   tableEl.append(tbody);$("inventory").append(tableEl);
+  $("series").value=previous!==""&&choices[Number(previous)]&&(choices[Number(previous)].selectable||choices[Number(previous)].synthetic)?previous:"";
   $("inventoryPanel").hidden=false;
   $("inventoryTitle").textContent=folder?"Каталог серий · локальное сканирование":"Каталог серий · зарегистрирован на VDS";
 }
@@ -137,7 +159,7 @@ function showRegisteredCatalog(saved){
   $("catalogStatus").textContent="Метаданные загружены с VDS. Изображения остаются на локальном носителе.";
   $("selectionInfo").textContent="";$("contrast").value="";$("exam").value=catalogDate||"";$("consent").checked=false;$("retain").checked=false;
   $("localReports").textContent="Подключите исходную папку для просмотра локальных отчётов.";
-  renderInventory();syncCatalogSelection();enabled();
+  $("series").value="";renderInventory();syncCatalogSelection();enabled();
 }
 function syncCatalogSelection(){
   const select=$("catalogSelect");
@@ -366,6 +388,7 @@ function showReport(r,server){
 async function refresh(){
   state=await api("/api/state");csrf=state.csrf;$("connection").textContent="VDS подключён";
   $("reportCount").textContent=state.reports.length;
+  if(catalog&&!scanning&&!catalogBusy&&!uploading&&!exporting&&renderedArtifacts!==JSON.stringify(studyArtifacts(state.reports,studyId).map(r=>[r.id,r.reconstruction,r.reconstruction_geometry])))renderInventory();
   clear("reportList");
   for(const r of state.reports){
     const row=node("div");row.className="report";
@@ -488,13 +511,10 @@ async function saveVerifiedReconstruction(dir,filename,blob,info){
   const file=await h.getFile();
   if(file.size!==info.bytes||await digestBlob(file)!==info.sha256)throw Error("Записанный файл не прошёл проверку SHA-256.");
 }
-$("saveReconstruction").addEventListener("click",safe(async()=>{
-  if($("saveReconstruction").disabled)return;
-  const r=currentReport,info=r.reconstruction,root=folder;
+async function exportReconstruction(r,root){
+  const info=r.reconstruction;
   if(!validId(r.id)||!["supersynth","synthsr"].includes(r.method)||info.filename!==r.method+"-"+r.id+".nii.gz"||
      !Number.isSafeInteger(info.bytes)||info.bytes<1||info.bytes>256*1024**2||!/^[a-f0-9]{64}$/.test(info.sha256))throw Error("Некорректное описание синтетического файла.");
-  catalogBusy=true;exporting=true;enabled();
-  try{
     const response=await fetch("/api/reconstruction/"+r.id,{cache:"no-store"});
     if(!response.ok||Number(response.headers.get("Content-Length"))!==info.bytes)throw Error("Синтетическое МРТ недоступно или размер изменился.");
     const blob=await response.blob();
@@ -505,8 +525,43 @@ $("saveReconstruction").addEventListener("click",safe(async()=>{
     const name=info.filename.replace(/\.nii\.gz$/,".json");
     try{const h=await dir.getFileHandle(name);if(await(await h.getFile()).text()!==sidecar)throw Error("Существующий JSON происхождения отличается; не перезаписываем.");}
     catch(e){if(e.name!=="NotFoundError")throw e;await writeFile(dir,name,sidecar);}
-    $("saved").textContent="Синтетическое МРТ сохранено и проверено: DunedinPACNI-synthetic/"+info.filename+". Повторно выберите папку для обновления каталога.";
-  }finally{catalogBusy=false;exporting=false;enabled();}
+    $("saved").textContent=$("catalogStatus").textContent="Синтетическое МРТ сохранено и проверено: DunedinPACNI-synthetic/"+info.filename+". Повторно выберите папку для обновления каталога.";
+
+}
+async function artifactAction(id,action){
+  if(scanning||uploading||catalogBusy||exporting)return;
+  const summary=studyArtifacts(state.reports,studyId).find(r=>r.id===id);
+  if(!summary)throw Error("Серверная копия больше недоступна.");
+  if(action==="delete"&&!confirm("Удалить только синтетический том "+summary.reconstruction.filename+" с VDS? Отчёт и локальные файлы сохранятся. Сначала скачайте том, если он нужен."))return;
+  catalogBusy=true;exporting=action==="download";enabled();
+  try{
+    let root=folder;
+    // Folder picker must run from the user gesture, before network requests.
+    if(action==="download"&&!root){
+      if(!window.showDirectoryPicker)throw Error("Подключите исходную папку в Chromium.");
+      root=await window.showDirectoryPicker({mode:"readwrite"});
+      const dir=await root.getDirectoryHandle("DunedinPACNI");
+      const file=await (await dir.getFileHandle("study.json")).getFile();
+      if(file.size>8192||JSON.parse(await file.text()).study_id!==summary.study_id)throw Error("Выберите исходную папку этого исследования.");
+    }
+    if(action==="delete"){
+      await api("/api/reconstruction-delete/"+id,{confirm:"DELETE"});
+      if(currentReport?.id===id)showReport(await api("/api/report/"+id),true);
+      $("catalogStatus").textContent="Серверная копия синтетического МРТ удалена.";
+    }else{
+      const r=await api("/api/report/"+id);
+      if(r.id!==id||r.study_id!==summary.study_id||!r.reconstruction?.available)throw Error("Серверная копия больше недоступна.");
+      if(action==="open"){showReport(r,true);tab("reports");}
+      else if(action==="download"){await exportReconstruction(r,root);}
+    }
+  }catch(e){if(e.name!=="AbortError")throw e;}
+  finally{catalogBusy=false;exporting=false;enabled();await refresh();}
+}
+$("saveReconstruction").addEventListener("click",safe(async()=>{
+  if($("saveReconstruction").disabled)return;
+  const r=currentReport,root=folder;
+  catalogBusy=true;exporting=true;enabled();
+  try{await exportReconstruction(r,root);}finally{catalogBusy=false;exporting=false;enabled();}
 }));
 $("deleteReconstruction").addEventListener("click",safe(async()=>{
   if($("deleteReconstruction").disabled)return;
@@ -514,7 +569,7 @@ $("deleteReconstruction").addEventListener("click",safe(async()=>{
   if(!confirm("Удалить только синтетический том на VDS? Сначала сохраните его локально. Отчёт и локальные файлы останутся."))return;
   catalogBusy=true;enabled();
   try{await api("/api/reconstruction-delete/"+r.id,{confirm:"DELETE"});showReport(await api("/api/report/"+r.id),true);$("saved").textContent="Серверная копия синтетического МРТ удалена.";}
-  finally{catalogBusy=false;enabled();}
+  finally{catalogBusy=false;enabled();await refresh();}
 }));
 
 $("download").addEventListener("click",()=>{if(!currentReport)return;const r={...currentReport};delete r.serverCopy;const url=URL.createObjectURL(new Blob([JSON.stringify(r,null,2)],{type:"application/json"}));const a=node("a");a.href=url;a.download="report-"+r.id+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});
