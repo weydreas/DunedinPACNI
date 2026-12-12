@@ -41,6 +41,27 @@ class CloudTests(unittest.TestCase):
             self.store.start(id);launch.assert_called_once()
         with self.assertRaises(ValueError):self.store.delete(id,"DELETE")
 
+
+    def test_processing_stage_is_independent_of_console_and_terminal_state(self):
+        import cloud_progress
+        self.request.update(method="supersynth")
+        job=self.create();id=job["id"];folder=self.store.job(id)
+        phase=lambda: next(j for j in self.store.list()["jobs"] if j["id"]==id)["pipeline_progress"]
+        self.assertIsNone(phase()["stage"])
+        self.assertEqual(len(phase()["stages"]),7)
+        cloud_progress.mark(folder,"supersynth","synthesis")
+        self.assertEqual(phase()["stage"],"synthesis")
+        (folder/"console.log").write_text("x"*70000)
+        self.assertEqual(phase()["stage"],"synthesis")
+        cloud_progress.mark(folder,"supersynth","invalid")
+        self.assertEqual(phase()["stage"],"synthesis")
+        (folder/"pipeline-progress.json").write_text("broken")
+        self.assertIsNone(phase()["stage"])
+        with mock.patch.object(cloud_progress.os,"replace",side_effect=OSError("test")):
+            cloud_progress.mark(folder,"supersynth","qc")
+        self.assertIsNone(phase()["stage"])
+        self.assertNotIn("synthesis",cloud_progress.stages("native"))
+
     def test_delete_is_scoped_and_explicit(self):
         j=self.create();id=j["id"];keep=self.root/"keep";keep.write_text("unchanged")
         with self.assertRaises(ValueError):self.store.delete(id,"no")
