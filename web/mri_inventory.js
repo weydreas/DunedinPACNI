@@ -24,7 +24,12 @@ function sequenceType(...values){
   const t1=/t1|mprage|mp.rage|bravo|spgr|mdeft|3d.?ir/.test(s),t2=/t2/.test(s);
   return t1===t2?"unknown":t1?"T1":"T2";
 }
-function agentStatus(s){return typeof s==="string"&&s.trim()&&!/^(none|no|n\/a|unknown|0|not applicable)$/i.test(s.trim())?"documented":"unknown";}
+function agentStatus(s){
+  if(typeof s!=="string"||!s.trim())return "unknown";
+  const v=s.trim();
+  if(/^(none|no|without contrast|no contrast)$/i.test(v))return "absent";
+  return /^(n\/a|unknown|0|not applicable)$/i.test(v)?"unknown":"documented";
+}
 function parseDicom(bytes,fileSize=bytes.byteLength){
   const b=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes),v=new DataView(b.buffer,b.byteOffset,b.byteLength);
   const text=(p,n)=>String.fromCharCode(...b.subarray(p,p+n)).replace(/[\0 ]+$/g,"").trim();
