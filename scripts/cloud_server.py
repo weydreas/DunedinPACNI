@@ -608,7 +608,7 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
             if not self.allowed(): return
             path=urlsplit(self.path).path
             try:
-                assets={"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/mri_inventory.js":("mri_inventory.js","text/javascript"),"/style.css":("style.css","text/css")}
+                assets={"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/mri_inventory.js":("mri_inventory.js","text/javascript"),"/brain_viewer.js":("brain_viewer.js","text/javascript"),"/style.css":("style.css","text/css")}
                 if path in assets:
                     name,mime=assets[path];self.respond(200,(CODE/"web"/name).read_bytes(),mime+"; charset=utf-8")
                 elif path=="/api/state": self.respond(200,dict(store.list(),csrf=csrf))

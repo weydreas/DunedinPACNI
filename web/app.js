@@ -16,9 +16,42 @@ async function api(path,body){
   const r=await fetch(path,{...init,cache:"no-store"});
   const data=await r.json();if(!r.ok)throw Error(data.error||"Ошибка сервера");return data;
 }
+const viewerTabs=new Map();
+let activeTab="local";
 function tab(name){
+  activeTab=name;
   for(const n of ["local","reports","models"]){$(n).hidden=n!==name;}
+  for(const [id,v] of viewerTabs)v.panel.hidden=id!==name;
   for(const b of document.querySelectorAll("[data-tab]")) b.classList.toggle("selected",b.dataset.tab===name);
+}
+function closeViewer(id){
+  const v=viewerTabs.get(id);if(!v)return;
+  v.controller.abort();v.panel.remove();v.header.remove();viewerTabs.delete(id);
+  if(activeTab===id)tab("local");
+}
+async function openViewer(r){
+  const id=r.id;
+  if(viewerTabs.has(id)){tab(id);return;}
+  if(viewerTabs.size>=4)throw Error("Закройте одну из четырёх вкладок просмотра.");
+  const header=node("span");header.className="viewer-tab";
+  const select=node("button",id.slice(0,8));select.type="button";select.dataset.tab=id;select.title=id;select.addEventListener("click",()=>tab(id));
+  const close=node("button","×");close.type="button";close.className="viewer-close";close.setAttribute("aria-label","Закрыть "+id.slice(0,8));close.addEventListener("click",()=>closeViewer(id));
+  header.append(select,close);$("brainNav").append(header);
+  const panel=node("section");panel.className="brain-viewer";
+  panel.append(node("h2",(methodNames[r.method]||r.method)+" · "+id.slice(0,8)));
+  const note=node("p","Синтетическое МРТ · исследовательский просмотр, не диагностический инструмент.");note.className="muted";panel.append(note);
+  const body=node("div");body.append(node("p","Загрузка и проверка NIfTI…"));panel.append(body);$("viewerHost").append(panel);
+  const controller=new AbortController(),v={header,panel,controller};viewerTabs.set(id,v);tab(id);
+  try{
+    const blob=await fetchReconstruction(r,controller.signal);
+    const volume=await BrainViewer.decodeGzip(blob,controller.signal);
+    if(viewerTabs.get(id)!==v)return;
+    body.replaceChildren();BrainViewer.mount(body,volume);
+  }catch(e){
+    if(viewerTabs.get(id)!==v)return;
+    body.replaceChildren(node("p","Не удалось открыть том: "+(e.message||String(e))));
+    const retry=node("button","Повторить");retry.type="button";retry.addEventListener("click",safe(()=>{closeViewer(id);return openViewer(r);}));body.append(retry);
+  }
 }
 for(const b of document.querySelectorAll("[data-tab]")) b.addEventListener("click",()=>tab(b.dataset.tab));
 function enabled(){
@@ -135,7 +168,7 @@ function renderInventory(){
     g.append(node("strong",geo?.voxel_mm?.join(" × ")?geo.voxel_mm.join(" × ")+" мм":"—"),node("p",geo?.shape?.join(" × ")?geo.shape.join(" × ")+" вокс.":"Геометрия не записана"));
     q.append(node("p","Восстановленное изображение; не оригинал"));
     const actions=node("div");actions.className="series-actions";
-    for(const [label,action] of [["Выбрать","open"],["Скачать","download"],["Удалить с VDS","delete"]]){
+    for(const [label,action] of [["Открыть","view"],["Выбрать","open"],["Скачать","download"],["Удалить с VDS","delete"]]){
       const btn=node("button",label);btn.type="button";if(action==="delete")btn.className="danger";
       btn.addEventListener("click",safe(()=>artifactAction(r.id,action)));actions.append(btn);
     }
@@ -468,7 +501,6 @@ function showReport(r,server){
 }
 async function refresh(){
   state=await api("/api/state");csrf=state.csrf;$("connection").textContent="VDS подключён";
-  $("reportCount").textContent=state.reports.length;
   if(catalog&&!scanning&&!catalogBusy&&!uploading&&!exporting&&renderedArtifacts!==artifactSignature(studyArtifacts(state.reports,studyId)))renderInventory();
   clear("reportList");
   for(const r of state.reports){
@@ -624,13 +656,26 @@ async function saveVerifiedReconstruction(dir,filename,blob,info){
   const file=await h.getFile();
   if(file.size!==info.bytes||await digestBlob(file)!==info.sha256)throw Error("Записанный файл не прошёл проверку SHA-256.");
 }
-async function exportReconstruction(r,root){
+async function fetchReconstruction(r,signal){
   const info=r.reconstruction;
-  if(!validId(r.id)||!["supersynth","synthsr"].includes(r.method)||info.filename!==r.method+"-"+r.id+".nii.gz"||
+  if(!validId(r.id)||!["supersynth","synthsr"].includes(r.method)||!info||info.available!==true||info.filename!==r.method+"-"+r.id+".nii.gz"||
      !Number.isSafeInteger(info.bytes)||info.bytes<1||info.bytes>256*1024**2||!/^[a-f0-9]{64}$/.test(info.sha256))throw Error("Некорректное описание синтетического файла.");
-    const response=await fetch("/api/reconstruction/"+r.id,{cache:"no-store"});
-    if(!response.ok||Number(response.headers.get("Content-Length"))!==info.bytes)throw Error("Синтетическое МРТ недоступно или размер изменился.");
-    const blob=await response.blob();
+  const response=await fetch("/api/reconstruction/"+r.id,{cache:"no-store",signal});
+  if(!response.ok||Number(response.headers.get("Content-Length"))!==info.bytes)throw Error("Синтетическое МРТ недоступно или размер изменился.");
+  const blob=await response.blob();
+  if(blob.size!==info.bytes||await digestBlob(blob)!==info.sha256)throw Error("Проверка SHA-256 синтетического МРТ не прошла.");
+  return blob;
+}
+async function downloadReconstruction(r){
+  const blob=await fetchReconstruction(r),url=URL.createObjectURL(blob);
+  try{
+    const a=node("a");a.href=url;a.download=r.reconstruction.filename;document.body.append(a);
+    try{a.click();}finally{a.remove();}
+    $("catalogStatus").textContent="Файл проверен и передан браузеру для скачивания: "+r.reconstruction.filename;
+  }finally{setTimeout(()=>URL.revokeObjectURL(url),60000);}
+}
+async function exportReconstruction(r,root){
+    const info=r.reconstruction,blob=await fetchReconstruction(r);
     const dir=await root.getDirectoryHandle("DunedinPACNI-synthetic",{create:true});
     await saveVerifiedReconstruction(dir,info.filename,blob,info);
     const sidecar=JSON.stringify({StudyDate:r.exam_date,SeriesDescription:r.method+" synthetic T1",ImageType:["DERIVED","SYNTHETIC"],Synthetic:true,
@@ -646,18 +691,11 @@ async function artifactAction(id,action){
   const summary=studyArtifacts(state.reports,studyId).find(r=>r.id===id);
   if(!summary)throw Error("Серверная копия больше недоступна.");
   if(action==="delete"&&!confirm("Удалить только синтетический том "+summary.reconstruction.filename+" с VDS? Отчёт и локальные файлы сохранятся. Сначала скачайте том, если он нужен."))return;
+  if(action==="view"){await openViewer(summary);return;}
   catalogBusy=true;exporting=action==="download";enabled();
   try{
-    let root=folder;
-    // Folder picker must run from the user gesture, before network requests.
-    if(action==="download"&&!root){
-      if(!window.showDirectoryPicker)throw Error("Подключите исходную папку в Chromium.");
-      root=await window.showDirectoryPicker({mode:"readwrite"});
-      const dir=await root.getDirectoryHandle("DunedinPACNI");
-      const file=await (await dir.getFileHandle("study.json")).getFile();
-      if(file.size>8192||JSON.parse(await file.text()).study_id!==summary.study_id)throw Error("Выберите исходную папку этого исследования.");
-    }
-    if(action==="delete"){
+    if(action==="download"){await downloadReconstruction(summary);}
+    else if(action==="delete"){
       await api("/api/reconstruction-delete/"+id,{confirm:"DELETE"});
       if(currentReport?.id===id)showReport(await api("/api/report/"+id),true);
       $("catalogStatus").textContent="Серверная копия синтетического МРТ удалена.";
@@ -665,7 +703,6 @@ async function artifactAction(id,action){
       const r=await api("/api/report/"+id);
       if(r.id!==id||r.study_id!==summary.study_id||!r.reconstruction?.available)throw Error("Серверная копия больше недоступна.");
       if(action==="open"){showReport(r,true);tab("reports");}
-      else if(action==="download"){await exportReconstruction(r,root);}
     }
   }catch(e){if(e.name!=="AbortError")throw e;}
   finally{catalogBusy=false;exporting=false;enabled();await refresh();}

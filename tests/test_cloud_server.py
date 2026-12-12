@@ -361,6 +361,8 @@ class CloudTests(unittest.TestCase):
                 path="/api/reconstruction/"+id
                 hdr={"Authorization":"Basic "+base64.b64encode(b"pacni:good").decode()}
                 self.assertEqual(request("GET",path)[0],401)
+                self.assertEqual(request("GET","/brain_viewer.js")[0],401)
+                self.assertEqual(request("GET","/brain_viewer.js",hdr)[0],200)
                 self.assertEqual(request("GET",path,hdr),(200,data,"no-store"))
                 self.assertEqual(request("GET","/api/reconstruction/../auth.json",hdr)[0],400)
                 delete="/api/reconstruction-delete/"+id
