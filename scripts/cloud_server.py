@@ -182,12 +182,14 @@ def clean_catalog(req):
     rows=req["series"];require(isinstance(rows,list) and 1<=len(rows)<=300)
     result=[];seen=set();total=0
     for row in rows:
-        require(isinstance(row,dict) and CATALOG_KEYS<=set(row)<=CATALOG_KEYS|{"synthetic"})
+        require(isinstance(row,dict) and CATALOG_KEYS<=set(row)<=CATALOG_KEYS|{"synthetic","size_bytes"})
         synthetic=row.get("synthetic",False);require(type(synthetic)==bool)
         sid=checked_id(row["series_id"]);require(sid not in seen);seen.add(sid)
         fmt=enum(row["format"],{"nifti","dicom"})
         count=row["count"];require(type(count)==int and 1<=count<=6000 and (fmt!="nifti" or count==1))
         total+=count;require(total<=6000)
+        size=row.get("size_bytes")
+        if "size_bytes" in row: require(type(size)==int and 0<size<=2**53-1)
         exam=row["exam_date"]
         if exam is not None:
             require(isinstance(exam,str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}",exam)))
@@ -215,7 +217,8 @@ def clean_catalog(req):
         if synthetic: require(not selectable and quality=="unknown" and rec is None)
         result.append(dict(series_id=sid,format=fmt,count=count,exam_date=exam,contrast=contrast,agent=agent,
                            acquisition=acquisition,shape=shape,voxel_mm=voxel,thickness_mm=thickness,
-                           quality=quality,recommendation=rec,reason=reason,selectable=selectable,**({"synthetic":True} if synthetic else {})))
+                           quality=quality,recommendation=rec,reason=reason,selectable=selectable,**({"synthetic":True} if synthetic else {}),
+                           **({"size_bytes":size} if size is not None else {})))
     return dict(schema=1,study_id=study,catalog_id=revision,homogeneity=homogeneous,series=result,
                 source="client_header_inventory_unverified",saved_utc=now(),**({"patient_code":patient_code} if patient_code else {}))
 
@@ -245,7 +248,27 @@ class Store:
     def save_catalog(self,req):
         clean=clean_catalog(req)
         with self.lock:
-            write(self.catalogs/(clean["study_id"]+".json"),clean)
+            path=self.catalogs/(clean["study_id"]+".json")
+            if path.is_symlink(): raise ValueError("Unsafe catalog path")
+            if path.exists():
+                old=read(path)
+                if old["catalog_id"]!=clean["catalog_id"] or old["study_id"]!=clean["study_id"]:
+                    raise ValueError("Existing catalog cannot be replaced; reconnect and reindex it")
+                if old["schema"]!=clean["schema"] or old["homogeneity"]!=clean["homogeneity"]:
+                    raise ValueError("Catalog identity or homogeneity changed")
+                if old.get("patient_code") and old.get("patient_code")!=clean.get("patient_code"):
+                    raise ValueError("Catalog patient identity changed")
+                incoming={r["series_id"]:r for r in clean["series"]}
+                merged=[]
+                for row in old["series"]:
+                    new=incoming.pop(row["series_id"],None)
+                    if new is None or any(new.get(k)!=v for k,v in row.items() if k!="size_bytes"):
+                        raise ValueError("Reindex would remove or modify an existing series")
+                    if "size_bytes" in row and new.get("size_bytes",row["size_bytes"])!=row["size_bytes"]:
+                        raise ValueError("Previously registered series size changed")
+                    merged.append({**row,**new})
+                clean={**old,**clean,"series":merged+list(incoming.values())}
+            write(path,clean)
         return {"catalog_id":clean["catalog_id"],"saved_utc":clean["saved_utc"]}
 
     def list_catalogs(self):
