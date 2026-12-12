@@ -1,7 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
 let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
-let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="";
+let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",pendingFolder=null;
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
 const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",clinical:"Recon-all-clinical"};
@@ -26,6 +26,9 @@ function enabled(){
   $("catalogSelect").disabled=scanning||uploading||catalogBusy;
   $("catalogReconnect").hidden=Boolean(folder)||!catalog||!catalogSaved;
   $("catalogReconnect").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy;
+  $("reconnectNearRun").hidden=$("catalogReconnect").hidden;
+  $("reconnectNearRun").disabled=$("catalogReconnect").disabled;
+  for(const id of ["catalogReconnect","reconnectNearRun"])$(id).textContent=pendingFolder?"Разрешить доступ к сохранённой папке":"Подключить исходную папку исследования";
   $("series").disabled=scanning||uploading||catalogBusy;
   for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
   $("save").disabled=scanning||uploading||catalogBusy||exporting||!currentReport||!folder||studyId!==currentReport.study_id;
@@ -136,8 +139,35 @@ function savedDate(c){
   const dates=new Set(c.series.map(s=>s.exam_date).filter(Boolean));
   return c.homogeneity!=="mixed"&&dates.size===1?[...dates][0]:null;
 }
+// Handles are structured-cloned into origin-local IndexedDB, never sent to VDS.
+async function folderStorage(id,handle){
+  if(!validId(id)||!window.indexedDB)return null;
+  let db;
+  try{
+    db=await new Promise((resolve,reject)=>{
+      const req=window.indexedDB.open("pacni-study-folders",1);
+      req.onupgradeneeded=()=>{req.result.createObjectStore("folders");};
+      req.onsuccess=()=>resolve(req.result);
+      req.onerror=()=>reject(req.error);
+      req.onblocked=()=>reject(Error("Local folder storage blocked"));
+    });
+    return await new Promise((resolve,reject)=>{
+      const tx=db.transaction("folders",handle?"readwrite":"readonly"),store=tx.objectStore("folders");
+      const req=handle?store.put(handle,id):store.get(id);
+      tx.oncomplete=()=>resolve(handle?true:req.result||null);
+      tx.onabort=tx.onerror=()=>reject(tx.error||req.error||Error("Local folder storage failed"));
+    });
+  }catch(_){return null;}finally{if(db)db.close();}
+}
+async function rememberedFolder(id){
+  const h=await folderStorage(id);
+  return h?.kind==="directory"?h:null;
+}
+async function folderPermission(handle){
+  try{return await handle.queryPermission({mode:"readwrite"});}catch(_){return "denied";}
+}
 function clearStudy(){
-  folder=null;studyId=null;catalog=null;catalogDate=null;catalogSaved=false;choices=[];
+  pendingFolder=null;folder=null;studyId=null;catalog=null;catalogDate=null;catalogSaved=false;choices=[];
   $("catalogSelect").value="";
   $("folder").textContent="Исследование не выбрано.";
   clear("inventory");$("inventoryPanel").hidden=true;
@@ -152,7 +182,7 @@ function clearStudy(){
 }
 function showRegisteredCatalog(saved){
   if(!saved||!validId(saved.study_id)||!validId(saved.catalog_id)||!Array.isArray(saved.series))throw Error("Некорректный зарегистрированный каталог");
-  folder=null;studyId=saved.study_id;catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
+  pendingFolder=null;folder=null;studyId=saved.study_id;catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
   choices=saved.series.map((s,i)=>({...s,label:"Серия "+(i+1)+" · "+s.format.toUpperCase()+" · "+s.series_id.slice(0,8)}));
   $("folder").textContent="Зарегистрированный каталог · "+displayDate(catalogDate)+" · МРТ мозга"+(saved.patient_code?" · ID "+saved.patient_code.slice(0,12):"");
   $("sourceInfo").textContent="Снимки не подключены. Для расчёта или сохранения отчёта рядом с МРТ подключите исходную папку.";
@@ -183,18 +213,36 @@ async function changeCatalog(id){
   if(scanning||uploading||catalogBusy){syncCatalogSelection();return;}
   if(id==="__none__"){clearStudy();return;}
   if(!validId(id)){syncCatalogSelection();return;}
+  const existing=studyId===id?folder:null;
+  let saved=null,autoHandle=null;
   catalogBusy=true;enabled();
-  try{const saved=await api("/api/catalog/"+id);if(saved.study_id!==id)throw Error("ID каталога не совпадает");showRegisteredCatalog(saved);}
-  finally{catalogBusy=false;syncCatalogSelection();enabled();}
+  try{
+    saved=await api("/api/catalog/"+id);
+    if(saved.study_id!==id)throw Error("ID каталога не совпадает");
+    showRegisteredCatalog(saved);
+    const handle=existing||await rememberedFolder(id);
+    if(handle){
+      const permission=await folderPermission(handle);
+      if(permission==="granted")autoHandle=handle;
+      else if(permission==="prompt"){
+        pendingFolder=handle;
+        $("sourceInfo").textContent="Исходная папка запомнена. Подтвердите доступ браузера, чтобы подключить её без повторного выбора.";
+      }else $("sourceInfo").textContent="Доступ к сохранённой папке недоступен. Подключите исходную папку повторно.";
+    }
+  }finally{catalogBusy=false;syncCatalogSelection();enabled();}
+  if(autoHandle){
+    try{await openFolder(saved,autoHandle);}
+    catch(_){$("sourceInfo").textContent="Автоматическое подключение не удалось. Проверьте носитель и подключите исходную папку повторно.";}
+  }
 }
 $("catalogSelect").addEventListener("change",safe(()=>changeCatalog($("catalogSelect").value)));
-async function openFolder(expected=null){
+async function openFolder(expected=null,provided=null){
   if(scanning||uploading||catalogBusy)return;
-  if(!window.showDirectoryPicker)throw Error("Нужен Chromium-браузер и безопасный контекст (HTTPS или localhost).");
+  if(!provided&&!window.showDirectoryPicker)throw Error("Нужен Chromium-браузер и безопасный контекст (HTTPS или localhost).");
   scanning=true;enabled();
   let selected;
   try{
-    selected=await window.showDirectoryPicker({mode:"readwrite"});
+    selected=provided||await window.showDirectoryPicker({mode:"readwrite"});
     if(expected){
       const privateFolder=await selected.getDirectoryHandle("DunedinPACNI");
       const file=await (await privateFolder.getFileHandle("study.json")).getFile();
@@ -203,7 +251,7 @@ async function openFolder(expected=null){
       if(identity.study_id!==expected.study_id)throw Error("Это другая папка. Выберите исходную папку зарегистрированного исследования.");
     }
   }catch(e){scanning=false;enabled();if(e.name==="AbortError")return;throw e;}
-  catalog=null;catalogDate=null;catalogSaved=false;folder=selected;studyId=null;choices=[];clear("series");clear("inventory");
+  pendingFolder=null;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;studyId=null;choices=[];clear("series");clear("inventory");
   if(!expected)$("catalogSelect").value="";
   $("inventoryPanel").hidden=true;$("catalogStatus").textContent="";$("selectionInfo").textContent="";$("exam").value="";$("contrast").value="";$("consent").checked=false;$("retain").checked=false;
   $("folder").textContent="Подключено: "+folder.name;clear("localReports");enabled();
@@ -299,6 +347,8 @@ async function openFolder(expected=null){
     $("sourceInfo").textContent="Найдены серии: "+choices.length+" · прочие файлы: "+ignored+" · "+(mixed?"Разные исследования, даты или PatientID: выберите одну папку исследования":homogeneity==="single_study"?"Один обнаруженный DICOM Study UID; принадлежность NIfTI отдельно не доказана":"Однородность всего исследования не подтверждена");
     $("catalogStatus").textContent=catalogSaved?"Исходная папка подключена. Состав и метаданные совпадают с зарегистрированным каталогом.":expected?"Исходная папка подключена, но сохранённая привязка не подтверждена. Проверьте и зарегистрируйте новый каталог.":"Каталог сохранён локально: DunedinPACNI/series-catalog.json. На VDS пока не передан.";
     await localIndex();
+    const remembered=await folderStorage(studyId,folder);
+    if(!remembered)$("catalogStatus").textContent+=" Браузер не сохранил доступ к папке для следующего сеанса.";
   }catch(e){
     if(expected)showRegisteredCatalog(expected);
     else{choices=[];catalog=null;catalogDate=null;clear("series");$("inventoryPanel").hidden=true;$("sourceInfo").textContent="Сканирование не завершено.";}
@@ -306,7 +356,21 @@ async function openFolder(expected=null){
   }finally{scanning=false;syncCatalogSelection();enabled();}
 }
 $("pick").addEventListener("click",safe(()=>openFolder()));
-$("catalogReconnect").addEventListener("click",safe(()=>openFolder(catalogSaved&&!folder?catalog:null)));
+async function reconnectFolder(){
+  if(scanning||uploading||catalogBusy||!catalogSaved||folder||!catalog)return;
+  const expected=catalog,handle=pendingFolder;
+  if(!handle){await openFolder(expected);return;}
+  // requestPermission must be called directly from a user click.
+  let permission;
+  catalogBusy=true;enabled();
+  try{permission=await handle.requestPermission({mode:"readwrite"});}
+  catch(_){permission="denied";}
+  finally{catalogBusy=false;enabled();}
+  pendingFolder=null;enabled();
+  if(permission==="granted"){await openFolder(expected,handle);return;}
+  $("sourceInfo").textContent="Доступ не предоставлен. Нажмите «Подключить исходную папку исследования», чтобы выбрать её вручную.";
+}
+for(const id of ["catalogReconnect","reconnectNearRun"])$(id).addEventListener("click",safe(reconnectFolder));
 $("catalogSave").addEventListener("click",safe(async()=>{
   if(!folder||!catalog||scanning||uploading||catalogBusy)return;
   if(!confirm("Зарегистрировать на VDS каталог с датами, техническими параметрами и псевдонимным ID пациента (если определён)? Имена, исходный PatientID, описания, DICOM UID и снимки не передаются. Каталог содержит чувствительные данные."))return;
