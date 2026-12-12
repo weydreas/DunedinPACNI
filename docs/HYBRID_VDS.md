@@ -200,3 +200,24 @@ The contrast column distinguishes documented administration, explicit absence,
 and absence of information. Old catalogs without a positive or negative tag
 remain unknown. The voxel geometry column reports in-plane spacing and slice
 step separately from slice thickness.
+
+
+### Remembered source folders and processing progress
+
+After a successful local scan, the browser stores the authorized directory handle
+in origin-local IndexedDB under the study ID. The handle and local path are
+never uploaded. Selecting a registered catalog reuses an already attached folder
+or attempts to recover its saved handle. If read/write permission is granted,
+the application reconnects and performs the existing study-ID and revision checks
+automatically. If permission needs renewal, use the access button (also next to
+Run); if denied, missing, or the drive has been disconnected, select the folder
+manually. Pre-existing registered catalogs need one successful folder connection
+in this version to remember their handle. Browser profile/site data changes can
+invalidate the link. Reconnection never starts an upload or calculation.
+
+After file transfer, the UI shows completed processing stages (not elapsed
+work/time percentage) and an indeterminate indicator for the active stage.
+The phase marker is stored in private per-job metadata independent of console
+log truncation. Existing FreeSurfer timing estimates remain separate; no
+numerical inference percentage is fabricated for SuperSynth. Failed, interrupted
+and PACNI-blocked jobs do not display successful completion.
