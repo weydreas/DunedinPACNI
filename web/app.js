@@ -1,7 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
 let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
-let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",pendingFolder=null;
+let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",pendingFolder=null,processingJob="";
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
 const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",clinical:"Recon-all-clinical"};
@@ -174,7 +174,7 @@ function clearStudy(){
   clear("series");$("series").add(new Option("Выберите папку или каталог",""));$("series").value="";
   for(const id of ["sourceInfo","catalogStatus","selectionInfo","uploadText","saved"])$(id).textContent="";
   $("exam").value="";$("contrast").value="";$("method").value="supersynth";$("consent").checked=false;$("retain").checked=false;
-  $("upload").hidden=true;$("upload").value=0;
+  $("upload").hidden=true;$("upload").value=0;processingJob="";$("processing").hidden=true;
   $("localReports").textContent="Подключите папку.";
   currentReport=null;$("detail").hidden=true;clear("metrics");$("detailTitle").textContent="";
   // No server mutation, no job cancellation and no disk writes.
@@ -413,9 +413,9 @@ $("run").addEventListener("click",safe(async()=>{
     if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==request.method?" Метод отличается от рекомендации каталога.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS до отдельного удаления.":"")))return;
     $("upload").hidden=false;$("upload").value=0;
     const job=await api("/api/job",{...request,count:files.length,bytes:total});
-    selectedJob=job.id;let previous=0;
+    selectedJob=job.id;processingJob=job.id;let previous=0;
     for(let i=0;i<files.length;i++){await uploadFile(job.id,i+1,files[i],previous,total);previous+=files[i].size;}
-    await api("/api/start/"+job.id,{});$("uploadText").textContent="Передача завершена. Расчёт запущен на сервере.";
+    await api("/api/start/"+job.id,{});$("upload").value=100;$("uploadText").textContent="Передача завершена. Расчёт запущен на сервере.";
   }finally{uploading=false;await refresh();enabled();}
 }));
 function table(parent,headers,rows){
@@ -465,7 +465,7 @@ async function refresh(){
   $("jobs").value=state.jobs.some(x=>x.id===old)?old:(state.active||state.jobs[0]?.id||"");selectedJob=$("jobs").value;
   $("active").textContent=state.interrupted?"Есть прерванная задача. Проверьте контейнеры, затем удалите её.":state.active?"Активная задача: "+state.active:"Нет активной задачи";
   if(currentReport?.serverCopy&&!state.reports.some(r=>r.id===currentReport.id)){currentReport=null;$("detail").hidden=true;}
-  enabled();await jobOutput();
+  enabled();renderProcessingProgress();await jobOutput();
   const model=state.jobs.find(x=>x.kind==="model"&&x.action==="status"&&x.state!=="running");
   if(model&&model.id!==modelOutputId){$("modelOutput").textContent=(await api("/api/output/"+model.id)).output;modelOutputId=model.id;}
   if(!model){$("modelOutput").textContent="Нажмите «Проверить модели».";modelOutputId="";}
@@ -541,9 +541,41 @@ function progressBars(output){
   const stage=last.find(x=>x.startsWith("Last stage:"));const eta=last.find(x=>x.startsWith("Estimated remaining:"));
   $("stage").textContent=[stage,eta].filter(Boolean).join(" · ")||lines.filter(Boolean).slice(-1)[0]||"";
 }
+
+const pipelineLabels={prepare:"Подготовка окружения",input:"Проверка и конвертация снимков",synthesis:"Нейросетевая реконструкция",morphometry:"Морфометрия FreeSurfer",qc:"Проверка морфометрии",score:"Расчёт DunedinPACNI",publish:"Сохранение результата"};
+function pipelineView(j){
+  if(!j||j.kind==="model"||!["running","complete","pacni_blocked","failed","interrupted"].includes(j.state))return null;
+  const phase=j.pipeline_progress,plan=phase?.stages;
+  const index=Array.isArray(plan)?plan.indexOf(phase.stage):-1;
+  const terminal=j.state!=="running";
+  if(j.state==="complete")return {label:"Обработка завершена"+(j.scratch_removed===false?" · Проверьте сохранение и очистку":""),
+    value:Array.isArray(plan)&&plan.length?plan.length:1,max:Array.isArray(plan)&&plan.length?plan.length:1,detail:"Отчёт готов."};
+  if(terminal)return {label:j.state==="pacni_blocked"?"Обработка завершена без подтверждённого PACNI":j.state==="failed"?"Ошибка обработки":"Обработка прервана",detail:"Откройте диагностику или отчёт.",...(index>=0?{value:index,max:plan.length}:{})};
+  if(index<0)return {label:"Обработка на VDS",detail:"Текущий этап пока неизвестен.",active:true};
+  return {label:"Этап "+(index+1)+" из "+plan.length+" · "+(pipelineLabels[phase.stage]||"Обработка"),
+    value:index,max:plan.length,active:true,detail:"Завершено этапов: "+index+" из "+plan.length+". Шкала не отражает долю времени."};
+}
+function renderPipelinePanel(id,j){
+  const panel=$(id),v=pipelineView(j);
+  clear(id);panel.hidden=!v;if(!v)return;
+  panel.append(node("strong",v.label));
+  if(v.value!==undefined){
+    const p=node("progress");p.max=v.max;p.value=v.value;p.setAttribute("aria-label","Завершённые этапы обработки");panel.append(p);
+  }
+  if(v.active){
+    const p=node("progress");p.setAttribute("aria-label","Текущий этап выполняется; точный процент неизвестен");panel.append(p);
+  }
+  panel.append(node("p",v.detail));
+}
+function renderProcessingProgress(){
+  const local=state.jobs.find(j=>j.id===processingJob&&j.study_id===studyId)||state.jobs.find(j=>j.id===state.active&&j.study_id===studyId);
+  renderPipelinePanel("processing",local);
+}
+
 async function jobOutput(){
-  if(!selectedJob){clear("bars");$("output").textContent="";$("stage").textContent="";return;}
+  if(!selectedJob){renderPipelinePanel("pipelineProgress",null);clear("bars");$("output").textContent="";$("stage").textContent="";return;}
   const j=state.jobs.find(x=>x.id===selectedJob);
+  renderPipelinePanel("pipelineProgress",j);
   const data=await api("/api/output/"+selectedJob);$("output").textContent=data.output;
   if(!renderModelProgress(data.output,j))progressBars(data.output);if(j&&["complete","pacni_blocked"].includes(j.state))$("stage").textContent="Расчёт завершён: "+j.state+". Откройте вкладку отчётов."+(j.scratch_removed===false?" Временные файлы ещё не удалены; проверьте задачу.":"");
 }
