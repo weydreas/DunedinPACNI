@@ -53,6 +53,7 @@ class CloudTests(unittest.TestCase):
         req=dict(self.request,catalog_id=catalog,series_id=series,retain_source=True)
         with mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
             j=self.store.create(req)
+            with self.assertRaises(ValueError):self.store.delete_catalog(study,"DELETE")
             self.store.upload(j["id"],1,4,io.BytesIO(b"data"))
             with mock.patch.object(self.store,"launch"):
                 self.store.start(j["id"])
