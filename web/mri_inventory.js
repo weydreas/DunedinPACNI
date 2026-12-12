@@ -1,0 +1,184 @@
+/* Local, bounded header inventory. No network, no pixel decoding, no patient tags. */
+"use strict";
+const MRIInventory=(()=>{
+const LIMIT=2*1024*1024, UID=/^[0-9]+(?:\.[0-9]+)+$/, MR="1.2.840.10008.5.1.4.1.1.4";
+const longVR=new Set(["OB","OD","OF","OL","OV","OW","SQ","SV","UC","UN","UR","UT","UV"]);
+const shortVR=new Set(["AE","AS","AT","CS","DA","DS","DT","FD","FL","IS","LO","LT","PN","SH","SL","SS","ST","TM","UI","UL","US"]);
+const fields={"00080016":"sopClass","00080018":"sop","00080020":"date","00080060":"modality","00080008":"imageType","0008103e":"description","00181030":"protocol","00180024":"sequence","00180023":"acquisition","00180010":"agent","00180050":"thickness","00180088":"spacing","00180080":"tr","00180081":"te","00180082":"ti","0020000d":"study","0020000e":"series","00200052":"frame","00200032":"position","00200037":"orientation","00280008":"frames","00280010":"rows","00280011":"cols","00280030":"pixel"};
+const finite=(x)=>typeof x==="number"&&Number.isFinite(x);
+const positive=(x)=>finite(x)&&x>0;
+const number=x=>typeof x==="string"&&x.trim()!==""&&Number.isFinite(Number(x))?Number(x):null;
+const vector=(s,n)=>{const a=String(s||"").split("\\").map(number);return a.length===n&&a.every(finite)?a:null;};
+const round=x=>Math.round(x*1000)/1000;
+const equal=(a,b,tol=.001)=>a&&b&&a.length===b.length&&a.every((x,i)=>Math.abs(x-b[i])<=tol);
+function dateValue(s){
+  const m=String(s||"").match(/^(\d{4})-?(\d{2})-?(\d{2})$/);
+  if(!m)return null;
+  const iso=m.slice(1).join("-"),d=new Date(iso+"T00:00:00Z");
+  return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===iso?iso:null;
+}
+function sequenceType(...values){
+  const s=values.filter(x=>typeof x==="string").join(" ").toLowerCase();
+  if(/locali[sz]er|scout|survey|dwi|diffusion|(?:^|[^a-z])adc|swi|t2star|t2\*|bold|fmri|dti|field.?map|tof|angio|perfusion|(?:^|[^a-z])asl|mosaic/.test(s))return "other";
+  if(/flair/.test(s))return "FLAIR";
+  const t1=/t1|mprage|mp.rage|bravo|spgr|mdeft|3d.?ir/.test(s),t2=/t2/.test(s);
+  return t1===t2?"unknown":t1?"T1":"T2";
+}
+function agentStatus(s){return typeof s==="string"&&s.trim()&&!/^(none|no|n\/a|unknown|0|not applicable)$/i.test(s.trim())?"documented":"unknown";}
+function parseDicom(bytes,fileSize=bytes.byteLength){
+  const b=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes),v=new DataView(b.buffer,b.byteOffset,b.byteLength);
+  const text=(p,n)=>String.fromCharCode(...b.subarray(p,p+n)).replace(/[\0 ]+$/g,"").trim();
+  const fail=()=>{throw Error("Unsupported or incomplete DICOM header");};
+  const check=(p,n)=>{if(!Number.isSafeInteger(p)||n<0||p+n>b.length)fail();};
+  let steps=0;
+  function header(p,little,explicit){
+    if(++steps>100000)fail();check(p,8);
+    const g=v.getUint16(p,little),e=v.getUint16(p+2,little),tag=g.toString(16).padStart(4,"0")+e.toString(16).padStart(4,"0");
+    let len,start,vr="";
+    if(g===0xfffe||!explicit){len=v.getUint32(p+4,little);start=p+8;}
+    else{
+      vr=text(p+4,2);
+      if(longVR.has(vr)){check(p,12);if(v.getUint16(p+6,little)!==0)fail();len=v.getUint32(p+8,little);start=p+12;}
+      else if(shortVR.has(vr)){len=v.getUint16(p+6,little);start=p+8;}
+      else fail();
+    }
+    return {tag,len,start,vr};
+  }
+  function skipUndefined(p,little,explicit,end,depth){
+    if(depth>16)fail();
+    while(p<b.length){
+      const h=header(p,little,explicit);
+      if(h.tag===end){if(h.len!==0)fail();return h.start;}
+      if(end==="fffee0dd"&&h.tag!=="fffee000")fail();
+      if(h.tag==="fffee0dd"||h.tag==="fffee00d")fail();
+      if(h.len===0xffffffff)p=skipUndefined(h.start,little,explicit,h.tag==="fffee000"?"fffee00d":"fffee0dd",depth+1);
+      else{check(h.start,h.len);p=h.start+h.len;}
+    }
+    fail();
+  }
+  function dataset(p,little,explicit){
+    const out={};
+    while(p<b.length){
+      const h=header(p,little,explicit);
+      if(h.tag==="7fe00010"){
+        if(h.len!==0xffffffff&&(h.len===0||h.start+h.len>fileSize))fail();
+        if(!UID.test(out.study||"")||!UID.test(out.series||"")||!UID.test(out.sop||""))fail();
+        return out;
+      }
+      if(h.tag.startsWith("fffe"))fail();
+      if(h.len===0xffffffff){p=skipUndefined(h.start,little,explicit,"fffee0dd",0);continue;}
+      check(h.start,h.len);
+      const key=fields[h.tag];
+      if(key){
+        if(Object.hasOwn(out,key))fail();
+        if(key==="rows"||key==="cols"){if(h.len!==2)fail();out[key]=v.getUint16(h.start,little);}
+        else{if(h.len>4096)fail();out[key]=text(h.start,h.len);}
+      }
+      p=h.start+h.len;
+    }
+    fail();
+  }
+  if(b.length>=132&&text(128,4)==="DICM"){
+    let p=132,ts="";
+    while(p+8<=b.length&&v.getUint16(p,true)===2){
+      const h=header(p,true,true);check(h.start,h.len);
+      if(h.tag==="00020010"){if(h.len>128)fail();ts=text(h.start,h.len);}
+      p=h.start+h.len;
+    }
+    if(ts==="1.2.840.10008.1.2")return dataset(p,true,false);
+    if(ts==="1.2.840.10008.1.2.2")return dataset(p,false,true);
+    if(ts==="1.2.840.10008.1.2.1"||ts==="1.2.840.10008.1.2.5"||/^1\.2\.840\.10008\.1\.2\.4\.\d+$/.test(ts))return dataset(p,true,true);
+    fail();
+  }
+  // Old exports without Part 10 preamble: try only validated little-endian datasets.
+  for(const explicit of [true,false]){try{return dataset(0,true,explicit);}catch(_){steps=0;}}
+  fail();
+}
+async function dicomHeader(file){
+  for(const limit of [128*1024,LIMIT]){
+    try{return parseDicom(new Uint8Array(await file.slice(0,limit).arrayBuffer()),file.size);}
+    catch(e){if(file.size<=limit||limit===LIMIT)throw e;}
+  }
+}
+function niftiHeader(bytes){
+  const b=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes),v=new DataView(b.buffer,b.byteOffset,b.byteLength);
+  if(b.length<348)throw Error("Short NIfTI header");
+  const little=v.getInt32(0,true)===348;
+  if(v.getInt32(0,little)!==348||String.fromCharCode(...b.subarray(344,348))!=="n+1\0")throw Error("Only single-file NIfTI-1 supported");
+  const rank=v.getInt16(40,little),dims=Array.from({length:7},(_,i)=>v.getInt16(42+i*2,little));
+  if(rank<3||rank>7||dims.slice(0,rank).some(x=>x<1)||dims.slice(3,rank).some(x=>x!==1))throw Error("Not one 3D volume");
+  const units=b[123]&7,scale=units===1?1000:units===2?1:units===3?.001:null;
+  if(!scale)throw Error("Unknown spatial units");
+  const voxel=[1,2,3].map(i=>round(Math.abs(v.getFloat32(76+i*4,little))*scale));
+  if(!voxel.every(positive))throw Error("Invalid voxel geometry");
+  return {shape:dims.slice(0,3),voxel_mm:voxel};
+}
+async function niftiInfo(file){
+  if(!file.name.toLowerCase().endsWith(".gz"))return niftiHeader(new Uint8Array(await file.slice(0,352).arrayBuffer()));
+  if(typeof DecompressionStream==="undefined")throw Error("Gzip header reading unavailable");
+  const reader=file.stream().pipeThrough(new DecompressionStream("gzip")).getReader(),header=new Uint8Array(352);
+  let p=0;
+  try{while(p<header.length){const {done,value}=await reader.read();if(done)break;const n=Math.min(value.length,header.length-p);header.set(value.subarray(0,n),p);p+=n;}}
+  finally{await reader.cancel().catch(()=>{});}
+  return niftiHeader(header.subarray(0,p));
+}
+const base=()=>({exam_date:null,contrast:"unknown",agent:"unknown",acquisition:"unknown",shape:null,voxel_mm:null,thickness_mm:null,quality:"unknown",recommendation:null,reason:"metadata_missing",selectable:false});
+function classify(m){
+  if(!m.shape||!m.voxel_mm)return m;
+  if(m.shape.some(n=>n<8)||m.shape.reduce((a,b)=>a*b,1)>512**3||m.shape.some((n,i)=>n*m.voxel_mm[i]<90))
+    return {...m,reason:"coverage_or_dimensions",selectable:false};
+  if(m.contrast==="other")return {...m,reason:"non_anatomical",selectable:false};
+  const high=Math.max(...m.voxel_mm,m.thickness_mm||0)<=1.2&&Math.max(...m.voxel_mm)/Math.min(...m.voxel_mm)<=1.3;
+  if(m.contrast==="T1"&&m.acquisition==="3D"&&high&&m.agent!=="documented")
+    return {...m,quality:"native_candidate",recommendation:"native",reason:"high_resolution",selectable:true};
+  if(["T1","T2","FLAIR"].includes(m.contrast)&&(!high||m.acquisition==="2D"||m.contrast!=="T1"))
+    return {...m,quality:"restoration_candidate",recommendation:"supersynth",reason:"resolution_or_contrast",selectable:true};
+  return {...m,reason:"manual_review",selectable:true};
+}
+function analyzeDicom(headers){
+  const m=base(),first=headers[0];if(!first)return m;
+  const all=fn=>headers.every(fn),unique=fn=>new Set(headers.map(fn));
+  const dates=unique(x=>dateValue(x.date));
+  const contrast=unique(x=>sequenceType(x.description,x.protocol,x.sequence,x.imageType));
+  const agents=unique(x=>agentStatus(x.agent));
+  Object.assign(m,{exam_date:dates.size===1?[...dates][0]:null,contrast:contrast.size===1?[...contrast][0]:"unknown",
+    agent:agents.size===1?[...agents][0]:"unknown",acquisition:all(x=>x.acquisition===first.acquisition)&&["2D","3D"].includes(first.acquisition)?first.acquisition:"unknown"});
+  if(!all(x=>x.sopClass===MR&&x.modality==="MR"&&(!x.frames||number(x.frames)===1)&&!/mosaic|derived|secondary/i.test(x.imageType||"")))
+    return {...m,reason:"unsupported_dicom"};
+  if(!all(x=>x.study===first.study&&x.series===first.series&&x.frame===first.frame&&x.acquisition===first.acquisition&&x.rows===first.rows&&x.cols===first.cols)||
+    dates.size>1||contrast.size>1||agents.size>1||unique(x=>x.sop).size!==headers.length||
+    ["tr","te","ti","thickness","spacing"].some(k=>unique(x=>number(x[k])).size>1))
+    return {...m,reason:"heterogeneous"};
+  const pix=vector(first.pixel,2),ori=vector(first.orientation,6),origin=vector(first.position,3);
+  if(!pix||!pix.every(positive)||!ori||!origin||!positive(first.rows)||!positive(first.cols)||headers.length<2)
+    return {...m,reason:"geometry_missing"};
+  const a=ori.slice(0,3),b=ori.slice(3),dot=(x,y)=>x.reduce((s,n,i)=>s+n*y[i],0);
+  if(Math.abs(dot(a,b))>.001||Math.abs(dot(a,a)-1)>.001||Math.abs(dot(b,b)-1)>.001)
+    return {...m,reason:"heterogeneous"};
+  const normal=[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],positions=[];
+  for(const h of headers){
+    const p=vector(h.position,3);
+    if(!p||!equal(vector(h.pixel,2),pix)||!equal(vector(h.orientation,6),ori))return {...m,reason:"heterogeneous"};
+    const delta=p.map((n,i)=>n-origin[i]),z=dot(delta,normal);
+    if(Math.hypot(...delta.map((n,i)=>n-z*normal[i]))>.5)return {...m,reason:"heterogeneous"};
+    positions.push(z);
+  }
+  positions.sort((a,b)=>a-b);
+  const gaps=positions.slice(1).map((z,i)=>z-positions[i]),sorted=[...gaps].sort((a,b)=>a-b),step=sorted[Math.floor(sorted.length/2)];
+  const declared=number(first.spacing),thickness=number(first.thickness);
+  if(!positive(step)||gaps.some(g=>g<=.05||Math.abs(g-step)>Math.max(.1,step*.05))||
+    (positive(declared)&&Math.abs(declared-step)>Math.max(.1,step*.05)))return {...m,reason:"duplicate_or_gap"};
+  Object.assign(m,{shape:[first.cols,first.rows,headers.length],voxel_mm:[round(pix[1]),round(pix[0]),round(step)],thickness_mm:positive(thickness)?round(thickness):null});
+  if(!m.voxel_mm.every(positive))return {...m,reason:"geometry_missing"};
+  if(m.acquisition==="2D"&&!m.thickness_mm)return {...m,reason:"geometry_missing"};
+  return classify(m);
+}
+function analyzeNifti(geometry,meta={}){
+  const m={...base(),...geometry,exam_date:dateValue(meta.StudyDate),contrast:sequenceType(meta.SeriesDescription,meta.ProtocolName,meta.SequenceName,meta.PulseSequenceDetails),agent:agentStatus(meta.ContrastBolusAgent),
+    acquisition:["2D","3D"].includes(meta.MRAcquisitionType)?meta.MRAcquisitionType:"unknown",thickness_mm:positive(meta.SliceThickness)?round(meta.SliceThickness):null};
+  // Sidecar is not proof of original acquisition or image quality; no green if provenance unknown.
+  return classify(m);
+}
+return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base};
+})();
+if(typeof module!=="undefined")module.exports=MRIInventory;
