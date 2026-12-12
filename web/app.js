@@ -152,6 +152,66 @@ async function refresh(){
   if(model&&model.id!==modelOutputId){$("modelOutput").textContent=(await api("/api/output/"+model.id)).output;modelOutputId=model.id;}
   if(!model){$("modelOutput").textContent="Нажмите «Проверить модели».";modelOutputId="";}
 }
+function modelProgress(output,job){
+  if(!job||job.kind!=="model"||!["install-runtime","download-super"].includes(job.action))return null;
+  const lines=output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").split(/[\r\n]+/);
+  const running=job.state==="running", exited=job.state==="command_exited", bars=[];
+  let stage="Ожидание запуска",detail="";
+  if(job.action==="install-runtime"){
+    const layers=new Map();
+    for(const line of lines){
+      const m=line.match(/^\s*([0-9a-f]{12,64}):\s*(Pulling fs layer|Waiting|Downloading|Download complete|Extracting|Pull complete|Already exists|Verifying Checksum)\b/i);
+      if(!m)continue;
+      const rank=/^(Pull complete|Already exists)$/i.test(m[2])?2:/^(Download complete|Extracting)$/i.test(m[2])?1:0;
+      layers.set(m[1],Math.max(layers.get(m[1])||0,rank));
+    }
+    const total=layers.size,downloaded=[...layers.values()].filter(n=>n>=1).length,extracted=[...layers.values()].filter(n=>n>=2).length;
+    if(total){
+      bars.push({label:`Загружено или есть в кэше: ${downloaded} из ${total} обнаруженных слоёв`,value:downloaded,max:total});
+      bars.push({label:`Распаковано или есть в кэше: ${extracted} из ${total} обнаруженных слоёв`,value:extracted,max:total});
+      detail="Шкалы по количеству слоёв, не по байтам. Размеры слоёв различаются; скорость и ETA Docker не сообщил.";
+      stage=downloaded<total?"Скачивание образа / распаковка":extracted<total?"Распаковка образа":"Проверка образа / компонентов";
+    }else if(running)bars.push({label:"Подготовка образа (объём пока неизвестен)"});
+    if(lines.some(l=>/Runtime probe.*:\s*\(True,\s*True\)/.test(l)))stage=exited?"FreeSurfer 8.2: компоненты найдены; inference не проверен":"Компоненты найдены; ожидаем завершения задачи";
+    else if(exited)stage="Команда завершена; наличие всех компонентов не подтверждено. Проверьте диагностику.";
+  }else{
+    let meter=null;
+    const size=/^\d+(?:\.\d+)?[kMGTPE]?$/i;
+    for(const line of lines){
+      const p=line.trim().split(/\s+/);
+      if(p.length===12&&[0,2,4].every(i=>/^\d{1,3}$/.test(p[i])&&Number(p[i])<=100)&&[1,3,5,6,7,11].every(i=>size.test(p[i]))&&[8,9,10].every(i=>/^(?:\d+:\d{2}:\d{2}|--:--:--)$/.test(p[i])))meter=p;
+    }
+    if(meter){
+      const known=Number(meter[1])>0||/[kMGTPE]$/i.test(meter[1]);
+      const value=Number(meter[2]);
+      bars.push(known?{label:`Передача: ${value}%`,value,max:100}:{label:"Передача: полный размер неизвестен"});
+      detail=`Получено за эту передачу: ${meter[3]}; текущая скорость: ${meter[11]} Б/с (суффиксы curl k/M/G); прошло: ${meter[9]}.`;
+      if(known&&meter[10]!=="--:--:--")detail+=` Осталось по оценке curl: ${meter[10]}.`;
+      stage=value===100&&known?"Проверка целостности весов":"Загрузка весов";
+      if(meter[3]==="0"&&meter[11]==="0")stage="Соединение / ожидание данных: 0 байт";
+    }else if(running)bars.push({label:"Подключение / ожидание данных"});
+    const verified=lines.some(l=>/^SuperSynth local SHA-256:\s*[0-9a-f]{64}\s*$/i.test(l)||l.includes("SuperSynth cached weights already match recorded SHA-256."));
+    if(exited)stage=verified?"Веса SuperSynth зарегистрированы; inference не проверен":"Команда завершена; проверьте наличие весов.";
+  }
+  if(!running&&!exited)stage=job.state==="failed"?"Ошибка установки / загрузки. Откройте диагностику.":"Задача остановлена: "+job.state;
+  if(!running)for(let i=bars.length-1;i>=0;i--)if(bars[i].value===undefined)bars.splice(i,1);
+  return {bars,stage,detail};
+}
+function renderModelProgress(output,job){
+  const progress=modelProgress(output,job);
+  if(!progress)return false;
+  clear("bars");
+  for(const bar of progress.bars){
+    const wrap=node("div"),p=node("progress");
+    const label=node("label",bar.label);
+    p.setAttribute("aria-label",bar.label);
+    if(bar.value!==undefined){p.max=bar.max;p.value=bar.value;}
+    wrap.append(label,p);$("bars").append(wrap);
+  }
+  if(progress.detail){const p=node("p",progress.detail);p.className="muted";$("bars").append(p);}
+  $("stage").textContent=progress.stage;
+  return true;
+}
 function progressBars(output){
   clear("bars");
   const lines=output.split("\n");const marker=lines.findLastIndex(x=>x.includes("=== FreeSurfer progress"));
@@ -167,7 +227,7 @@ async function jobOutput(){
   if(!selectedJob){clear("bars");$("output").textContent="";$("stage").textContent="";return;}
   const j=state.jobs.find(x=>x.id===selectedJob);
   const data=await api("/api/output/"+selectedJob);$("output").textContent=data.output;
-  progressBars(data.output);if(j&&["complete","pacni_blocked"].includes(j.state))$("stage").textContent="Расчёт завершён: "+j.state+". Откройте вкладку отчётов."+(j.scratch_removed===false?" Временные файлы ещё не удалены; проверьте задачу.":"");
+  if(!renderModelProgress(data.output,j))progressBars(data.output);if(j&&["complete","pacni_blocked"].includes(j.state))$("stage").textContent="Расчёт завершён: "+j.state+". Откройте вкладку отчётов."+(j.scratch_removed===false?" Временные файлы ещё не удалены; проверьте задачу.":"");
 }
 $("jobs").addEventListener("change",safe(async()=>{selectedJob=$("jobs").value;enabled();await jobOutput();}));
 $("save").addEventListener("click",safe(async()=>{
