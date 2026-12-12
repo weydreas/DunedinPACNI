@@ -207,6 +207,39 @@ const store=new Map(),storage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js"),str(ROOT/"web"/"app.js")],check=True)
 
+    def test_browser_verified_reconstruction_export(self):
+        js = r"""
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const crypto=require("node:crypto").webcrypto;
+const code=fs.readFileSync(process.argv[1],"utf8");
+const start=code.indexOf("async function digestBlob("),end=code.indexOf('$("saveReconstruction").addEventListener',start);
+assert.ok(start>=0&&end>start);
+const {digestBlob,saveVerifiedReconstruction}=new Function("crypto",code.slice(start,end)+"\nreturn {digestBlob,saveVerifiedReconstruction};")(crypto);
+const files=new Map();let writes=0;
+const dir={async getFileHandle(name,opts){
+ if(!files.has(name)){
+   if(!opts?.create)throw Object.assign(Error("missing"),{name:"NotFoundError"});
+   files.set(name,new Blob());
+ }
+ return {async getFile(){return files.get(name);},async createWritable(){return {
+ async write(blob){writes++;files.set(name,blob);},async close(){},async abort(){}
+ };}};
+}};
+(async()=>{
+ const blob=new Blob(["synthetic fixture"]),info={bytes:blob.size,sha256:await digestBlob(blob)};
+ await assert.rejects(saveVerifiedReconstruction(dir,"output.nii.gz",blob,{...info,sha256:"0".repeat(64)}));
+ assert.equal(writes,0);assert.equal(files.size,0);
+ await saveVerifiedReconstruction(dir,"output.nii.gz",blob,info);
+ assert.equal(writes,1);
+ await saveVerifiedReconstruction(dir,"output.nii.gz",blob,info);assert.equal(writes,1);
+ files.set("output.nii.gz",new Blob(["conflicting data"]));
+ await assert.rejects(saveVerifiedReconstruction(dir,"output.nii.gz",blob,info));
+ assert.equal(writes,1);assert.equal(await files.get("output.nii.gz").text(),"conflicting data");
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
+
 
 class CatalogServerTests(unittest.TestCase):
     def setUp(self):
