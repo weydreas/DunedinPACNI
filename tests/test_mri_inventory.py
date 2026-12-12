@@ -117,6 +117,40 @@ assert.equal(funcs.savedDate(saved),"2015-07-12");
 assert.equal(funcs.savedDate({...saved,homogeneity:"mixed"}),null);
 assert.equal(funcs.catalogLabel({exam_dates:["2015-07-12"]}),"12.07.2015 · МРТ мозга");
 assert.match(funcs.catalogLabel({exam_dates:[],patient_code:"f".repeat(32)}),/ID ffffffffffff/);
+// Execute the actual picker and read-only catalog selection against a tiny DOM double.
+const listEnd=code.indexOf('$("catalogBrowse").addEventListener',end);
+const enableStart=code.indexOf("function enabled()"),enableEnd=code.indexOf('for(const id of ["exam","contrast","series","consent","method"])$(id).addEventListener',enableStart);
+assert.ok(listEnd>end&&enableEnd>enableStart);
+const ui=new Function("saved","assert",String.raw`
+const elements=new Map(),$=id=>{
+ if(!elements.has(id))elements.set(id,{value:"",checked:false,hidden:false,disabled:false,options:[],add(o){this.options.push(o);},replaceChildren(){this.options=[];}});
+ return elements.get(id);
+};
+const clear=id=>$(id).replaceChildren();
+const Option=function(label,value){this.label=label;this.value=value;};
+const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
+const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
+let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,currentReport=null,state={jobs:[]};
+let rendered=false;function renderInventory(){rendered=true;}
+const api=async path=>{assert.equal(path,"/api/catalogs");return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped:0};};
+`+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+String.raw`
+return (async()=>{
+ await loadCatalogList();
+ assert.equal($("catalogSelect").options.length,2);
+ assert.equal($("catalogSelect").options[1].value,saved.study_id);
+ assert.match($("catalogSelect").options[1].label,/12\.07\.2015 · МРТ мозга/);
+ showRegisteredCatalog(saved);
+ assert.equal(folder,null);
+ assert.equal(studyId,saved.study_id);
+ assert.equal(catalogSaved,true);
+ assert.equal(choices.length,1);
+ assert.equal(rendered,true);
+ assert.equal($("run").disabled,true);
+ assert.equal($("catalogSave").disabled,true);
+ assert.equal($("catalogReconnect").hidden,false);
+ assert.equal($("exam").value,"2015-07-12");
+})();
+`)(saved,assert);
 const a={patientId:"SYNTHETIC_1",issuer:"SYNTHETIC_HOSPITAL"};
 assert.deepEqual(I.patientIdentity([a,a]),{identity:[a.patientId,a.issuer],mixed:false});
 assert.equal(I.patientIdentity([a,{patientId:"SYNTHETIC_2",issuer:a.issuer}]).mixed,true);
@@ -125,6 +159,7 @@ assert.equal(I.patientIdentity([{}]).identity,null);
 const crypto=require("node:crypto").webcrypto;
 const store=new Map(),storage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)};
 (async()=>{
+ await ui;
  const id=await I.patientCode([a.patientId,a.issuer],study,storage,crypto);
  assert.match(id,/^[a-f0-9]{32}$/);
  assert.equal(await I.patientCode([a.patientId,a.issuer],"e".repeat(32),storage,crypto),id);
