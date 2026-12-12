@@ -1,7 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
 let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
-let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",pendingFolder=null,processingJob="";
+let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",renderedSources="",pendingFolder=null,processingJob="";
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
 const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",clinical:"Recon-all-clinical"};
@@ -39,11 +39,11 @@ async function openViewer(r){
   header.append(select,close);$("brainNav").append(header);
   const panel=node("section");panel.className="brain-viewer";
   panel.append(node("h2",(methodNames[r.method]||r.method)+" · "+id.slice(0,8)));
-  const note=node("p","Синтетическое МРТ · исследовательский просмотр, не диагностический инструмент.");note.className="muted";panel.append(note);
+  const note=node("p",(r.original?"Измеренное МРТ · конвертация формата без нейросети":"Синтетическое МРТ")+" · исследовательский просмотр, не диагностический инструмент.");note.className="muted";panel.append(note);
   const body=node("div");body.append(node("p","Загрузка и проверка NIfTI…"));panel.append(body);$("viewerHost").append(panel);
   const controller=new AbortController(),v={header,panel,controller};viewerTabs.set(id,v);tab(id);
   try{
-    const blob=await fetchReconstruction(r,controller.signal);
+    const blob=r.original?await fetchSourceView(r.original,controller.signal):await fetchReconstruction(r,controller.signal);
     const volume=await BrainViewer.decodeGzip(blob,controller.signal);
     if(viewerTabs.get(id)!==v)return;
     body.replaceChildren();BrainViewer.mount(body,volume);
@@ -76,7 +76,10 @@ function enabled(){
   $("catalogSave").disabled=!folder||!catalog||scanning||uploading||catalogBusy||!catalog.series.length;
   $("catalogReindex").disabled=!catalogSaved||!catalog||(!folder&&!window.showDirectoryPicker)||scanning||uploading||catalogBusy||exporting;
   $("catalogDelete").disabled=!catalog||(!folder&&!catalogSaved)||scanning||uploading||catalogBusy;
-  $("run").disabled=Boolean(scanning||catalogBusy||!choices[Number($("series").value)]?.selectable||state.active||state.interrupted||uploading||!folder||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
+  const chosen=choices[Number($("series").value)],stored=sourceFor(chosen);
+  $("retainSource").disabled=!catalogSaved||!folder||!!stored||scanning||uploading||catalogBusy;
+  if($("retainSource").disabled)$("retainSource").checked=false;
+  $("run").disabled=Boolean(scanning||catalogBusy||!chosen?.selectable||state.active||state.interrupted||uploading||(!stored&&!chosen?.handles?.length)||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
   for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||state.interrupted||uploading||scanning||catalogBusy);
   const j=state.jobs.find(x=>x.id===$("jobs").value);
   $("discard").disabled=!j||j.state==="running"||uploading||catalogBusy||exporting;
@@ -113,9 +116,31 @@ function selectSeries(){
     inventoryReasons[c.reason],c.exam_date?"Дата из заголовка / sidecar":catalogDate?"Дата предложена по метаданным исследования; подтвердите": "Дата не определена; укажите по оригиналу",
     "Контраст: "+agentLabels[c.agent],c.synthetic?"Синтетическая серия: повторный расчёт как оригинала недоступен.":"Сигнал и дату подтвердите; метод можно изменить."
   ].join(" · "):"";
-  $("consent").checked=false;$("retain").checked=false;enabled();
+  $("consent").checked=false;$("retain").checked=false;$("retainSource").checked=false;enabled();
 }
 $("series").addEventListener("change",selectSeries);
+function sourceFor(c){
+  if(!c||!catalog||c.synthetic)return null;
+  return (state.sources||[]).find(s=>s.study_id===studyId&&s.catalog_id===catalog.catalog_id&&s.series_id===c.series_id)||null;
+}
+function sourcePath(s){return [s.study_id,s.catalog_id,s.series_id].join("/");}
+async function fetchSourceView(s,signal){
+  const info=s.view;
+  if(!info||!Number.isSafeInteger(info.bytes)||info.bytes<1||info.bytes>256*1024**2||!/^[a-f0-9]{64}$/.test(info.sha256))throw Error("Некорректное описание оригинального тома.");
+  const response=await fetch("/api/source-view/"+sourcePath(s),{cache:"no-store",signal});
+  if(!response.ok||Number(response.headers.get("Content-Length"))!==info.bytes)throw Error("Оригинальный том недоступен.");
+  const blob=await response.blob();
+  if(blob.size!==info.bytes||await digestBlob(blob)!==info.sha256)throw Error("Проверка SHA-256 оригинала не прошла.");
+  return blob;
+}
+async function sourceAction(s,action){
+  if(scanning||uploading||catalogBusy||exporting)return;
+  if(action==="view"){await openViewer({id:"source-"+s.series_id,method:"Оригинал",original:s});return;}
+  if(!confirm("Удалить только серверную копию оригинала? Синтетические тома, отчёты и локальные файлы сохранятся."))return;
+  catalogBusy=true;enabled();
+  try{await api("/api/source-delete/"+sourcePath(s),{confirm:"DELETE"});closeViewer("source-"+s.series_id);}
+  finally{catalogBusy=false;await refresh();enabled();}
+}
 function studyArtifacts(reports,id){return (reports||[]).filter(r=>r.study_id===id&&validId(r.id)&&["supersynth","synthsr"].includes(r.method)&&r.reconstruction?.available===true);}
 function artifactParent(r){
   const source=r.source_series;
@@ -143,8 +168,10 @@ function renderInventory(){
     const row=node("tr");row.className="quality-"+c.quality;
     const a=node("td"),b=node("td"),g=node("td"),q=node("td");
     a.append(node("strong",c.label));
+    const stored=sourceFor(c);
     if(c.synthetic){const badge=node("span","Синтетические данные");badge.className="synthetic-tag";a.append(badge);}
     a.append(node("p",c.exam_date||"Дата неизвестна"),node("p",(c.handles?.length??c.count)+" файл(ов)"+(Number.isFinite(c.size??c.size_bytes)?" · "+((c.size??c.size_bytes)/1024**2).toFixed(1)+" МиБ":" · размер неизвестен")));
+    a.append(node("p",stored?"На VDS · "+(stored.bytes/1024**2).toFixed(1)+" МиБ":"Оригинал на VDS не сохранён"));
     b.append(node("strong",(c.contrast==="unknown"?"Не определён":c.contrast)+" / "+c.acquisition),node("p",agentLabels[c.agent]));
     g.append(node("strong",geom),node("p",c.shape?c.shape.join(" × ")+" вокс.":"Размеры неизвестны"));
     if(c.thickness_mm)g.append(node("p","Толщина: "+c.thickness_mm+" мм"));
@@ -152,6 +179,13 @@ function renderInventory(){
     q.append(tag,node("p",inventoryReasons[c.reason]));
     const actions=node("div");actions.className="series-actions";
     const btn=node("button","Выбрать");btn.type="button";btn.disabled=!c.selectable&&!c.synthetic;btn.addEventListener("click",()=>{if(scanning||uploading||catalogBusy||exporting)return;$("series").value=String(i);selectSeries();});actions.append(btn);q.append(actions);
+    if(stored){
+      const open=node("button","Открыть");open.type="button";open.disabled=!stored.view;
+      open.title=stored.view?"Оригинальный том":"Просмотр станет доступен после успешной конвертации";
+      open.addEventListener("click",safe(()=>sourceAction(stored,"view")));actions.prepend(open);
+      const del=node("button","Удалить с VDS");del.type="button";del.className="danger";
+      del.addEventListener("click",safe(()=>sourceAction(stored,"delete")));actions.append(del);
+    }
     row.append(a,b,g,q);tbody.append(row);
     for(const r of linked.get(c)||[])renderArtifact(r,c);
   });
@@ -175,7 +209,7 @@ function renderInventory(){
     }
     q.append(actions);row.append(a,b,g,q);tbody.append(row);
   }
-  renderedArtifacts=artifactSignature(artifacts);
+  renderedArtifacts=artifactSignature(artifacts);renderedSources=JSON.stringify((state.sources||[]).filter(s=>s.study_id===studyId));
   tableEl.append(tbody);$("inventory").append(tableEl);
   $("series").value=previous!==""&&choices[Number(previous)]&&(choices[Number(previous)].selectable||choices[Number(previous)].synthetic)?previous:"";
   $("inventoryPanel").hidden=false;
@@ -236,8 +270,8 @@ function showRegisteredCatalog(saved){
   pendingFolder=null;folder=null;studyId=saved.study_id;$("upload").hidden=true;$("uploadText").textContent="";$("processing").hidden=true;catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
   choices=saved.series.map((s,i)=>({...s,label:"Серия "+(i+1)+" · "+s.format.toUpperCase()+" · "+s.series_id.slice(0,8)}));
   $("folder").textContent="Зарегистрированный каталог · "+displayDate(catalogDate)+" · МРТ мозга"+(saved.patient_code?" · ID "+saved.patient_code.slice(0,12):"");
-  $("sourceInfo").textContent="Снимки не подключены. Для расчёта или сохранения отчёта рядом с МРТ подключите исходную папку.";
-  $("catalogStatus").textContent="Метаданные загружены с VDS. Изображения остаются на локальном носителе.";
+  $("sourceInfo").textContent="Для расчёта из сохранённого оригинала подключать локальную папку не нужно. Для новых серий и локального экспорта подключите папку.";
+  $("catalogStatus").textContent="Метаданные загружены с VDS. Доступность сохранённых оригиналов указана в строках серий.";
   $("selectionInfo").textContent="";$("contrast").value="";$("exam").value=catalogDate||"";$("consent").checked=false;$("retain").checked=false;
   $("localReports").textContent="Подключите исходную папку для просмотра локальных отчётов.";
   $("series").value="";renderInventory();syncCatalogSelection();enabled();
@@ -474,11 +508,20 @@ $("run").addEventListener("click",safe(async()=>{
   const c=choices[Number($("series").value)];if(!c?.selectable)throw Error("Серия не выбрана или не прошла проверку");
   const request={study_id:studyId,exam_date:$("exam").value,method:$("method").value,contrast:$("contrast").value,format:c.format,extension:c.extension,confirm:true,retain_reconstruction:$("retain").checked};
   if(catalogSaved){request.catalog_id=catalog.catalog_id;request.series_id=c.series_id;}
+  const stored=sourceFor(c);if(stored){request.reuse_source=true;request.extension=stored.extension;}
+  else if($("retainSource").checked)request.retain_source=true;
   uploading=true;enabled();
   try{
+    if(stored){
+      if(!confirm("Использовать сохранённый оригинал на VDS без повторной передачи?"))return;
+      const job=await api("/api/job",{...request,count:stored.count,bytes:stored.bytes});
+      selectedJob=job.id;processingJob=job.id;await api("/api/start/"+job.id,{});
+      $("upload").hidden=true;$("uploadText").textContent="Расчёт запущен из сохранённого оригинала без повторной загрузки.";
+      return;
+    }
     const files=await Promise.all(c.handles.map(h=>h.getFile()));const total=files.reduce((n,f)=>n+f.size,0);
     if(files.some((f,i)=>f.size!==c.snapshots[i].size||f.lastModified!==c.snapshots[i].lastModified))throw Error("Файлы изменились после сканирования. Повторно выберите папку.");
-    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==request.method?" Метод отличается от рекомендации каталога.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS до отдельного удаления.":"")))return;
+    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==request.method?" Метод отличается от рекомендации каталога.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS до отдельного удаления.":"")+(request.retain_source?" Оригинал останется на VDS до отдельного удаления.":"")))return;
     $("upload").hidden=false;$("upload").value=0;
     const job=await api("/api/job",{...request,count:files.length,bytes:total});
     selectedJob=job.id;processingJob=job.id;let previous=0;
@@ -519,7 +562,7 @@ function showReport(r,server){
 }
 async function refresh(){
   state=await api("/api/state");csrf=state.csrf;$("connection").textContent="VDS подключён";
-  if(catalog&&!scanning&&!catalogBusy&&!uploading&&!exporting&&renderedArtifacts!==artifactSignature(studyArtifacts(state.reports,studyId)))renderInventory();
+  if(catalog&&!scanning&&!catalogBusy&&!uploading&&!exporting&&(renderedArtifacts!==artifactSignature(studyArtifacts(state.reports,studyId))||renderedSources!==JSON.stringify((state.sources||[]).filter(s=>s.study_id===studyId))))renderInventory();
   clear("reportList");
   for(const r of state.reports){
     const row=node("div");row.className="report";
