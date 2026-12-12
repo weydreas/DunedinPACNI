@@ -2,3 +2,5 @@
 #inventoryPanel{padding:12px}#inventory{overflow-x:auto}#inventory table{min-width:560px;table-layout:fixed}#inventory td{vertical-align:top;overflow-wrap:anywhere}#inventory td p{margin:4px 0;font-size:12px}#inventory .quality-native_candidate .quality-label,option.quality-native_candidate{color:#93e5b7}#inventory .quality-restoration_candidate .quality-label,option.quality-restoration_candidate{color:#ffaaa2}#inventory .quality-unknown .quality-label{color:#bac5ce}#inventory button{padding:5px;font-size:12px}#selectionInfo{line-height:1.6}
 
 #catalogSelect{max-width:100%;min-width:0}#catalogSelect:disabled{opacity:.6}
+
+.synthetic-tag{display:table;max-width:100%;margin:5px 0;padding:3px 7px;border-radius:4px;background:#f6cf55;color:#171400;font-size:12px;font-weight:700;line-height:1.35;overflow-wrap:anywhere}
