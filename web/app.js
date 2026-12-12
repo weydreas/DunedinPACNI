@@ -182,7 +182,7 @@ function clearStudy(){
 }
 function showRegisteredCatalog(saved){
   if(!saved||!validId(saved.study_id)||!validId(saved.catalog_id)||!Array.isArray(saved.series))throw Error("Некорректный зарегистрированный каталог");
-  pendingFolder=null;folder=null;studyId=saved.study_id;catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
+  pendingFolder=null;folder=null;studyId=saved.study_id;$("upload").hidden=true;$("uploadText").textContent="";$("processing").hidden=true;catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
   choices=saved.series.map((s,i)=>({...s,label:"Серия "+(i+1)+" · "+s.format.toUpperCase()+" · "+s.series_id.slice(0,8)}));
   $("folder").textContent="Зарегистрированный каталог · "+displayDate(catalogDate)+" · МРТ мозга"+(saved.patient_code?" · ID "+saved.patient_code.slice(0,12):"");
   $("sourceInfo").textContent="Снимки не подключены. Для расчёта или сохранения отчёта рядом с МРТ подключите исходную папку.";
@@ -251,7 +251,7 @@ async function openFolder(expected=null,provided=null){
       if(identity.study_id!==expected.study_id)throw Error("Это другая папка. Выберите исходную папку зарегистрированного исследования.");
     }
   }catch(e){scanning=false;enabled();if(e.name==="AbortError")return;throw e;}
-  pendingFolder=null;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;studyId=null;choices=[];clear("series");clear("inventory");
+  pendingFolder=null;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;$("upload").hidden=true;$("uploadText").textContent="";$("processing").hidden=true;studyId=null;choices=[];clear("series");clear("inventory");
   if(!expected)$("catalogSelect").value="";
   $("inventoryPanel").hidden=true;$("catalogStatus").textContent="";$("selectionInfo").textContent="";$("exam").value="";$("contrast").value="";$("consent").checked=false;$("retain").checked=false;
   $("folder").textContent="Подключено: "+folder.name;clear("localReports");enabled();
@@ -550,7 +550,7 @@ function pipelineView(j){
   const terminal=j.state!=="running";
   if(j.state==="complete")return {label:"Обработка завершена"+(j.scratch_removed===false?" · Проверьте сохранение и очистку":""),
     value:Array.isArray(plan)&&plan.length?plan.length:1,max:Array.isArray(plan)&&plan.length?plan.length:1,detail:"Отчёт готов."};
-  if(terminal)return {label:j.state==="pacni_blocked"?"Обработка завершена без подтверждённого PACNI":j.state==="failed"?"Ошибка обработки":"Обработка прервана",detail:"Откройте диагностику или отчёт.",...(index>=0?{value:index,max:plan.length}:{})};
+  if(terminal)return {label:j.state==="pacni_blocked"?"Обработка завершена без подтверждённого PACNI":j.state==="failed"?"Ошибка обработки":"Обработка прервана",detail:(index>=0?"Последний отмеченный этап: "+(pipelineLabels[phase.stage]||"Обработка")+". ":"")+"Откройте диагностику или отчёт."};
   if(index<0)return {label:"Обработка на VDS",detail:"Текущий этап пока неизвестен.",active:true};
   return {label:"Этап "+(index+1)+" из "+plan.length+" · "+(pipelineLabels[phase.stage]||"Обработка"),
     value:index,max:plan.length,active:true,detail:"Завершено этапов: "+index+" из "+plan.length+". Шкала не отражает долю времени."};
@@ -568,7 +568,7 @@ function renderPipelinePanel(id,j){
   panel.append(node("p",v.detail));
 }
 function renderProcessingProgress(){
-  const local=state.jobs.find(j=>j.id===processingJob&&j.study_id===studyId)||state.jobs.find(j=>j.id===state.active&&j.study_id===studyId);
+  const local=studyId?(state.jobs.find(j=>j.id===state.active&&j.study_id===studyId)||state.jobs.find(j=>j.id===processingJob&&j.study_id===studyId)):null;
   renderPipelinePanel("processing",local);
 }
 
