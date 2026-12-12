@@ -236,7 +236,8 @@ async function openFolder(expected=null){
         const file=await (await dir.getFileHandle("series-catalog-"+expected.catalog_id+".json")).getFile();
         if(file.size<=4*1024**2)mapping=JSON.parse(await file.text());
       }catch(_){}
-      const matches=homogeneity===expected.homogeneity?MRIInventory.matchCatalog(expected,mapping,choices.map(c=>({...seriesData(c),files:c.paths}))):null;
+      const identityCompatible=!expected.patient_code||catalog.patient_code===expected.patient_code;
+      const matches=identityCompatible&&homogeneity===expected.homogeneity?MRIInventory.matchCatalog(expected,mapping,choices.map(c=>({...seriesData(c),files:c.paths}))):null;
       if(matches){
         choices.forEach((c,i)=>c.series_id=matches[i]);
         catalog={...catalog,catalog_id:expected.catalog_id,series:choices.map(seriesData)};
