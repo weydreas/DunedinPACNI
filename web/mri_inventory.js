@@ -217,12 +217,12 @@ async function patientCode(identity,studyId,storage,webCrypto){
     return Array.from(new Uint8Array(mac).slice(0,16),x=>x.toString(16).padStart(2,"0")).join("");
   }catch(_){return null;}
 }
-function matchCatalog(saved,mapping,scanned){
+function matchCatalog(saved,mapping,scanned,additive=false){
   // The local mapping is never used to open paths. Compare it to a fresh scan.
   // Match exact relative file sets AND all structured series metadata.
   if(!mapping||mapping.schema!==1||mapping.study_id!==saved.study_id||mapping.catalog_id!==saved.catalog_id||
       mapping.homogeneity!==saved.homogeneity||!Array.isArray(mapping.series)||!Array.isArray(saved.series)||
-      mapping.series.length!==saved.series.length||scanned.length!==saved.series.length)return null;
+      mapping.series.length!==saved.series.length||(!additive&&scanned.length!==saved.series.length)||scanned.length<saved.series.length)return null;
   const keys=["format","count","exam_date","contrast","agent","acquisition","shape","voxel_mm","thickness_mm","quality","recommendation","reason","selectable"];
   const same=(a,b)=>a&&b&&Boolean(a.synthetic)===Boolean(b.synthetic)&&keys.every(k=>JSON.stringify(a[k])===JSON.stringify(b[k]));
   const files=r=>Array.isArray(r?.files)&&r.files.length===r.count&&r.files.every(x=>typeof x==="string")&&new Set(r.files).size===r.files.length?JSON.stringify([...r.files].sort()):null;
@@ -236,7 +236,9 @@ function matchCatalog(saved,mapping,scanned){
   const matches=[];
   for(const row of scanned){
     const f=files(row),original=byFiles.get(f);
-    if(!f||!same(row,original))return null;
+    if(!f)return null;
+    if(!original){if(!additive||matches.includes(row.series_id))return null;matches.push(null);continue;}
+    if(!same(row,original)||original.size_bytes!==undefined&&row.size_bytes!==original.size_bytes)return null;
     matches.push(original.series_id);byFiles.delete(f);
   }
   return byFiles.size===0?matches:null;
