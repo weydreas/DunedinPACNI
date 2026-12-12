@@ -11,3 +11,11 @@ A sprint is not complete at merge. Preserve the existing PR and resolve failures
 7. Report PR, exact stable commit, pre-merge and post-merge workflow links/results, remaining runtime acceptance limitations and update instructions. Never claim real VDS or medical-image testing from synthetic CI.
 
 This is a repository-local lightweight policy; it does not change Engineering Control infrastructure or policies.
+
+## UI compactness review
+
+- Keep primary data, current selection, progress, actionable warnings, consent and destructive-action confirmations visible. Do not duplicate counts already available in selectors.
+- Place contextual actions in the section heading when space permits; use responsive wrapping on narrow screens.
+- Move static explanatory paragraphs, legends and optional context to the shared circled-i information widget. It must support mouse hover, keyboard focus, touch/click, Escape, and outside dismissal. The panel must remain readable while the pointer moves onto it.
+- Preserve the full wording of safety caveats in the relevant context; compactness must not remove necessary information or functionality.
+- Include regression checks for visibility/state transitions and keyboard/touch access. Distinguish DOM-contract tests from actual browser layout acceptance.
