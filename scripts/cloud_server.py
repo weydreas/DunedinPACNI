@@ -314,7 +314,10 @@ class Store:
     def delete_catalog(self,study,confirm):
         if confirm!="DELETE": raise ValueError("Explicit DELETE confirmation required")
         with self.lock:
-            (self.catalogs/(checked_id(study)+".json")).unlink(missing_ok=True)
+            checked_id(study)
+            if any(p.name.startswith(study+"-") for p in self.sources.root.iterdir()):
+                raise ValueError("Delete retained originals explicitly before removing catalog")
+            (self.catalogs/(study+".json")).unlink(missing_ok=True)
 
     def job(self,id):
         path=self.jobs/checked_id(id)
@@ -529,6 +532,15 @@ class Store:
     def list(self):
         with self.lock:
             jobs=[];reports=[]
+            # The worker publishes the format-only preview by atomic rename before
+            # inference. It is safe to copy that immutable host file during a run.
+            if self.active:
+                try:
+                    folder=self.job(self.active);meta=read(folder/"job.json")
+                    if meta["state"]=="running" and (meta.get("retain_source") or meta.get("reuse_source")):
+                        self.sources.publish_view(folder,meta)
+                except (OSError,ValueError,KeyError,TypeError):
+                    pass
             for p in self.jobs.iterdir():
                 if ID.fullmatch(p.name) and not p.is_symlink():
                     try:
