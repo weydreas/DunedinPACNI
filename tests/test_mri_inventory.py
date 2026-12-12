@@ -59,6 +59,8 @@ let hq=volume(1,160);
 let meta=I.analyzeDicom(hq);
 assert.equal(meta.quality,"native_candidate");assert.equal(meta.recommendation,"native");assert.equal(meta.exam_date,"2015-07-12");
 assert.equal(meta.agent,"unknown");
+assert.equal(I.analyzeDicom(volume(1,160,{agent:"NONE"})).agent,"absent");
+assert.equal(I.analyzeDicom(volume(1,160,{agent:"UNKNOWN"})).agent,"unknown");
 meta=I.analyzeDicom(volume(5,32,{acquisition:"2D",description:"T2 TSE"}));
 assert.equal(meta.quality,"restoration_candidate");assert.equal(meta.contrast,"T2");assert.deepEqual(meta.voxel_mm,[1,1,5]);
 assert.equal(I.analyzeDicom(volume(1,160,{description:"T2 FLAIR"})).contrast,"FLAIR");
@@ -237,6 +239,52 @@ const dir={async getFileHandle(name,opts){
  await assert.rejects(saveVerifiedReconstruction(dir,"output.nii.gz",blob,info));
  assert.equal(writes,1);assert.equal(await files.get("output.nii.gz").text(),"conflicting data");
 })().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
+
+    def test_inventory_server_reconstruction_actions(self):
+        js = r"""
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const code=fs.readFileSync(process.argv[1],"utf8");
+const start=code.indexOf("function studyArtifacts("),end=code.indexOf("function displayDate(",start);
+assert.ok(start>=0&&end>start);
+const view=new Function("assert",String.raw`
+const id="a".repeat(32),studyId="b".repeat(32),other="c".repeat(32);
+const reconstruction={available:true,bytes:1024,filename:"supersynth-"+id+".nii.gz"};
+const report={id,study_id:studyId,method:"supersynth",exam_date:"2015-07-11",reconstruction,reconstruction_geometry:{shape:[160,160,160],voxel_mm:[1,1,1]}};
+const state={reports:[report,{...report,id:"d".repeat(32),study_id:other},{...report,id:"e".repeat(32),reconstruction:{...reconstruction,available:false}},{...report,id:"f".repeat(32),method:"native"}]};
+const choices=[{label:"original",format:"dicom",count:2,contrast:"T1",acquisition:"3D",agent:"unknown",quality:"native_candidate",selectable:true,voxel_mm:[1,1,1],shape:[160,160,160],reason:"high_resolution"},
+{label:"synthetic local",format:"nifti",count:1,contrast:"T1",acquisition:"unknown",agent:"unknown",quality:"unknown",synthetic:true,selectable:false,reason:"derived_source"}];
+const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
+const methodNames={supersynth:"SuperSynth"},agentLabels={unknown:"Без отметки о контрасте"},inventoryQuality={native_candidate:"HQ",unknown:"unknown"},inventoryReasons={high_resolution:"HQ",derived_source:"derived"};
+let renderedArtifacts="",folder={},scanning=false,uploading=false,catalogBusy=false,exporting=false;
+let calls=[],selected=0;
+function selectSeries(){selected++}
+function safe(fn){return fn}
+function artifactAction(id,action){calls.push([id,action])}
+function node(tag,text){return {tag,textContent:text,children:[],options:[],value:"",append(...x){this.children.push(...x)},add(x){this.options.push(x)},addEventListener(_,fn){this.click=fn}}}
+const elems=new Map(),$=id=>{if(!elems.has(id))elems.set(id,node(id));return elems.get(id)};
+function clear(id){$(id).children=[];$(id).options=[];$(id).value=""}
+function Option(label,value){this.label=label;this.value=value}
+`+code.slice(start,end)+String.raw`
+assert.deepEqual(studyArtifacts(state.reports,studyId),[report]);
+$("series").value="0";renderInventory();
+assert.equal($("series").value,"0");
+const rows=$("inventory").children[0].children[1].children;
+assert.equal(rows.length,3);
+const actions=row=>row.children[3].children.at(-1).children;
+assert.deepEqual(actions(rows[0]).map(b=>b.textContent),["Выбрать"]);
+assert.deepEqual(actions(rows[1]).map(b=>b.textContent),["Выбрать"]);
+assert.deepEqual(actions(rows[2]).map(b=>b.textContent),["Выбрать","Скачать","Удалить с VDS"]);
+assert.equal(rows[1].children[0].children[1].textContent,"Синтетические данные");
+assert.equal(rows[2].children[0].children[1].textContent,"Синтетические данные");
+for(const b of actions(rows[2]))b.click();
+assert.deepEqual(calls,[[id,"open"],[id,"download"],[id,"delete"]]);
+state.reports=[];renderInventory();
+assert.equal($("inventory").children[0].children[1].children.length,2);
+assert.equal($("series").value,"0");
+`);view(assert);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
 
