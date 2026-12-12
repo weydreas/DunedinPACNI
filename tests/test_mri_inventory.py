@@ -142,10 +142,11 @@ const clear=id=>$(id).replaceChildren();
 const Option=function(label,value){this.label=label;this.value=value;};
 const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
-let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,currentReport=null,state={jobs:[],active:"running-job"};
+let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,pendingFolder=null,processingJob="",currentReport=null,state={jobs:[],active:"running-job"};
 let rendered=false;function renderInventory(){rendered=true;}
+let connections=[];async function openFolder(expected,handle=null){connections.push([expected.study_id,handle]);folder=handle||{name:"manual"};enabled();}
 let calls=[];const api=async path=>{calls.push(path);if(path==="/api/catalogs")return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped:0};if(path==="/api/catalog/"+saved.study_id)return saved;throw Error("unexpected API "+path);};
-`+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+String.raw`
+`+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+code.slice(code.indexOf("async function reconnectFolder()"),code.indexOf('for(const id of ["catalogReconnect","reconnectNearRun"])$(id).addEventListener'))+String.raw`
 return (async()=>{
  await loadCatalogList();
  assert.equal($("catalogSelect").options.length,3);
@@ -186,6 +187,29 @@ return (async()=>{
  folder={name:"local"};uploading=true;await changeCatalog("__none__");assert.notEqual(folder,null);uploading=false;
  // A registered catalog can be selected again after clearing.
  await changeCatalog(saved.study_id);assert.equal(studyId,saved.study_id);
+ // Remembered handle: existing permission is used without requesting it again.
+ let requests=0,mode="granted";
+ const handle={kind:"directory",async queryPermission(opts){assert.equal(opts.mode,"readwrite");return mode;},async requestPermission(opts){assert.equal(opts.mode,"readwrite");requests++;return mode;}};
+ rememberedFolder=async id=>{assert.equal(id,saved.study_id);return handle;};
+ await changeCatalog("__none__");
+ await changeCatalog(saved.study_id);
+ assert.equal(folder,handle);assert.equal(requests,0);assert.deepEqual(connections.at(-1),[saved.study_id,handle]);
+ assert.equal($("reconnectNearRun").hidden,true);
+ // Reuse a currently attached folder even if IndexedDB has been cleared.
+ rememberedFolder=async()=>null;
+ await changeCatalog(saved.study_id);assert.equal(folder,handle);
+ await changeCatalog("__none__");rememberedFolder=async()=>handle;mode="prompt";
+ await changeCatalog(saved.study_id);
+ assert.equal(folder,null);assert.equal(pendingFolder,handle);assert.equal(requests,0);
+ assert.equal($("reconnectNearRun").hidden,false);
+ mode="granted";await reconnectFolder();assert.equal(requests,1);assert.equal(folder,handle);assert.equal(pendingFolder,null);
+ // Revoked access leaves the study metadata visible and permits manual selection.
+ await changeCatalog("__none__");mode="denied";await changeCatalog(saved.study_id);
+ assert.equal(folder,null);assert.equal(pendingFolder,null);assert.equal(requests,1);
+ await reconnectFolder();assert.equal(folder.name,"manual");assert.deepEqual(connections.at(-1),[saved.study_id,null]);
+ // Declining the permission prompt does not attach or launch anything.
+ await changeCatalog("__none__");mode="prompt";await changeCatalog(saved.study_id);mode="denied";
+ await reconnectFolder();assert.equal(folder,null);assert.equal(pendingFolder,null);assert.equal(requests,2);assert.equal($("run").disabled,true);
 })();
 `)(saved,assert);
 const a={patientId:"SYNTHETIC_1",issuer:"SYNTHETIC_HOSPITAL"};
@@ -285,6 +309,27 @@ state.reports=[];renderInventory();
 assert.equal($("inventory").children[0].children[1].children.length,2);
 assert.equal($("series").value,"0");
 `);view(assert);
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
+
+    def test_pipeline_progress_view(self):
+        js = r"""
+const assert=require("node:assert/strict"),fs=require("node:fs");
+const code=fs.readFileSync(process.argv[1],"utf8");
+const start=code.indexOf("const pipelineLabels="),end=code.indexOf("function renderPipelinePanel(",start);
+assert.ok(start>=0&&end>start);
+const view=new Function(code.slice(start,end)+"\nreturn pipelineView;")();
+const stages=["prepare","input","synthesis","morphometry","qc","score","publish"];
+const job={state:"running",method:"supersynth",pipeline_progress:{stages,stage:"synthesis"}};
+assert.equal(view(job).value,2);assert.equal(view(job).max,7);assert.equal(view(job).active,true);
+assert.match(view(job).label,/Этап 3 из 7/);
+assert.equal(view({...job,pipeline_progress:{stages,stage:null}}).value,undefined);
+assert.equal(view({...job,state:"complete"}).value,7);
+assert.equal(view({...job,state:"pacni_blocked"}).value,undefined);
+assert.equal(view({...job,state:"failed"}).active,undefined);
+assert.equal(view({...job,state:"interrupted"}).active,undefined);
+assert.equal(view({...job,state:"uploading"}),null);
+assert.equal(view({...job,kind:"model"}),null);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
 

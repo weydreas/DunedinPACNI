@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import cloud_progress
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -380,6 +381,7 @@ class Store:
                 report=read(folder/"report.json")
                 if report["id"]!=id or report["status"] not in {"complete","pacni_blocked"}:
                     raise ValueError("Invalid worker report")
+                cloud_progress.mark(folder,meta["method"],"publish")
                 retain_failed=False
                 if meta.get("retain_reconstruction"):
                     try:
@@ -469,7 +471,11 @@ class Store:
             jobs=[];reports=[]
             for p in self.jobs.iterdir():
                 if ID.fullmatch(p.name) and not p.is_symlink():
-                    try: jobs.append(read(p/"job.json"))
+                    try:
+                        meta=read(p/"job.json")
+                        phase=cloud_progress.snapshot(p,meta)
+                        if phase is not None: meta["pipeline_progress"]=phase
+                        jobs.append(meta)
                     except (OSError,ValueError): pass
             for p in self.reports.glob("*.json"):
                 if not ID.fullmatch(p.stem) or p.is_symlink(): continue
