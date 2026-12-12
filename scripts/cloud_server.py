@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import cloud_progress
+from cloud_sources import Sources
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -143,6 +144,13 @@ def clean_request(req):
     clean["retain_reconstruction"]=retain
     if "catalog_id" in req or "series_id" in req:
         clean.update(catalog_id=checked_id(req.get("catalog_id")),series_id=checked_id(req.get("series_id")))
+    for flag in ("retain_source","reuse_source"):
+        value=req.get(flag,False)
+        if type(value)!=bool or (value and "catalog_id" not in clean):
+            raise ValueError("Source storage requires a registered series")
+        if value: clean[flag]=True
+    if clean.get("retain_source") and clean.get("reuse_source"):
+        raise ValueError("Choose upload or reuse")
     return clean
 
 
@@ -182,12 +190,14 @@ def clean_catalog(req):
     rows=req["series"];require(isinstance(rows,list) and 1<=len(rows)<=300)
     result=[];seen=set();total=0
     for row in rows:
-        require(isinstance(row,dict) and CATALOG_KEYS<=set(row)<=CATALOG_KEYS|{"synthetic"})
+        require(isinstance(row,dict) and CATALOG_KEYS<=set(row)<=CATALOG_KEYS|{"synthetic","size_bytes"})
         synthetic=row.get("synthetic",False);require(type(synthetic)==bool)
         sid=checked_id(row["series_id"]);require(sid not in seen);seen.add(sid)
         fmt=enum(row["format"],{"nifti","dicom"})
         count=row["count"];require(type(count)==int and 1<=count<=6000 and (fmt!="nifti" or count==1))
         total+=count;require(total<=6000)
+        size=row.get("size_bytes")
+        if "size_bytes" in row: require(type(size)==int and 0<size<=2**53-1)
         exam=row["exam_date"]
         if exam is not None:
             require(isinstance(exam,str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}",exam)))
@@ -215,7 +225,8 @@ def clean_catalog(req):
         if synthetic: require(not selectable and quality=="unknown" and rec is None)
         result.append(dict(series_id=sid,format=fmt,count=count,exam_date=exam,contrast=contrast,agent=agent,
                            acquisition=acquisition,shape=shape,voxel_mm=voxel,thickness_mm=thickness,
-                           quality=quality,recommendation=rec,reason=reason,selectable=selectable,**({"synthetic":True} if synthetic else {})))
+                           quality=quality,recommendation=rec,reason=reason,selectable=selectable,**({"synthetic":True} if synthetic else {}),
+                           **({"size_bytes":size} if size is not None else {})))
     return dict(schema=1,study_id=study,catalog_id=revision,homogeneity=homogeneous,series=result,
                 source="client_header_inventory_unverified",saved_utc=now(),**({"patient_code":patient_code} if patient_code else {}))
 
@@ -227,6 +238,7 @@ class Store:
         for p in (self.jobs,self.reports,self.shared,self.catalogs):
             p.mkdir(exist_ok=True,mode=0o700)
             if p.is_symlink() or (os.name=="posix" and p.stat().st_mode & 0o077): raise ValueError("Unsafe storage")
+        self.sources=Sources(root/"sources")
         self.lock=threading.RLock()
         self.active=None
         self.interrupted=False
@@ -245,7 +257,27 @@ class Store:
     def save_catalog(self,req):
         clean=clean_catalog(req)
         with self.lock:
-            write(self.catalogs/(clean["study_id"]+".json"),clean)
+            path=self.catalogs/(clean["study_id"]+".json")
+            if path.is_symlink(): raise ValueError("Unsafe catalog path")
+            if path.exists():
+                old=read(path)
+                if old["catalog_id"]!=clean["catalog_id"] or old["study_id"]!=clean["study_id"]:
+                    raise ValueError("Existing catalog cannot be replaced; reconnect and reindex it")
+                if old["schema"]!=clean["schema"] or old["homogeneity"]!=clean["homogeneity"]:
+                    raise ValueError("Catalog identity or homogeneity changed")
+                if old.get("patient_code") and old.get("patient_code")!=clean.get("patient_code"):
+                    raise ValueError("Catalog patient identity changed")
+                incoming={r["series_id"]:r for r in clean["series"]}
+                merged=[]
+                for row in old["series"]:
+                    new=incoming.pop(row["series_id"],None)
+                    if new is None or any(new.get(k)!=v for k,v in row.items() if k!="size_bytes"):
+                        raise ValueError("Reindex would remove or modify an existing series")
+                    if "size_bytes" in row and new.get("size_bytes",row["size_bytes"])!=row["size_bytes"]:
+                        raise ValueError("Previously registered series size changed")
+                    merged.append({**row,**new})
+                clean={**old,**clean,"series":merged+list(incoming.values())}
+            write(path,clean)
         return {"catalog_id":clean["catalog_id"],"saved_utc":clean["saved_utc"]}
 
     def list_catalogs(self):
@@ -282,7 +314,14 @@ class Store:
     def delete_catalog(self,study,confirm):
         if confirm!="DELETE": raise ValueError("Explicit DELETE confirmation required")
         with self.lock:
-            (self.catalogs/(checked_id(study)+".json")).unlink(missing_ok=True)
+            checked_id(study)
+            if self.active:
+                job=read(self.job(self.active)/"job.json")
+                if job.get("study_id")==study and job.get("retain_source"):
+                    raise ValueError("Cannot remove catalog during original retention")
+            if any(p.name.startswith(study+"-") for p in self.sources.root.iterdir()):
+                raise ValueError("Delete retained originals explicitly before removing catalog")
+            (self.catalogs/(study+".json")).unlink(missing_ok=True)
 
     def job(self,id):
         path=self.jobs/checked_id(id)
@@ -304,12 +343,24 @@ class Store:
                 if len(rows)!=1 or not rows[0]["selectable"] or rows[0]["format"]!=clean["format"] or rows[0]["count"]!=clean["count"]:
                     raise ValueError("Selected series does not match the saved catalog")
                 clean["source_inventory"]={"catalog_id":inventory["catalog_id"],"series":rows[0],"source":inventory["source"]}
-            if shutil.disk_usage(self.root).free < clean["bytes"]+15*1024**3+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0):
+            if clean.get("retain_source") or clean.get("reuse_source"):
+                row=clean["source_inventory"]["series"]
+                if row.get("size_bytes",clean["bytes"])!=clean["bytes"]:
+                    raise ValueError("Source size does not match registered series")
+            if shutil.disk_usage(self.root).free < clean["bytes"]*(2 if clean.get("retain_source") else 1)+15*1024**3+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0)+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0):
                 raise ValueError("Insufficient free data disk space")
             id=secrets.token_hex(16);folder=self.jobs/id
             folder.mkdir(mode=0o700);(folder/"input").mkdir(mode=0o700)
             meta=dict(clean,id=id,state="uploading",received=0,files=0,created_utc=now())
-            write(folder/"job.json",meta);self.active=id
+            try:
+                if clean.get("reuse_source"):
+                    self.sources.reuse(folder,meta)
+                    meta.update(received=meta["bytes"],files=meta["count"])
+                write(folder/"job.json",meta)
+            except BaseException:
+                shutil.rmtree(folder)
+                raise
+            self.active=id
             return meta
 
     def upload(self,id,index,size,stream):
@@ -338,6 +389,7 @@ class Store:
             folder=self.job(id);meta=read(folder/"job.json")
             if self.active!=id or meta["state"]!="uploading" or meta["received"]!=meta["bytes"] or meta["files"]!=meta["count"]:
                 raise ValueError("Upload is incomplete")
+            if meta.get("retain_source"): self.sources.retain(folder,meta)
             meta.update(state="running",started_utc=now());write(folder/"job.json",meta)
             self.launch(folder,meta)
             return meta
@@ -373,6 +425,12 @@ class Store:
             with (folder/"console.log").open("xb") as log:
                 result=subprocess.run(command,cwd=CODE/"scripts",env=env,input=stdin.encode(),
                                       stdout=log,stderr=subprocess.STDOUT,check=False)
+            if meta.get("retain_source") or meta.get("reuse_source"):
+                try:
+                    no_active_job_container(id)
+                    with self.lock: self.sources.publish_view(folder,meta)
+                except (OSError,ValueError,KeyError,subprocess.SubprocessError) as e:
+                    meta["source_view_error"]=type(e).__name__
             if result.returncode:
                 meta.update(state="failed",exit_code=result.returncode)
             elif meta.get("kind")=="model":
@@ -396,7 +454,7 @@ class Store:
                 try:
                     if retain_failed: raise ValueError("Reconstruction retention failed; scratch preserved")
                     no_active_job_container(id)
-                    for name in ("input","converted","subjects","generated","scoring","logs","progress-history","report.json","console.log"):
+                    for name in ("input","converted","subjects","generated","scoring","logs","progress-history","report.json","console.log","source-view.nii.gz"):
                         path=folder/name
                         if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
                         elif path.exists() or path.is_symlink(): path.unlink()
@@ -437,6 +495,15 @@ class Store:
         return {"synthetic":True,"bytes":size,"sha256":digest.hexdigest(),
                 "filename":meta["method"]+"-"+meta["id"]+".nii.gz","available":True}
 
+    def open_source_view(self,study,catalog,series):
+        with self.lock: return self.sources.open_view(study,catalog,series)
+
+    def delete_source(self,study,catalog,series,confirm):
+        if confirm!="DELETE": raise ValueError("Explicit DELETE confirmation required")
+        with self.lock:
+            self.require_available()
+            self.sources.delete(study,catalog,series)
+
     def open_reconstruction(self,id):
         with self.lock:
             folder=self.job(id);meta=read(folder/"job.json")
@@ -469,6 +536,15 @@ class Store:
     def list(self):
         with self.lock:
             jobs=[];reports=[]
+            # The worker publishes the format-only preview by atomic rename before
+            # inference. It is safe to copy that immutable host file during a run.
+            if self.active:
+                try:
+                    folder=self.job(self.active);meta=read(folder/"job.json")
+                    if meta["state"]=="running" and (meta.get("retain_source") or meta.get("reuse_source")):
+                        self.sources.publish_view(folder,meta)
+                except (OSError,ValueError,KeyError,TypeError):
+                    pass
             for p in self.jobs.iterdir():
                 if ID.fullmatch(p.name) and not p.is_symlink():
                     try:
@@ -502,7 +578,7 @@ class Store:
                             pass
                     reports.append(summary)
                 except (OSError,ValueError): pass
-            return {"active":self.active,"interrupted":self.interrupted,
+            return {"active":self.active,"interrupted":self.interrupted,"sources":self.sources.list(),
                     "jobs":sorted(jobs,key=lambda r:r.get("created_utc",""),reverse=True),
                     "reports":sorted(reports,key=lambda r:r.get("finished_utc",""),reverse=True)}
 
@@ -614,6 +690,15 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
                 elif path=="/api/state": self.respond(200,dict(store.list(),csrf=csrf))
                 elif path=="/api/catalogs": self.respond(200,store.list_catalogs())
                 elif path.startswith("/api/catalog/"): self.respond(200,store.catalog(path.rsplit("/",1)[1]))
+                elif path.startswith("/api/source-view/"):
+                    ids=path.split("/")[3:]
+                    if len(ids)!=3: raise ValueError("Invalid source identity")
+                    f,info=store.open_source_view(*ids)
+                    with f:
+                        try:
+                            self.response_headers(200,info["bytes"],"application/octet-stream",{})
+                            shutil.copyfileobj(f,self.wfile,1024**2)
+                        except OSError: pass
                 elif path.startswith("/api/reconstruction/"):
                     f,info=store.open_reconstruction(path.rsplit("/",1)[1])
                     with f:
@@ -636,6 +721,11 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
                     store.delete_catalog(path.rsplit("/",1)[1],body.get("confirm") if isinstance(body,dict) else None);self.respond(200,{"deleted":True})
                 elif path=="/api/model": self.respond(202,store.model(body))
                 elif path.startswith("/api/start/"): self.respond(202,store.start(path.rsplit("/",1)[1]))
+                elif path.startswith("/api/source-delete/"):
+                    ids=path.split("/")[3:]
+                    if len(ids)!=3: raise ValueError("Invalid source identity")
+                    store.delete_source(*ids,body.get("confirm") if isinstance(body,dict) else None)
+                    self.respond(200,{"deleted":True})
                 elif path.startswith("/api/reconstruction-delete/"):
                     store.delete_reconstruction(path.rsplit("/",1)[1],body.get("confirm") if isinstance(body,dict) else None);self.respond(200,{"deleted":True})
                 elif path.startswith("/api/delete/"):

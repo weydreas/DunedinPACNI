@@ -214,6 +214,24 @@ def run(job, meta, shared):
                 [mount(job/"input","/dicom"),mount(output_dir,"/converted",False)],"DICOM-conversion")
     stage("input")
     path,geom=input_image(job,meta,convert)
+    if meta.get("retain_source") or meta.get("reuse_source"):
+        # A format-only preview of the measured input, never a synthetic T1.
+        import gzip
+        view=job/"source-view.nii.gz"
+        part=job/"source-view.part"
+        try:
+            if path.name.endswith(".nii.gz"):
+                if path.stat().st_size>256*1024**2: raise ValueError("View too large")
+                shutil.copyfile(path,part)
+            else:
+                if path.stat().st_size>128*1024**2: raise ValueError("View too large")
+                with path.open("rb") as src,gzip.open(part,"wb") as dst:
+                    shutil.copyfileobj(src,dst,1024**2)
+            if part.stat().st_size>256*1024**2: raise ValueError("View too large")
+            part.chmod(0o600);part.replace(view)
+        except (OSError,ValueError) as e:
+            print("Original preview unavailable: "+type(e).__name__)
+        finally: part.unlink(missing_ok=True)
     ext=".nii.gz" if path.name.endswith(".nii.gz") else ".nii"
     src="/source"+ext
     license_mount=mount(license_file,"/pacni-license.txt")

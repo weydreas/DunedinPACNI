@@ -125,13 +125,13 @@ full DICOM validator or a pixel decoder.
   missing end slices are not implemented. Coverage is a coarse geometry check.
 - The separate **Save catalog on VDS** action sends only a fixed structured
   allowlist (random study/series/revision IDs, date, acquisition, geometry,
-  enums/counts/recommendations). No raw tags, UIDs, descriptions, file names,
+  enums/counts/recommendations and optional total byte size). No raw tags, UIDs, descriptions, file names,
   paths or pixels are sent. Exact dates and geometry remain sensitive even
   with pseudonymous identifiers. Storage is private under `data/catalogs/`
   outside the checkout; one latest catalog per study. A revision-specific local
   copy retains the file mapping; if a saved revision is used to launch a job,
   its selected metadata is retained in the job and report. Deleting the catalog
-  does not delete reports or local files. Image upload still requires separate
+  does not delete reports or local files; it is blocked while retained originals exist or an original-retaining upload is active. Image upload still requires separate
   consent and the server still independently converts/checks the selected volume.
 - Limits: 6000 directory entries, 8 nested levels, 300 series; 3000 files /
   2 GiB per uploaded series. Re-check file size and modification time before
@@ -146,15 +146,11 @@ No data migration or repeated registration is required. Entries are sorted by
 exam date, labeled as brain MRI studies in this application, and use the study
 ID to distinguish duplicate labels. Unknown dates remain unknown.
 
-Opening a catalog fetches metadata only. It does not provide access to the
-original file paths or pixels, and cannot start a calculation until the operator
-connects the original study folder. The browser checks the local study.json
+Opening a catalog fetches metadata and availability information. It does not expose local file paths. A retained original can be viewed and used for another calculation without connecting the original folder. For all other calculations, connect the original study folder. The browser checks the local study.json
 identifier, rescans the files and compares their relative file sets and structured
 metadata against the saved local revision mapping. If these match, the registered
 catalog and series IDs are retained for subsequent report provenance. This is
-not byte-level identity verification. If the mapping is missing or the scan
-differs, review and explicitly register a new revision. The original source
-folder and prior reports are not modified by server catalog browsing.
+not byte-level identity verification. Use **Повторная индексация каталога** to add series and previously missing size metadata while keeping existing IDs, rows, reports and synthetic results. It requires the original folder and a matching local revision mapping. If an existing series is missing or its metadata has changed, reindexing fails closed; no replacement or deletion is performed. The original source files and prior reports are not modified by browsing or reindexing.
 
 New registrations may include an optional patient pseudonym derived locally from
 the DICOM PatientID and issuer with a browser-local HMAC key. Neither the raw
@@ -163,8 +159,8 @@ mixed study. Missing or inconsistent identifiers and unavailable local key
 storage yield no pseudonym. Without an issuer the pseudonym is scoped to the
 study, not a cross-study patient identifier. Different browser profiles, origins
 or cleared local storage can generate different codes; this is not a master
-patient index or an identity verification mechanism. Legacy catalogs have no
-patient code until explicitly registered again with new metadata. Existing dates,
+patient index or an identity verification mechanism. Legacy catalogs may lack a
+patient code or size until explicitly enriched through reindexing. Existing dates,
 series IDs and stored catalogs remain compatible.
 
 The registered catalog picker is a single dropdown beside the folder picker.
@@ -175,22 +171,28 @@ catalogs, reports and server-side running jobs untouched. Selection is disabled
 during scanning/upload, so an in-flight transfer cannot lose its source.
 
 
+## Retaining and reusing original series
+
+For an already registered and connected series, explicitly select **Сохранить оригинал на VDS** before starting the first calculation. After a complete upload the server stores an independent private copy under `data/sources/`, keyed by study/catalog/series IDs, with per-file SHA-256 digests. The original DICOM files are retained unchanged; they may contain identifiable patient information. Use retention only with authorization and appropriate storage and retention controls. Original retention is off by default.
+
+The catalog shows file count and total bytes, and the retained server copy separately. The **Открыть** action becomes available when the worker publishes a validated format-only NIfTI preview of the measured image, not a synthetic reconstruction. A preview is limited to 256 MiB compressed; an invalid/unsupported preview does not imply the original is absent. Choose the retained series and another method to run without uploading the originals again. The server verifies each copied file against its retained SHA-256 before processing. The existing synthetic retention and report export options remain independent.
+
+**Удалить с VDS** removes the retained original and its preview only, with confirmation, when no calculation is active or interrupted. Prior reports, synthetic reconstructions, local files and catalog entries are preserved. Previously cleaned-up originals cannot be recovered by reindexing; upload once with retention enabled. This is a research viewer, not a clinical diagnostic tool.
+
 ## Exporting synthetic MRI
 
-For SynthSR / SuperSynth, explicitly check the reconstruction-retention option before launching a job. By default only the research report survives successful processing. With retention selected, a completed job (including a published `pacni_blocked` report) preserves the validated synthetic T1 NIfTI, up to 256 MiB compressed, in private job storage; original inputs, other generated files and ordinary scratch are still cleaned up. A failed computation or retention failure keeps scratch for troubleshooting; a failed pipeline does not publish an export through the report API.
+For SynthSR / SuperSynth, explicitly check the reconstruction-retention option before launching a job. By default only the research report survives successful processing. With synthetic retention selected, a completed job (including a published `pacni_blocked` report) preserves the validated synthetic T1 NIfTI, up to 256 MiB compressed, in private job storage; ordinary scratch is still cleaned up. Original retention is a separate explicit choice. A failed computation or retention failure keeps scratch for troubleshooting; a failed pipeline does not publish an export through the report API.
 
 Open the report and connect the matching original study folder to enable the local export. The browser verifies the byte length and SHA-256, saves the volume to `DunedinPACNI-synthetic/<method>-<job-id>.nii.gz`, checks the saved file again and writes a JSON provenance sidecar. Conflicting existing files are not overwritten. The authenticated server copy remains available until explicitly deleted; deleting just that copy preserves the report and its digest. Neither the synthetic volume nor its provenance is a clinical validation of the reconstruction.
 
-Reselect the local study folder to scan exported data and explicitly register the updated catalog if desired. Known synthetic series (explicit metadata or recognizable synthesis names) display a yellow badge and cannot be selected as original acquisitions. A derived/secondary tag alone does not establish AI synthesis, and undocumented synthetic data may remain undetected. Older registered catalogs continue to work; they need rescanning and re-registration to acquire the new provenance flag.
+Use additive reindexing to scan exported data and enrich the registered catalog if desired. Known synthetic series (explicit metadata or recognizable synthesis names) display a yellow badge and cannot be selected as original acquisitions. A derived/secondary tag alone does not establish AI synthesis, and undocumented synthetic data may remain undetected. Older registered catalogs continue to work; existing structured metadata must match during reindexing.
 
 
 The study table also lists available retained synthetic images for the selected
 study, independently of whether a local source folder is connected. These
 are live server rows, not additions to the persisted local inventory; a local
 copy and a server copy may appear separately. Select opens the reconstruction
-report; Download saves a verified NIfTI and provenance JSON to the matching
-study folder (prompts to connect it if necessary); Delete from VDS removes only
-the retained image, with confirmation. Reports and local files remain intact.
+report; the report's local export action saves a verified NIfTI and provenance JSON to the matching study folder. The catalog itself no longer has a Download action. Delete from VDS removes only the retained image, with confirmation. Reports and local files remain intact.
 Synthetic local series can be selected for inspection of metadata, but never
 submitted as original acquisitions. A server row disappears when its retained
 file is deleted or no longer available. Geometry is actual reconstruction
