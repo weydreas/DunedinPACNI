@@ -42,8 +42,8 @@ function enabled(){
   $("run").disabled=Boolean(scanning||catalogBusy||!choices[Number($("series").value)]?.selectable||state.active||state.interrupted||uploading||!folder||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
   for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||state.interrupted||uploading||scanning||catalogBusy);
   const j=state.jobs.find(x=>x.id===$("jobs").value);
-  $("discard").disabled=!j||j.state==="running"||uploading;
-  $("remove").disabled=!currentReport||state.active===currentReport.id;
+  $("discard").disabled=!j||j.state==="running"||uploading||catalogBusy||exporting;
+  $("remove").disabled=!currentReport||state.active===currentReport.id||catalogBusy||exporting;
 }
 for(const id of ["exam","contrast","series","consent","method"])$(id).addEventListener("change",enabled);
 async function privateDir(){if(!folder)throw Error("Подключите локальную папку.");return folder.getDirectoryHandle("DunedinPACNI",{create:true});}
@@ -518,7 +518,7 @@ $("deleteReconstruction").addEventListener("click",safe(async()=>{
 }));
 
 $("download").addEventListener("click",()=>{if(!currentReport)return;const r={...currentReport};delete r.serverCopy;const url=URL.createObjectURL(new Blob([JSON.stringify(r,null,2)],{type:"application/json"}));const a=node("a");a.href=url;a.download="report-"+r.id+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});
-async function remove(id){if(prompt("Удалить серверную копию и временные файлы? Введите DELETE")!=="DELETE")return;await api("/api/delete/"+id,{confirm:"DELETE"});await refresh();}
+async function remove(id){if(catalogBusy||exporting)return;if(prompt("Удалить серверную копию и временные файлы? Введите DELETE")!=="DELETE")return;await api("/api/delete/"+id,{confirm:"DELETE"});await refresh();}
 $("remove").addEventListener("click",safe(async()=>{if(currentReport?.serverCopy)await remove(currentReport.id);}));
 $("discard").addEventListener("click",safe(async()=>{if(selectedJob)await remove(selectedJob);}));
 for(const b of document.querySelectorAll("[data-model]"))b.addEventListener("click",safe(async()=>{
