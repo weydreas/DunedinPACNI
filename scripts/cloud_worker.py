@@ -15,6 +15,7 @@ import synthsr_upscale as sr
 import freesurfer_progress as progress
 import mri_pipeline as pipeline
 import console_output as console
+import cloud_progress
 
 CODE = Path(__file__).resolve().parents[1]
 METHODS = ("native", "synthsr", "supersynth", "clinical")
@@ -174,6 +175,8 @@ def input_image(job, meta, convert):
 def run(job, meta, shared):
     method=meta["method"]
     if method not in METHODS: raise ValueError("Unknown method")
+    def stage(name): cloud_progress.mark(job,method,name)
+    stage("prepare")
     license_file=shared/"license.txt"
     if not license_file.is_file(): raise RuntimeError("Server FreeSurfer license missing")
     if not models.sr.engine().startswith("RUNNING"): raise RuntimeError("Docker Linux engine unavailable")
@@ -209,12 +212,15 @@ def run(job, meta, shared):
         if not image: raise RuntimeError("Prepare local DICOM converter image first (see deployment guide)")
         execute(image,["-z","y","-b","n","-ba","y","-f","series_%s","-o","/converted","/dicom"],
                 [mount(job/"input","/dicom"),mount(output_dir,"/converted",False)],"DICOM-conversion")
+    stage("input")
     path,geom=input_image(job,meta,convert)
     ext=".nii.gz" if path.name.endswith(".nii.gz") else ".nii"
     src="/source"+ext
     license_mount=mount(license_file,"/pacni-license.txt")
     common=[mount(subjects,"/subjects",False),license_mount]
     used_image=fs7; model_hash=None; runtime_image=None
+    if method in ("supersynth","synthsr"): stage("synthesis")
+    elif method=="clinical": stage("morphometry")
     if method=="synthsr":
         image=models.sr.local_image(models.sr.image_name())
         if not image or models.sr.cache_state(CODE)!="VERIFIED": raise RuntimeError("Prepare SynthSR in Model Center first")
@@ -246,10 +252,12 @@ def run(job, meta, shared):
             g=sr.nifti_info(t1)
             if not g or g["volumes"]!=1 or any(not .9<=v<=1.1 for v in g["voxel_mm"]): raise RuntimeError("Invalid synthetic 1 mm image")
         ext=".nii.gz" if t1.name.endswith(".nii.gz") else ".nii"
+        stage("morphometry")
         with progress.track(folder,subjects,history=shared/"progress-history"):
             execute(fs7,["recon-all","-sd","/subjects","-s",sid,"-i","/t1"+ext,"-all","-parallel","-openmp",threads],
                     [mount(t1,"/t1"+ext),*common],"FreeSurfer")
         if not (folder/"scripts"/"recon-all.done").is_file(): raise RuntimeError("Missing FreeSurfer completion marker")
+    stage("qc")
     morphology=metrics(folder/"stats")
     report={"schema":1,"id":meta["id"],"study_id":meta["study_id"],"exam_date":meta["exam_date"],
             "started_utc":meta["started_utc"],"finished_utc":now(),"method":method,
@@ -268,6 +276,7 @@ def run(job, meta, shared):
         report["reason"]="Missing/incomplete standard FreeSurfer statistics"
         return report
     report["structural_qc"]="pass"
+    stage("score")
     (output/"sublist.csv").write_text("ID\n"+sid+"\n",encoding="ascii")
     try:
         execute(r_image,["Rscript","/audit.R","/subjects","/results"],
