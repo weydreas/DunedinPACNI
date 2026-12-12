@@ -80,6 +80,15 @@ const geometry=I.niftiHeader(nii);assert.deepEqual(geometry,{shape:[160,160,160]
 assert.equal(I.analyzeNifti(geometry).quality,"unknown");
 assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"T1",MRAcquisitionType:"3D"}).quality,"native_candidate");
 assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"SynthSR T1",MRAcquisitionType:"3D"}).selectable,false);
+assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"SynthSR T1",MRAcquisitionType:"3D"}).synthetic,true);
+assert.equal(I.analyzeNifti(geometry,{},"SuperSynth-012345.nii.gz").synthetic,true);
+assert.equal(I.analyzeNifti(geometry,{Synthetic:true}).synthetic,true);
+assert.equal(I.analyzeNifti(geometry,{DunedinPACNI:{synthetic:true}}).synthetic,true);
+assert.equal(I.analyzeNifti(geometry,{ImageType:["DERIVED","SECONDARY"]}).synthetic,undefined);
+assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"T1",MRAcquisitionType:"3D"},"T1.nii.gz").synthetic,undefined);
+assert.equal(I.analyzeDicom(volume(1,160,{description:"SuperSynth T1"})).synthetic,true);
+assert.equal(I.analyzeDicom(volume(1,160,{description:"SuperSynth T1"})).selectable,false);
+assert.equal(I.analyzeDicom(volume(1,160,{imageType:"DERIVED\\SECONDARY"})).synthetic,undefined);
 assert.equal(I.dateValue("20150230"),null);assert.equal(I.dateValue("20150712"),"2015-07-12");
 const gzip=require("node:zlib").gzipSync(nii);
 (async()=>{
@@ -112,6 +121,7 @@ assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],files:["a/2","a/3"]}])
 assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],voxel_mm:[1,1,2]}]),null);
 assert.equal(I.matchCatalog(saved,{...mapping,catalog_id:"e".repeat(32)},scanned),null);
 assert.equal(I.matchCatalog(saved,null,scanned),null);
+assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],synthetic:true}]),null);
 assert.equal(I.matchCatalog(saved,{...mapping,study_id:"e".repeat(32)},scanned),null);
 assert.equal(funcs.savedDate(saved),"2015-07-12");
 assert.equal(funcs.savedDate({...saved,homogeneity:"mixed"}),null);
@@ -130,7 +140,7 @@ const clear=id=>$(id).replaceChildren();
 const Option=function(label,value){this.label=label;this.value=value;};
 const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
-let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,currentReport=null,state={jobs:[],active:"running-job"};
+let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,currentReport=null,state={jobs:[],active:"running-job"};
 let rendered=false;function renderInventory(){rendered=true;}
 let calls=[];const api=async path=>{calls.push(path);if(path==="/api/catalogs")return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped:0};if(path==="/api/catalog/"+saved.study_id)return saved;throw Error("unexpected API "+path);};
 `+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+String.raw`
@@ -263,6 +273,14 @@ class CatalogServerTests(unittest.TestCase):
         self.assertEqual(len(self.store.list_catalogs()["catalogs"]),2)
         self.store.delete_catalog(new_study,"DELETE")
         self.assertEqual(len(self.store.list_catalogs()["catalogs"]),1)
+
+    def test_synthetic_catalog_roundtrip(self):
+        row=dict(self.series,synthetic=True,selectable=False,quality="unknown",recommendation=None,reason="derived_source")
+        self.store.save_catalog(dict(self.request,series=[row]))
+        self.assertTrue(self.store.catalog(self.request["study_id"])["series"][0]["synthetic"])
+        self.assertEqual(self.store.list_catalogs()["skipped"],0)
+        for bad in (dict(self.series,synthetic=True),dict(row,synthetic="true")):
+            with self.assertRaises(ValueError):self.store.save_catalog(dict(self.request,series=[bad]))
 
     def test_catalog_http_access(self):
         import base64
