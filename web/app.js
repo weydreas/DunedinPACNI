@@ -31,7 +31,7 @@ function enabled(){
   for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
   $("save").disabled=scanning||uploading||!currentReport||!folder||studyId!==currentReport.study_id;
   $("catalogSave").disabled=!folder||!catalog||scanning||uploading||catalogBusy||!catalog.series.length;
-  $("catalogDelete").disabled=!catalog||scanning||uploading||catalogBusy;
+  $("catalogDelete").disabled=!catalog||(!folder&&!catalogSaved)||scanning||uploading||catalogBusy;
   $("run").disabled=Boolean(scanning||catalogBusy||!choices[Number($("series").value)]?.selectable||state.active||state.interrupted||uploading||!folder||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
   for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||state.interrupted||uploading||scanning||catalogBusy);
   const j=state.jobs.find(x=>x.id===$("jobs").value);
@@ -119,14 +119,14 @@ function showRegisteredCatalog(saved){
 async function loadCatalogList(){
   const data=await api("/api/catalogs");
   clear("catalogSelect");$("catalogSelect").add(new Option("Выберите исследование",""));
-  const labels=data.catalogs.map(catalogLabel);
+  const labels=data.catalogs.map(catalogLabel),counts=new Map();
+  for(const label of labels)counts.set(label,(counts.get(label)||0)+1);
   data.catalogs.forEach((row,i)=>{
-    const label=labels[i]+(labels.filter(x=>x===labels[i]).length>1?" · исследование "+row.study_id.slice(0,8):"")+" · "+row.series_count+" сер.";
+    const label=labels[i]+(counts.get(labels[i])>1?" · исследование "+row.study_id.slice(0,8):"")+" · "+row.series_count+" сер.";
     $("catalogSelect").add(new Option(label,row.study_id));
   });
   $("catalogListStatus").textContent=(data.catalogs.length?"Зарегистрировано: "+data.catalogs.length:"Пока нет зарегистрированных каталогов.")+(data.skipped?" · Не удалось прочитать записей: "+data.skipped:"");
   $("catalogBrowser").hidden=false;
-  if(catalogSaved&&studyId)$("catalogSelect").value=studyId;
 }
 $("catalogBrowse").addEventListener("click",safe(async()=>{
   if(scanning||uploading||catalogBusy)return;
@@ -247,7 +247,7 @@ async function openFolder(expected=null){
     await writeFile(dir,"series-catalog.json",JSON.stringify({...catalog,series:choices.map(c=>({...seriesData(c),label:c.label,files:c.paths}))},null,2));
     renderInventory();$("exam").value=catalogDate||"";
     if(catalogDate)$("selectionInfo").textContent="Дата предложена по метаданным исследования; подтвердите при выборе серии.";
-    $("sourceInfo").textContent="Найдены серии: "+choices.length+" · прочие файлы: "+ignored+" · "+(mixed?"Несколько исследований/дат: выберите одну папку исследования":homogeneity==="single_study"?"Один обнаруженный DICOM Study UID; принадлежность NIfTI отдельно не доказана":"Однородность всего исследования не подтверждена");
+    $("sourceInfo").textContent="Найдены серии: "+choices.length+" · прочие файлы: "+ignored+" · "+(mixed?"Разные исследования, даты или PatientID: выберите одну папку исследования":homogeneity==="single_study"?"Один обнаруженный DICOM Study UID; принадлежность NIfTI отдельно не доказана":"Однородность всего исследования не подтверждена");
     $("catalogStatus").textContent=catalogSaved?"Исходная папка подключена. Состав и метаданные совпадают с зарегистрированным каталогом.":expected?"Исходная папка подключена, но сохранённая привязка не подтверждена. Проверьте и зарегистрируйте новый каталог.":"Каталог сохранён локально: DunedinPACNI/series-catalog.json. На VDS пока не передан.";
     await localIndex();
   }catch(e){
@@ -277,7 +277,7 @@ $("catalogDelete").addEventListener("click",safe(async()=>{
   if(!catalog||scanning||uploading||catalogBusy)return;
   if(!confirm("Удалить только серверный каталог этого исследования? Локальные файлы и отчёты не изменятся."))return;
   catalogBusy=true;enabled();
-  try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;$("catalogStatus").textContent="Серверный каталог удалён. Локальные файлы не изменены.";if(!$("catalogBrowser").hidden)await loadCatalogList();}
+  try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;if(!folder)$("inventoryTitle").textContent="Каталог серий · удалён с VDS";$("catalogStatus").textContent="Серверный каталог удалён. Локальные файлы не изменены.";if(!$("catalogBrowser").hidden)await loadCatalogList();}
   finally{catalogBusy=false;enabled();}
 }));
 function uploadFile(id,index,file,previous,total){
