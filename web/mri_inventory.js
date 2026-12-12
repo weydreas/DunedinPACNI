@@ -107,8 +107,8 @@ function niftiHeader(bytes){
   if(v.getInt32(0,little)!==348||String.fromCharCode(...b.subarray(344,348))!=="n+1\0")throw Error("Only single-file NIfTI-1 supported");
   const rank=v.getInt16(40,little),dims=Array.from({length:7},(_,i)=>v.getInt16(42+i*2,little));
   if(rank<3||rank>7||dims.slice(0,rank).some(x=>x<1)||dims.slice(3,rank).some(x=>x!==1))throw Error("Not one 3D volume");
-  const units=b[123]&7,scale=units===1?1000:units===2?1:units===3?.001:null;
-  if(!scale)throw Error("Unknown spatial units");
+  const units=b[123]&7,scale=1;
+  if(units!==2)throw Error("Only explicit millimeter spatial units supported by the cloud worker");
   const voxel=[1,2,3].map(i=>round(Math.abs(v.getFloat32(76+i*4,little))*scale));
   if(!voxel.every(positive))throw Error("Invalid voxel geometry");
   return {shape:dims.slice(0,3),voxel_mm:voxel};
@@ -176,6 +176,7 @@ function analyzeDicom(headers){
 function analyzeNifti(geometry,meta={}){
   const m={...base(),...geometry,exam_date:dateValue(meta.StudyDate),contrast:sequenceType(meta.SeriesDescription,meta.ProtocolName,meta.SequenceName,meta.PulseSequenceDetails),agent:agentStatus(meta.ContrastBolusAgent),
     acquisition:["2D","3D"].includes(meta.MRAcquisitionType)?meta.MRAcquisitionType:"unknown",thickness_mm:positive(meta.SliceThickness)?round(meta.SliceThickness):null};
+  if(/derived|secondary|synthsr|supersynth/i.test([meta.ImageType,meta.SeriesDescription,meta.ProtocolName].flat().join(" ")))return {...m,reason:"derived_source"};
   // Sidecar is not proof of original acquisition or image quality; no green if provenance unknown.
   return classify(m);
 }
