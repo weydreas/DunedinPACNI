@@ -142,7 +142,7 @@ const clear=id=>$(id).replaceChildren();
 const Option=function(label,value){this.label=label;this.value=value;};
 const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
-let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,pendingFolder=null,currentReport=null,state={jobs:[],active:"running-job"};
+let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,pendingFolder=null,processingJob="",currentReport=null,state={jobs:[],active:"running-job"};
 let rendered=false;function renderInventory(){rendered=true;}
 let connections=[];async function openFolder(expected,handle=null){connections.push([expected.study_id,handle]);folder=handle||{name:"manual"};enabled();}
 let calls=[];const api=async path=>{calls.push(path);if(path==="/api/catalogs")return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped:0};if(path==="/api/catalog/"+saved.study_id)return saved;throw Error("unexpected API "+path);};
@@ -309,6 +309,27 @@ state.reports=[];renderInventory();
 assert.equal($("inventory").children[0].children[1].children.length,2);
 assert.equal($("series").value,"0");
 `);view(assert);
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
+
+    def test_pipeline_progress_view(self):
+        js = r"""
+const assert=require("node:assert/strict"),fs=require("node:fs");
+const code=fs.readFileSync(process.argv[1],"utf8");
+const start=code.indexOf("const pipelineLabels="),end=code.indexOf("function renderPipelinePanel(",start);
+assert.ok(start>=0&&end>start);
+const view=new Function(code.slice(start,end)+"\nreturn pipelineView;")();
+const stages=["prepare","input","synthesis","morphometry","qc","score","publish"];
+const job={state:"running",method:"supersynth",pipeline_progress:{stages,stage:"synthesis"}};
+assert.equal(view(job).value,2);assert.equal(view(job).max,7);assert.equal(view(job).active,true);
+assert.match(view(job).label,/Этап 3 из 7/);
+assert.equal(view({...job,pipeline_progress:{stages,stage:null}}).value,undefined);
+assert.equal(view({...job,state:"complete"}).value,7);
+assert.equal(view({...job,state:"pacni_blocked"}).value,undefined);
+assert.equal(view({...job,state:"failed"}).active,undefined);
+assert.equal(view({...job,state:"interrupted"}).active,undefined);
+assert.equal(view({...job,state:"uploading"}),null);
+assert.equal(view({...job,kind:"model"}),null);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
 
