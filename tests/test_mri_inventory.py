@@ -90,6 +90,52 @@ const gzip=require("node:zlib").gzipSync(nii);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js")],check=True)
 
+    def test_registered_catalog_browser_helpers(self):
+        js = r"""
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const I=require(process.argv[1]);
+const code=fs.readFileSync(process.argv[2],"utf8");
+const start=code.indexOf("function displayDate("),end=code.indexOf("async function loadCatalogList(");
+assert.ok(start>=0&&end>start);
+const helpers=code.slice(start,end);
+const funcs=new Function(helpers+"\nreturn {displayDate,catalogLabel,savedDate};")();
+const study="a".repeat(32),revision="b".repeat(32),series="c".repeat(32);
+const row={series_id:series,format:"dicom",count:2,exam_date:"2015-07-12",contrast:"T1",agent:"unknown",acquisition:"3D",
+ shape:[160,160,160],voxel_mm:[1,1,1],thickness_mm:1,quality:"native_candidate",recommendation:"native",reason:"high_resolution",selectable:true};
+const saved={schema:1,study_id:study,catalog_id:revision,homogeneity:"single_study",series:[row]};
+const mapping={...saved,series:[{...row,files:["a/1","a/2"],label:"local"}]};
+const scanned=[{...row,series_id:"d".repeat(32),files:["a/2","a/1"]}];
+assert.deepEqual(I.matchCatalog(saved,mapping,scanned),[series]);
+assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],files:["a/2","a/3"]}]),null);
+assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],voxel_mm:[1,1,2]}]),null);
+assert.equal(I.matchCatalog(saved,{...mapping,catalog_id:"e".repeat(32)},scanned),null);
+assert.equal(I.matchCatalog(saved,null,scanned),null);
+assert.equal(I.matchCatalog(saved,{...mapping,study_id:"e".repeat(32)},scanned),null);
+assert.equal(funcs.savedDate(saved),"2015-07-12");
+assert.equal(funcs.savedDate({...saved,homogeneity:"mixed"}),null);
+assert.equal(funcs.catalogLabel({exam_dates:["2015-07-12"]}),"12.07.2015 · МРТ мозга");
+assert.match(funcs.catalogLabel({exam_dates:[],patient_code:"f".repeat(32)}),/ID ffffffffffff/);
+const a={patientId:"SYNTHETIC_1",issuer:"SYNTHETIC_HOSPITAL"};
+assert.deepEqual(I.patientIdentity([a,a]),{identity:[a.patientId,a.issuer],mixed:false});
+assert.equal(I.patientIdentity([a,{patientId:"SYNTHETIC_2",issuer:a.issuer}]).mixed,true);
+assert.equal(I.patientIdentity([a,{}]).identity,null);
+assert.equal(I.patientIdentity([{}]).identity,null);
+const crypto=require("node:crypto").webcrypto;
+const store=new Map(),storage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)};
+(async()=>{
+ const id=await I.patientCode([a.patientId,a.issuer],study,storage,crypto);
+ assert.match(id,/^[a-f0-9]{32}$/);
+ assert.equal(await I.patientCode([a.patientId,a.issuer],"e".repeat(32),storage,crypto),id);
+ assert.notEqual(await I.patientCode([a.patientId,"OTHER_ISSUER"],study,storage,crypto),id);
+ assert.notEqual(await I.patientCode([a.patientId,""],study,storage,crypto),await I.patientCode([a.patientId,""],"e".repeat(32),storage,crypto));
+ assert.equal(await I.patientCode(null,study,storage,crypto),null);
+ assert.equal(await I.patientCode([a.patientId,a.issuer],study,{getItem(){throw Error("denied")}},crypto),null);
+ assert.ok(!JSON.stringify([...store]).includes(a.patientId));
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js"),str(ROOT/"web"/"app.js")],check=True)
+
 
 class CatalogServerTests(unittest.TestCase):
     def setUp(self):
@@ -135,6 +181,28 @@ class CatalogServerTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.store.save_catalog(req)
         self.assertEqual(list(self.store.catalogs.iterdir()),[])
 
+
+    def test_list_legacy_and_patient_code_catalogs(self):
+        legacy=self.store.save_catalog(self.request)
+        new_study="d"*32
+        self.store.save_catalog(dict(self.request,study_id=new_study,catalog_id="e"*32,patient_code="f"*32))
+        result=self.store.list_catalogs()
+        self.assertEqual(result["skipped"],0)
+        rows={r["study_id"]:r for r in result["catalogs"]}
+        self.assertEqual(rows["a"*32]["catalog_id"],legacy["catalog_id"])
+        self.assertIsNone(rows["a"*32]["patient_code"])
+        self.assertEqual(rows["a"*32]["exam_dates"],["2015-07-12"])
+        self.assertEqual(rows["a"*32]["series_count"],1)
+        self.assertEqual(rows[new_study]["patient_code"],"f"*32)
+        self.assertNotIn("patient_code",self.store.catalog("a"*32))
+        for changes in ({"patient_code":"raw-id"},{"patient_code":123},{"patient_id":"raw-id"}):
+            with self.assertRaises(ValueError):self.store.save_catalog(dict(self.request,**changes))
+        (self.store.catalogs/("1"*32+".json")).write_text("broken")
+        self.assertEqual(self.store.list_catalogs()["skipped"],1)
+        self.assertEqual(len(self.store.list_catalogs()["catalogs"]),2)
+        self.store.delete_catalog(new_study,"DELETE")
+        self.assertEqual(len(self.store.list_catalogs()["catalogs"]),1)
+
     def test_catalog_http_access(self):
         import base64
         import threading
@@ -154,12 +222,16 @@ class CatalogServerTests(unittest.TestCase):
                     return response.status,response.read()
                 finally:connection.close()
             try:
+                self.assertEqual(request("GET","/api/catalogs")[0],401)
                 self.assertEqual(request("POST","/api/catalog",json.dumps(self.request))[0],401)
                 hdr={"Authorization":"Basic "+base64.b64encode(b"pacni:good").decode(),"Content-Type":"application/json"}
                 self.assertEqual(request("POST","/api/catalog",json.dumps(self.request),hdr)[0],403)
                 hdr.update({"Origin":origin,"X-CSRF-Token":"token"})
                 self.assertEqual(request("GET","/mri_inventory.js",headers=hdr)[0],200)
                 self.assertEqual(request("POST","/api/catalog",json.dumps(self.request),hdr)[0],201)
+                status,body=request("GET","/api/catalogs",headers=hdr)
+                self.assertEqual(status,200)
+                self.assertEqual(json.loads(body)["catalogs"][0]["study_id"],self.request["study_id"])
                 self.assertEqual(request("GET","/api/catalog/"+self.request["study_id"])[0],401)
                 status,body=request("GET","/api/catalog/"+self.request["study_id"],headers=hdr)
                 self.assertEqual(status,200)
