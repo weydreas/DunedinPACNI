@@ -115,7 +115,7 @@ const assert=require("node:assert/strict"),fs=require("node:fs");
 const code=fs.readFileSync(process.argv[1],"utf8");
 const start=code.indexOf("function bindInfoWidgets(doc)"),end=code.indexOf("bindInfoWidgets(document);",start);
 assert.ok(start>=0&&end>start);
-const bind=new Function(code.slice(start,end)+"\\nreturn bindInfoWidgets;")();
+const bind=new Function(code.slice(start,end)+"\nreturn bindInfoWidgets;")();
 function element(){
  const events={},attrs={};
  return {events,attrs,hidden:false,focusVisible:false,addEventListener(k,f){(events[k]??=[]).push(f);},
