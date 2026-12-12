@@ -19,3 +19,20 @@
 
 /* Large single-plane viewer; preserve slice proportions without implying new resolution. */
 .brain-plane-tabs{display:flex;flex-wrap:wrap;gap:4px;margin:10px 0}.brain-plane-tabs .selected{background:#304b60;color:#fff;border-color:#75c5ef}.brain-plane-large{background:#0b1118;border:1px solid #34404c;border-radius:6px;padding:12px}.brain-plane-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.brain-plane-toolbar label{flex:1;min-width:160px;margin:0}.brain-plane-toolbar input[type=range]{width:100%;margin:7px 0}.brain-large-canvas{display:block;width:100%;height:auto;max-height:75vh;object-fit:contain;image-rendering:pixelated;background:#000;margin:8px auto 0}.brain-view-content:fullscreen{overflow:auto;background:#101820;padding:14px;color:#dce5ed}.brain-view-content:fullscreen .brain-large-canvas{max-height:calc(100vh - 220px)}.brain-view-content:fullscreen .brain-plane-large{border:none}
+
+/* Compact headings: primary state and actions stay visible; help is on demand. */
+.section-heading{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;margin:0 0 12px}
+.section-heading h2,.section-heading h3{margin:0;min-width:0;overflow-wrap:anywhere;flex:0 1 auto}
+.section-heading h2{flex:1 1 0}
+#folder{font-weight:500;color:#b1bfcc}
+#local>.actions:first-of-type{margin:10px 0}
+.catalog-heading{margin-bottom:4px}
+.catalog-heading #catalogReindex{padding:7px 10px;font-size:13px}
+.info-widget{position:relative;margin-left:auto;flex:0 0 auto;align-self:center}
+.info-trigger{display:grid;place-items:center;width:28px;height:28px;padding:0;border-radius:50%;border:1px solid #7693a8;background:#253747;color:#dce5ed;font:700 17px/1 system-ui,sans-serif}
+.info-trigger:hover,.info-trigger[aria-expanded=true]{border-color:#75c5ef;color:#a6ddff;background:#304b60}
+.info-trigger:focus-visible{outline:2px solid #75c5ef;outline-offset:3px}
+.info-panel{position:absolute;z-index:20;right:0;top:100%;width:min(38rem,calc(100vw - 72px));max-height:65vh;overflow:auto;background:#202f3d;border:1px solid #607c91;border-radius:7px;padding:12px 14px;box-shadow:0 6px 22px #0007;color:#dce5ed;font-size:13px;line-height:1.55;font-weight:400;text-align:left;overflow-wrap:anywhere}
+.info-panel[hidden],#catalogListStatus[hidden],#compat[hidden]{display:none}
+.info-panel p{margin:0 0 8px}.info-panel p:last-child{margin:0}
+@media(max-width:600px){.section-heading{gap:8px}.catalog-heading h3{flex:1 1 100%}.info-panel{width:min(38rem,calc(100vw - 108px))}}

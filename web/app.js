@@ -256,7 +256,7 @@ async function folderPermission(handle){
 function clearStudy(){
   pendingFolder=null;folder=null;studyId=null;catalog=null;catalogDate=null;catalogSaved=false;choices=[];
   $("catalogSelect").value="";
-  $("folder").textContent="Исследование не выбрано.";
+  $("folder").textContent="";
   clear("inventory");$("inventoryPanel").hidden=true;
   clear("series");$("series").add(new Option("Выберите папку или каталог",""));$("series").value="";
   for(const id of ["sourceInfo","catalogStatus","selectionInfo","uploadText","saved"])$(id).textContent="";
@@ -271,7 +271,7 @@ function showRegisteredCatalog(saved){
   if(!saved||!validId(saved.study_id)||!validId(saved.catalog_id)||!Array.isArray(saved.series))throw Error("Некорректный зарегистрированный каталог");
   pendingFolder=null;folder=null;studyId=saved.study_id;$("upload").hidden=true;$("uploadText").textContent="";$("processing").hidden=true;catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
   choices=saved.series.map((s,i)=>({...s,label:"Серия "+(i+1)+" · "+s.format.toUpperCase()+" · "+s.series_id.slice(0,8)}));
-  $("folder").textContent="Зарегистрированный каталог · "+displayDate(catalogDate)+" · МРТ мозга"+(saved.patient_code?" · ID "+saved.patient_code.slice(0,12):"");
+  $("folder").textContent=": зарегистрированный каталог · "+displayDate(catalogDate)+" · МРТ мозга"+(saved.patient_code?" · ID "+saved.patient_code.slice(0,12):"");
   $("sourceInfo").textContent="Для расчёта из сохранённого оригинала подключать локальную папку не нужно. Для новых серий и локального экспорта подключите папку.";
   $("catalogStatus").textContent="Метаданные загружены с VDS. Доступность сохранённых оригиналов указана в строках серий.";
   $("selectionInfo").textContent="";$("contrast").value="";$("exam").value=catalogDate||"";$("consent").checked=false;$("retain").checked=false;
@@ -285,7 +285,7 @@ function syncCatalogSelection(){
 }
 async function loadCatalogList(){
   const data=await api("/api/catalogs");
-  clear("catalogSelect");const placeholder=new Option("Выбрать из ранее сохранённых каталогов","");placeholder.disabled=true;$("catalogSelect").add(placeholder);
+  clear("catalogSelect");const placeholder=new Option("Выбрать из ранее сохранённых каталогов ("+data.catalogs.length+")","");placeholder.disabled=true;$("catalogSelect").add(placeholder);
   $("catalogSelect").add(new Option("Ничего не выбирать","__none__"));
   const labels=data.catalogs.map(catalogLabel),counts=new Map();
   for(const label of labels)counts.set(label,(counts.get(label)||0)+1);
@@ -293,7 +293,7 @@ async function loadCatalogList(){
     const label=labels[i]+(counts.get(labels[i])>1?" · исследование "+row.study_id.slice(0,8):"")+" · "+row.series_count+" сер.";
     $("catalogSelect").add(new Option(label,row.study_id));
   });
-  $("catalogListStatus").textContent=(data.catalogs.length?"Зарегистрировано: "+data.catalogs.length:"Пока нет зарегистрированных каталогов.")+(data.skipped?" · Не удалось прочитать записей: "+data.skipped:"");
+  $("catalogListStatus").textContent=data.skipped?"Не удалось прочитать записей: "+data.skipped:"";$("catalogListStatus").hidden=!data.skipped;
   catalogListReady=true;syncCatalogSelection();
 }
 async function changeCatalog(id){
@@ -341,7 +341,7 @@ async function openFolder(expected=null,provided=null,reindex=false){
   pendingFolder=null;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;$("upload").hidden=true;$("uploadText").textContent="";$("processing").hidden=true;studyId=null;choices=[];clear("series");clear("inventory");
   if(!expected)$("catalogSelect").value="";
   $("inventoryPanel").hidden=true;$("catalogStatus").textContent="";$("selectionInfo").textContent="";$("exam").value="";$("contrast").value="";$("consent").checked=false;$("retain").checked=false;
-  $("folder").textContent="Подключено: "+folder.name;clear("localReports");enabled();
+  $("folder").textContent=": подключено "+folder.name;clear("localReports");enabled();
   try{
     const dir=await privateDir();
     try{
@@ -503,7 +503,7 @@ $("catalogDelete").addEventListener("click",safe(async()=>{
   if(!catalog||scanning||uploading||catalogBusy)return;
   if(!confirm("Удалить только серверный каталог этого исследования? Локальные файлы и отчёты не изменятся."))return;
   catalogBusy=true;enabled();
-  try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;if(!folder)$("inventoryTitle").textContent="Каталог серий · удалён с VDS";$("catalogStatus").textContent="Серверный каталог удалён. Локальные файлы не изменены.";syncCatalogSelection();catalogListReady=false;await loadCatalogList();}
+  try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;if(!folder){$("inventoryTitle").textContent="Каталог серий · удалён с VDS";$("folder").textContent=": каталог удалён с VDS · "+displayDate(catalogDate)+" · МРТ мозга";}$("catalogStatus").textContent="Серверный каталог удалён. Локальные файлы не изменены.";syncCatalogSelection();catalogListReady=false;await loadCatalogList();}
   finally{catalogBusy=false;enabled();}
 }));
 function uploadFile(id,index,file,previous,total){
@@ -804,13 +804,42 @@ for(const b of document.querySelectorAll("[data-model]"))b.addEventListener("cli
   else if(action!=="status"&&!confirm("Запустить "+action+" на VDS? Убедитесь в наличии диска и RAM."))return;
   const j=await api("/api/model",{action,confirm:true});selectedJob=j.id;await refresh();
 }));
-if(!window.showDirectoryPicker){$("pick").disabled=true;$("compat").textContent="Доступ к локальному диску требует поддерживаемого Chromium и HTTPS/localhost.";}
+// Shared information control: pointer hover, keyboard focus, tap/click, Escape.
+function bindInfoWidgets(doc){
+  const controls=[];
+  for(const root of doc.querySelectorAll(".info-widget")){
+    const trigger=root.querySelector(".info-trigger"),panel=root.querySelector(".info-panel");
+    let hovered=false,focused=false,pinned=false,dismissed=false;
+    const render=()=>{
+      const visible=!dismissed&&(hovered||focused||pinned);
+      panel.hidden=!visible;
+      trigger.setAttribute("aria-expanded",String(visible));
+    };
+    const close=()=>{pinned=false;dismissed=true;render();};
+    controls.push({root,close});
+    root.addEventListener("pointerenter",e=>{if(e.pointerType==="mouse"||e.pointerType==="pen"){hovered=true;dismissed=false;render();}});
+    root.addEventListener("pointerleave",()=>{hovered=false;if(!focused&&!pinned)dismissed=false;render();});
+    trigger.addEventListener("focus",()=>{focused=trigger.matches(":focus-visible");if(focused)dismissed=false;render();});
+    root.addEventListener("focusout",e=>{if(!root.contains(e.relatedTarget)){focused=false;pinned=false;render();}});
+    trigger.addEventListener("click",()=>{
+      if(pinned){close();return;}
+      for(const other of controls)if(other.root!==root)other.close();
+      pinned=true;dismissed=false;render();
+    });
+    root.addEventListener("keydown",e=>{if(e.key==="Escape"&&!panel.hidden){close();e.stopPropagation();}});
+    render();
+  }
+  doc.addEventListener("pointerdown",e=>{for(const control of controls)if(!control.root.contains(e.target))control.close();});
+  doc.addEventListener("keydown",e=>{if(e.key==="Escape")for(const control of controls)control.close();});
+}
+bindInfoWidgets(document);
+if(!window.showDirectoryPicker){$("pick").disabled=true;$("compat").textContent="Доступ к локальному диску требует поддерживаемого Chromium и HTTPS/localhost.";$("compat").hidden=false;}
 (async function poll(){
   try{
     if(!uploading)await refresh();
     if(!catalogListReady&&!scanning&&!uploading&&!catalogBusy){
       catalogBusy=true;enabled();
-      try{await loadCatalogList();}catch(e){$("catalogListStatus").textContent="Не удалось загрузить каталоги; повторим при следующем подключении.";error(e);}
+      try{await loadCatalogList();}catch(e){$("catalogListStatus").textContent="Не удалось загрузить каталоги; повторим при следующем подключении.";$("catalogListStatus").hidden=false;error(e);}
       finally{catalogBusy=false;enabled();}
     }
   }catch(e){$("connection").textContent="Нет связи с VDS";error(e);}

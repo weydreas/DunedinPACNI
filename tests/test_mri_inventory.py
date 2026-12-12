@@ -102,6 +102,50 @@ const gzip=require("node:zlib").gzipSync(nii);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js")],check=True)
 
+    def test_compact_information_widgets(self):
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('Исходное исследование<span id="folder"', html)
+        self.assertIn('class="section-heading catalog-heading"><h3 id="inventoryTitle"', html)
+        self.assertIn('aria-controls="catalogHelp"', html)
+        self.assertIn('id="catalogHelp" hidden', html)
+        self.assertIn('id="catalogListStatus" class="muted" role="status" hidden', html)
+        self.assertIn('id="studyHelp" hidden', html)
+        js = r"""
+const assert=require("node:assert/strict"),fs=require("node:fs");
+const code=fs.readFileSync(process.argv[1],"utf8");
+const start=code.indexOf("function bindInfoWidgets(doc)"),end=code.indexOf("bindInfoWidgets(document);",start);
+assert.ok(start>=0&&end>start);
+const bind=new Function(code.slice(start,end)+"\nreturn bindInfoWidgets;")();
+function element(){
+ const events={},attrs={};
+ return {events,attrs,hidden:false,focusVisible:false,addEventListener(k,f){(events[k]??=[]).push(f);},
+  emit(k,event={}){for(const f of events[k]||[])f(event);},setAttribute(k,v){attrs[k]=v;},
+  matches(s){return this.focusVisible;}};
+}
+function widget(){
+ const root=element(),trigger=element(),panel=element();
+ root.querySelector=s=>s===".info-trigger"?trigger:panel;
+ root.contains=x=>[root,trigger,panel].includes(x);
+ return {root,trigger,panel};
+}
+const a=widget(),b=widget(),doc=element();doc.querySelectorAll=()=>[a.root,b.root];bind(doc);
+const isOpen=(w,open)=>{assert.equal(w.panel.hidden,!open);assert.equal(w.trigger.attrs["aria-expanded"],String(open));};
+isOpen(a,false);
+a.root.emit("pointerenter",{pointerType:"mouse"});isOpen(a,true);
+a.root.emit("pointerleave");isOpen(a,false);
+a.trigger.focusVisible=true;a.trigger.emit("focus");isOpen(a,true);
+a.root.emit("keydown",{key:"Escape",stopPropagation(){}});isOpen(a,false);
+a.root.emit("focusout",{relatedTarget:null});isOpen(a,false);
+a.trigger.focusVisible=false;a.root.emit("pointerenter",{pointerType:"touch"});isOpen(a,false);
+a.trigger.emit("click");isOpen(a,true);
+a.root.emit("pointerleave");isOpen(a,true);
+b.trigger.emit("click");isOpen(a,false);isOpen(b,true);
+b.trigger.emit("click");isOpen(b,false);
+a.trigger.emit("click");isOpen(a,true);
+doc.emit("pointerdown",{target:{}});isOpen(a,false);
+"""
+        subprocess.run(["node", "-e", js, str(ROOT / "web" / "app.js")], check=True)
+
     def test_registered_catalog_browser_helpers(self):
         js = r"""
 const assert=require("node:assert/strict");
@@ -150,18 +194,23 @@ const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
 let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,pendingFolder=null,processingJob="",currentReport=null,state={jobs:[],active:"running-job"};
 let rendered=false;function renderInventory(){rendered=true;}
 let connections=[];async function openFolder(expected,handle=null){connections.push([expected.study_id,handle]);folder=handle||{name:"manual"};enabled();}
-let calls=[];const api=async path=>{calls.push(path);if(path==="/api/catalogs")return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped:0};if(path==="/api/catalog/"+saved.study_id)return saved;throw Error("unexpected API "+path);};
+let skipped=0;let calls=[];const api=async path=>{calls.push(path);if(path==="/api/catalogs")return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped};if(path==="/api/catalog/"+saved.study_id)return saved;throw Error("unexpected API "+path);};
 `+code.slice(code.indexOf("function sourceFor("),code.indexOf("function sourcePath("))+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+code.slice(code.indexOf("async function reconnectFolder()"),code.indexOf('for(const id of ["catalogReconnect","reconnectNearRun"])$(id).addEventListener'))+String.raw`
 return (async()=>{
  await loadCatalogList();
  assert.equal($("catalogSelect").options.length,3);
  assert.equal($("catalogSelect").options[0].disabled,true);
+ assert.match($("catalogSelect").options[0].label,/\(1\)$/);
+ assert.equal($("catalogListStatus").hidden,true);
+ skipped=2;await loadCatalogList();assert.equal($("catalogListStatus").hidden,false);assert.match($("catalogListStatus").textContent,/2/);
+ skipped=0;await loadCatalogList();assert.equal($("catalogListStatus").hidden,true);
  assert.equal($("catalogSelect").options[1].value,"__none__");
  assert.equal($("catalogSelect").options[2].value,saved.study_id);
  assert.match($("catalogSelect").options[2].label,/12\.07\.2015 · МРТ мозга/);
  assert.equal(catalogListReady,true);
  await changeCatalog(saved.study_id);
  assert.equal(folder,null);
+ assert.match($("folder").textContent,/^: зарегистрированный каталог/);
  assert.equal(studyId,saved.study_id);
  assert.equal(catalogSaved,true);
  assert.equal(choices.length,1);
@@ -185,6 +234,7 @@ return (async()=>{
  assert.equal(calls.length,n);assert.equal(state.active,"running-job");
  assert.equal(folder,null);assert.equal(studyId,null);assert.equal(catalog,null);assert.equal(catalogSaved,false);
  assert.equal(choices.length,0);assert.equal(catalogDate,null);assert.equal(currentReport,null);
+ assert.equal($("folder").textContent,"");
  assert.equal($("catalogSelect").value,"");assert.equal($("exam").value,"");assert.equal($("series").value,"");
  assert.equal($("consent").checked,false);assert.equal($("uploadText").textContent,"");
  assert.equal($("inventoryPanel").hidden,true);assert.equal($("detail").hidden,true);
