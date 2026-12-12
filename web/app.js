@@ -74,6 +74,7 @@ function enabled(){
   $("deleteReconstruction").hidden=!artifact;
   $("deleteReconstruction").disabled=!artifact||scanning||uploading||catalogBusy||exporting;
   $("catalogSave").disabled=!folder||!catalog||scanning||uploading||catalogBusy||!catalog.series.length;
+  $("catalogReindex").disabled=!catalogSaved||!catalog||(!folder&&!window.showDirectoryPicker)||scanning||uploading||catalogBusy||exporting;
   $("catalogDelete").disabled=!catalog||(!folder&&!catalogSaved)||scanning||uploading||catalogBusy;
   $("run").disabled=Boolean(scanning||catalogBusy||!choices[Number($("series").value)]?.selectable||state.active||state.interrupted||uploading||!folder||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
   for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||state.interrupted||uploading||scanning||catalogBusy);
@@ -102,7 +103,7 @@ async function localIndex(){
 const inventoryReasons={metadata_missing:"Недостаточно метаданных",unsupported_dicom:"Неподдерживаемый тип DICOM (например multi-frame/derived)",heterogeneous:"Неоднородная серия или повторяющиеся экземпляры",geometry_missing:"Геометрия не подтверждена",duplicate_or_gap:"Повторяющиеся срезы / неравномерный шаг",coverage_or_dimensions:"Недостаточный объём или неподдерживаемые размеры",non_anatomical:"Не анатомическая серия для этого конвейера",high_resolution:"Высокое разрешение T1; восстановление по геометрии не требуется",resolution_or_contrast:"Рекомендуется восстановление T1 через SuperSynth",manual_review:"Требуется ручная проверка контраста / происхождения",derived_source:"Метаданные указывают на производное изображение",unreadable:"Не удалось разобрать заголовок",mixed_study:"Папка содержит разные исследования / даты",incomplete_group:"В папке серии есть нераспознанные DICOM",upload_limit:"Превышен лимит передачи (2 ГиБ / 3000 файлов)"};
 const inventoryQuality={native_candidate:"Высокое разрешение",restoration_candidate:"Требуется восстановление",unknown:"Не подтверждено"};
 const agentLabels={documented:"С контрастом",absent:"Без контраста",unknown:"Без отметки о контрасте"};
-const seriesData=c=>({series_id:c.series_id,format:c.format,count:c.handles.length,exam_date:c.exam_date,contrast:c.contrast,agent:c.agent,acquisition:c.acquisition,shape:c.shape,voxel_mm:c.voxel_mm,thickness_mm:c.thickness_mm,quality:c.quality,recommendation:c.recommendation,reason:c.reason,selectable:c.selectable,...(c.synthetic?{synthetic:true}:{})});
+const seriesData=c=>({series_id:c.series_id,format:c.format,count:c.handles.length,exam_date:c.exam_date,contrast:c.contrast,agent:c.agent,acquisition:c.acquisition,shape:c.shape,voxel_mm:c.voxel_mm,thickness_mm:c.thickness_mm,quality:c.quality,recommendation:c.recommendation,reason:c.reason,selectable:c.selectable,...(c.synthetic?{synthetic:true}:{}),...(Number.isSafeInteger(c.size)&&c.size>0?{size_bytes:c.size}:{})});
 function selectSeries(){
   const c=$( "series").value===""?null:choices[Number($("series").value)];
   $("exam").value=c?.exam_date||catalogDate||"";
@@ -133,7 +134,7 @@ function renderInventory(){
   const previous=$("series").value;
   clear("series");$("series").add(new Option("Выбрать серию",""));clear("inventory");
   const tableEl=node("table"),head=node("thead"),tr=node("tr");
-  for(const name of ["Серия / дата","Сигнал / контраст","Геометрия вокселей","Рекомендация / действия"])tr.append(node("th",name));
+  for(const name of ["Серия / дата / размер","Сигнал / контраст","Геометрия вокселей","Рекомендация / действия"])tr.append(node("th",name));
   head.append(tr);tableEl.append(head);const tbody=node("tbody");
   choices.forEach((c,i)=>{
     const geom=c.voxel_mm?c.voxel_mm.join(" × ")+" мм": "—";
@@ -143,7 +144,7 @@ function renderInventory(){
     const a=node("td"),b=node("td"),g=node("td"),q=node("td");
     a.append(node("strong",c.label));
     if(c.synthetic){const badge=node("span","Синтетические данные");badge.className="synthetic-tag";a.append(badge);}
-    a.append(node("p",c.exam_date||"Дата неизвестна"),node("p",(c.handles?.length??c.count)+" файл(ов)"+(Number.isFinite(c.size)?" · "+(c.size/1024**2).toFixed(1)+" МиБ":"")));
+    a.append(node("p",c.exam_date||"Дата неизвестна"),node("p",(c.handles?.length??c.count)+" файл(ов)"+(Number.isFinite(c.size??c.size_bytes)?" · "+((c.size??c.size_bytes)/1024**2).toFixed(1)+" МиБ":" · размер неизвестен")));
     b.append(node("strong",(c.contrast==="unknown"?"Не определён":c.contrast)+" / "+c.acquisition),node("p",agentLabels[c.agent]));
     g.append(node("strong",geom),node("p",c.shape?c.shape.join(" × ")+" вокс.":"Размеры неизвестны"));
     if(c.thickness_mm)g.append(node("p","Толщина: "+c.thickness_mm+" мм"));
@@ -168,7 +169,7 @@ function renderInventory(){
     g.append(node("strong",geo?.voxel_mm?.join(" × ")?geo.voxel_mm.join(" × ")+" мм":"—"),node("p",geo?.shape?.join(" × ")?geo.shape.join(" × ")+" вокс.":"Геометрия не записана"));
     q.append(node("p","Восстановленное изображение; не оригинал"));
     const actions=node("div");actions.className="series-actions";
-    for(const [label,action] of [["Открыть","view"],["Выбрать","open"],["Скачать","download"],["Удалить с VDS","delete"]]){
+    for(const [label,action] of [["Открыть","view"],["Выбрать","open"],["Удалить с VDS","delete"]]){
       const btn=node("button",label);btn.type="button";if(action==="delete")btn.className="danger";
       btn.addEventListener("click",safe(()=>artifactAction(r.id,action)));actions.append(btn);
     }
@@ -286,7 +287,7 @@ async function changeCatalog(id){
   }
 }
 $("catalogSelect").addEventListener("change",safe(()=>changeCatalog($("catalogSelect").value)));
-async function openFolder(expected=null,provided=null){
+async function openFolder(expected=null,provided=null,reindex=false){
   if(scanning||uploading||catalogBusy)return;
   if(!provided&&!window.showDirectoryPicker)throw Error("Нужен Chromium-браузер и безопасный контекст (HTTPS или localhost).");
   scanning=true;enabled();
@@ -383,19 +384,31 @@ async function openFolder(expected=null,provided=null){
         if(file.size<=4*1024**2)mapping=JSON.parse(await file.text());
       }catch(_){}
       const identityCompatible=!expected.patient_code||catalog.patient_code===expected.patient_code;
-      const matches=identityCompatible&&homogeneity===expected.homogeneity?MRIInventory.matchCatalog(expected,mapping,choices.map(c=>({...seriesData(c),files:c.paths}))):null;
+      const matches=identityCompatible&&homogeneity===expected.homogeneity?MRIInventory.matchCatalog(expected,mapping,choices.map(c=>({...seriesData(c),files:c.paths})),reindex):null;
       if(matches){
-        choices.forEach((c,i)=>c.series_id=matches[i]);
+        choices.forEach((c,i)=>{if(matches[i])c.series_id=matches[i];});
+        if(reindex){const order=new Map(expected.series.map((r,i)=>[r.series_id,i]));choices.sort((a,b)=>(order.get(a.series_id)??Infinity)-(order.get(b.series_id)??Infinity));}
         catalog={...catalog,catalog_id:expected.catalog_id,series:choices.map(seriesData)};
         if(expected.patient_code)catalog.patient_code=expected.patient_code;
         catalogSaved=true;
-      }
+        if(reindex){
+          const snapshot={...catalog,series:choices.map(c=>({...seriesData(c),label:c.label,files:c.paths}))};
+          // Stage the local mapping before publishing the additive server update.
+          // The previous revision mapping remains intact until server acceptance.
+          await writeFile(dir,"series-catalog-reindex-"+uuid()+".json",JSON.stringify(snapshot,null,2));
+          const saved=await api("/api/catalog",{...catalog,confirm:true});
+          if(saved.catalog_id!==catalog.catalog_id)throw Error("Не удалось подтвердить повторную индексацию");
+          expected=catalog;
+          await writeFile(dir,"series-catalog-"+catalog.catalog_id+".json",JSON.stringify(snapshot,null,2));
+        }
+      }else if(reindex)throw Error("Прежние серии или идентичность исследования не подтверждены. Каталог на VDS не изменён.");
     }
     await writeFile(dir,"series-catalog.json",JSON.stringify({...catalog,series:choices.map(c=>({...seriesData(c),label:c.label,files:c.paths}))},null,2));
     renderInventory();$("exam").value=catalogDate||"";
     if(catalogDate)$("selectionInfo").textContent="Дата предложена по метаданным исследования; подтвердите при выборе серии.";
     $("sourceInfo").textContent="Найдены серии: "+choices.length+" · прочие файлы: "+ignored+" · "+(mixed?"Разные исследования, даты или PatientID: выберите одну папку исследования":homogeneity==="single_study"?"Один обнаруженный DICOM Study UID; принадлежность NIfTI отдельно не доказана":"Однородность всего исследования не подтверждена");
-    $("catalogStatus").textContent=catalogSaved?"Исходная папка подключена. Состав и метаданные совпадают с зарегистрированным каталогом.":expected?"Исходная папка подключена, но сохранённая привязка не подтверждена. Проверьте и зарегистрируйте новый каталог.":"Каталог сохранён локально: DunedinPACNI/series-catalog.json. На VDS пока не передан.";
+    $("catalogStatus").textContent=catalogSaved?(reindex?"Каталог дополнен; прежние серии и результаты сохранены.":"Исходная папка подключена. Состав и метаданные совпадают с зарегистрированным каталогом."):expected?"Исходная папка подключена, но сохранённая привязка не подтверждена. Проверьте и зарегистрируйте новый каталог.":"Каталог сохранён локально: DunedinPACNI/series-catalog.json. На VDS пока не передан.";
+    if(reindex){catalogListReady=false;await loadCatalogList();}
     await localIndex();
     const remembered=await folderStorage(studyId,folder);
     if(!remembered)$("catalogStatus").textContent+=" Браузер не сохранил доступ к папке для следующего сеанса.";
@@ -421,6 +434,11 @@ async function reconnectFolder(){
   $("sourceInfo").textContent="Доступ не предоставлен. Нажмите «Подключить исходную папку исследования», чтобы выбрать её вручную.";
 }
 for(const id of ["catalogReconnect","reconnectNearRun"])$(id).addEventListener("click",safe(reconnectFolder));
+$("catalogReindex").addEventListener("click",safe(async()=>{
+  if($("catalogReindex").disabled)return;
+  if(!confirm("Повторно проверить локальные заголовки и дополнить зарегистрированный каталог на VDS? Снимки, отчёты и синтетические данные не удаляются."))return;
+  await openFolder(catalog,folder,true);
+}));
 $("catalogSave").addEventListener("click",safe(async()=>{
   if(!folder||!catalog||scanning||uploading||catalogBusy)return;
   if(!confirm("Зарегистрировать на VDS каталог с датами, техническими параметрами и псевдонимным ID пациента (если определён)? Имена, исходный PatientID, описания, DICOM UID и снимки не передаются. Каталог содержит чувствительные данные."))return;
