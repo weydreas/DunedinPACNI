@@ -233,11 +233,12 @@ function matchCatalog(saved,mapping,scanned,additive=false){
     if(!f||!original||!same(row,original)||ids.has(row.series_id)||byFiles.has(f))return null;
     ids.add(row.series_id);byFiles.set(f,original);
   }
-  const matches=[];
+  const matches=[],scannedFiles=new Set();
   for(const row of scanned){
     const f=files(row),original=byFiles.get(f);
-    if(!f)return null;
-    if(!original){if(!additive||matches.includes(row.series_id))return null;matches.push(null);continue;}
+    if(!f||scannedFiles.has(f))return null;
+    scannedFiles.add(f);
+    if(!original){if(!additive)return null;matches.push(null);continue;}
     if(!same(row,original)||original.size_bytes!==undefined&&row.size_bytes!==original.size_bytes)return null;
     matches.push(original.series_id);byFiles.delete(f);
   }
