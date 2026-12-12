@@ -1,7 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
 let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
-let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false;
+let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false;
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
 const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",clinical:"Recon-all-clinical"};
@@ -23,7 +23,6 @@ function tab(name){
 for(const b of document.querySelectorAll("[data-tab]")) b.addEventListener("click",()=>tab(b.dataset.tab));
 function enabled(){
   $("pick").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy;
-  $("catalogBrowse").disabled=scanning||uploading||catalogBusy;
   $("catalogSelect").disabled=scanning||uploading||catalogBusy;
   $("catalogReconnect").hidden=Boolean(folder)||!catalog||!catalogSaved;
   $("catalogReconnect").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy;
@@ -105,6 +104,20 @@ function savedDate(c){
   const dates=new Set(c.series.map(s=>s.exam_date).filter(Boolean));
   return c.homogeneity!=="mixed"&&dates.size===1?[...dates][0]:null;
 }
+function clearStudy(){
+  folder=null;studyId=null;catalog=null;catalogDate=null;catalogSaved=false;choices=[];
+  $("catalogSelect").value="";
+  $("folder").textContent="Исследование не выбрано.";
+  clear("inventory");$("inventoryPanel").hidden=true;
+  clear("series");$("series").add(new Option("Выберите папку или каталог",""));$("series").value="";
+  for(const id of ["sourceInfo","catalogStatus","selectionInfo","uploadText","saved"])$(id).textContent="";
+  $("exam").value="";$("contrast").value="";$("method").value="supersynth";$("consent").checked=false;
+  $("upload").hidden=true;$("upload").value=0;
+  $("localReports").textContent="Подключите папку.";
+  currentReport=null;$("detail").hidden=true;clear("metrics");$("detailTitle").textContent="";
+  // No server mutation, no job cancellation and no disk writes.
+  enabled();
+}
 function showRegisteredCatalog(saved){
   if(!saved||!validId(saved.study_id)||!validId(saved.catalog_id)||!Array.isArray(saved.series))throw Error("Некорректный зарегистрированный каталог");
   folder=null;studyId=saved.study_id;catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
@@ -114,11 +127,17 @@ function showRegisteredCatalog(saved){
   $("catalogStatus").textContent="Метаданные загружены с VDS. Изображения остаются на локальном носителе.";
   $("selectionInfo").textContent="";$("contrast").value="";$("exam").value=catalogDate||"";$("consent").checked=false;
   $("localReports").textContent="Подключите исходную папку для просмотра локальных отчётов.";
-  renderInventory();enabled();
+  renderInventory();syncCatalogSelection();enabled();
+}
+function syncCatalogSelection(){
+  const select=$("catalogSelect");
+  const id=catalogSaved&&studyId&&Array.from(select.options).some(o=>o.value===studyId)?studyId:"";
+  select.value=id;
 }
 async function loadCatalogList(){
   const data=await api("/api/catalogs");
-  clear("catalogSelect");$("catalogSelect").add(new Option("Выберите исследование",""));
+  clear("catalogSelect");const placeholder=new Option("Выбрать из ранее сохранённых каталогов","");placeholder.disabled=true;$("catalogSelect").add(placeholder);
+  $("catalogSelect").add(new Option("Ничего не выбирать","__none__"));
   const labels=data.catalogs.map(catalogLabel),counts=new Map();
   for(const label of labels)counts.set(label,(counts.get(label)||0)+1);
   data.catalogs.forEach((row,i)=>{
@@ -126,20 +145,17 @@ async function loadCatalogList(){
     $("catalogSelect").add(new Option(label,row.study_id));
   });
   $("catalogListStatus").textContent=(data.catalogs.length?"Зарегистрировано: "+data.catalogs.length:"Пока нет зарегистрированных каталогов.")+(data.skipped?" · Не удалось прочитать записей: "+data.skipped:"");
-  $("catalogBrowser").hidden=false;
+  catalogListReady=true;syncCatalogSelection();
 }
-$("catalogBrowse").addEventListener("click",safe(async()=>{
-  if(scanning||uploading||catalogBusy)return;
-  catalogBusy=true;enabled();
-  try{await loadCatalogList();}finally{catalogBusy=false;enabled();}
-}));
-$("catalogSelect").addEventListener("change",safe(async()=>{
-  const id=$("catalogSelect").value;
-  if(!validId(id)||scanning||uploading||catalogBusy)return;
+async function changeCatalog(id){
+  if(scanning||uploading||catalogBusy){syncCatalogSelection();return;}
+  if(id==="__none__"){clearStudy();return;}
+  if(!validId(id)){syncCatalogSelection();return;}
   catalogBusy=true;enabled();
   try{const saved=await api("/api/catalog/"+id);if(saved.study_id!==id)throw Error("ID каталога не совпадает");showRegisteredCatalog(saved);}
-  finally{catalogBusy=false;enabled();}
-}));
+  finally{catalogBusy=false;syncCatalogSelection();enabled();}
+}
+$("catalogSelect").addEventListener("change",safe(()=>changeCatalog($("catalogSelect").value)));
 async function openFolder(expected=null){
   if(scanning||uploading||catalogBusy)return;
   if(!window.showDirectoryPicker)throw Error("Нужен Chromium-браузер и безопасный контекст (HTTPS или localhost).");
@@ -255,7 +271,7 @@ async function openFolder(expected=null){
     if(expected)showRegisteredCatalog(expected);
     else{choices=[];catalog=null;catalogDate=null;clear("series");$("inventoryPanel").hidden=true;$("sourceInfo").textContent="Сканирование не завершено.";}
     throw e;
-  }finally{scanning=false;enabled();}
+  }finally{scanning=false;syncCatalogSelection();enabled();}
 }
 $("pick").addEventListener("click",safe(()=>openFolder()));
 $("catalogReconnect").addEventListener("click",safe(()=>openFolder(catalogSaved&&!folder?catalog:null)));
@@ -271,14 +287,14 @@ $("catalogSave").addEventListener("click",safe(async()=>{
     if(saved.catalog_id!==snapshot.catalog_id)throw Error("Не удалось подтвердить сохранение каталога");
     catalogSaved=true;
     $("catalogStatus").textContent="Каталог зарегистрирован на VDS и сохранён локально.";
-    if(!$("catalogBrowser").hidden)await loadCatalogList();
+    syncCatalogSelection();catalogListReady=false;await loadCatalogList();
   }finally{catalogBusy=false;enabled();}
 }));
 $("catalogDelete").addEventListener("click",safe(async()=>{
   if(!catalog||scanning||uploading||catalogBusy)return;
   if(!confirm("Удалить только серверный каталог этого исследования? Локальные файлы и отчёты не изменятся."))return;
   catalogBusy=true;enabled();
-  try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;if(!folder)$("inventoryTitle").textContent="Каталог серий · удалён с VDS";$("catalogStatus").textContent="Серверный каталог удалён. Локальные файлы не изменены.";if(!$("catalogBrowser").hidden)await loadCatalogList();}
+  try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;if(!folder)$("inventoryTitle").textContent="Каталог серий · удалён с VDS";$("catalogStatus").textContent="Серверный каталог удалён. Локальные файлы не изменены.";syncCatalogSelection();catalogListReady=false;await loadCatalogList();}
   finally{catalogBusy=false;enabled();}
 }));
 function uploadFile(id,index,file,previous,total){
@@ -452,4 +468,14 @@ for(const b of document.querySelectorAll("[data-model]"))b.addEventListener("cli
   const j=await api("/api/model",{action,confirm:true});selectedJob=j.id;await refresh();
 }));
 if(!window.showDirectoryPicker){$("pick").disabled=true;$("compat").textContent="Доступ к локальному диску требует поддерживаемого Chromium и HTTPS/localhost.";}
-(async function poll(){try{if(!uploading)await refresh();}catch(e){$("connection").textContent="Нет связи с VDS";error(e);}setTimeout(poll,5000);})();
+(async function poll(){
+  try{
+    if(!uploading)await refresh();
+    if(!catalogListReady&&!scanning&&!uploading&&!catalogBusy){
+      catalogBusy=true;enabled();
+      try{await loadCatalogList();}catch(e){$("catalogListStatus").textContent="Не удалось загрузить каталоги; повторим при следующем подключении.";error(e);}
+      finally{catalogBusy=false;enabled();}
+    }
+  }catch(e){$("connection").textContent="Нет связи с VDS";error(e);}
+  setTimeout(poll,5000);
+})();
