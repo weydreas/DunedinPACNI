@@ -7,6 +7,38 @@
   "use strict";
   const MAX_RAW=128*1024*1024,MAX_VOXELS=32*1024*1024;
   const types={2:[1,"getUint8"],4:[2,"getInt16"],8:[4,"getInt32"],16:[4,"getFloat32"],64:[8,"getFloat64"],256:[1,"getInt8"],512:[2,"getUint16"],768:[4,"getUint32"]};
+
+  function orientation(dv,le){
+    const unknown=["Ось I","Ось J","Ось K"];
+    const s=dv.getInt16(254,le),q=dv.getInt16(252,le);
+    let matrix;
+    if(s>0){
+      matrix=Array.from({length:3},(_,r)=>Array.from({length:3},(_,i)=>dv.getFloat32(280+r*16+i*4,le)));
+    }else if(q>0){
+      let b=dv.getFloat32(256,le),c=dv.getFloat32(260,le),d=dv.getFloat32(264,le);
+      const n=b*b+c*c+d*d;
+      if(!Number.isFinite(n)||n>1.00001)return unknown;
+      let a;
+      if(n>1-1e-7){const t=Math.sqrt(n);b/=t;c/=t;d/=t;a=0;}
+      else a=Math.sqrt(1-n);
+      const fac=dv.getFloat32(76,le)<0?-1:1;
+      matrix=[[a*a+b*b-c*c-d*d,2*(b*c-a*d),2*(b*d+a*c)*fac],
+              [2*(b*c+a*d),a*a+c*c-b*b-d*d,2*(c*d-a*b)*fac],
+              [2*(b*d-a*c),2*(c*d+a*b),(a*a+d*d-b*b-c*c)*fac]];
+    }else return unknown;
+    const dominant=[];
+    for(let i=0;i<3;i++){
+      const v=matrix.map(r=>r[i]),norm=Math.hypot(...v);
+      if(!Number.isFinite(norm)||norm<=0)return unknown;
+      const abs=v.map(x=>Math.abs(x)/norm),k=abs.indexOf(Math.max(...abs));
+      // Require nearly axis-aligned normals, not just the largest component.
+      if(abs[k]<.9999||abs.some((x,j)=>j!==k&&x>.0142))return unknown;
+      dominant.push(k);
+    }
+    if(new Set(dominant).size!==3)return unknown;
+    const names=["Сагиттальная","Корональная","Аксиальная"];
+    return dominant.map(k=>names[k]);
+  }
   function parse(bytes){
     if(!(bytes instanceof Uint8Array)||bytes.byteLength<352||bytes.byteLength>MAX_RAW)throw Error("Неподдерживаемый размер NIfTI.");
     const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
@@ -33,7 +65,7 @@
     const lo=sample.length?sample[Math.floor((sample.length-1)*.02)]:0,hi=sample.length?sample[Math.ceil((sample.length-1)*.98)]:1;
     const window=[lo,hi>lo?hi:lo+Math.max(1,Math.abs(lo)*.01)];
     if(!window.every(Number.isFinite)||!Number.isFinite(window[1]-window[0]))throw Error("Некорректный диапазон интенсивности.");
-    return {shape,voxel,value,window};
+    return {shape,voxel,value,window,planeNames:orientation(dv,le)};
   }
   async function decodeGzip(blob,signal){
     if(typeof DecompressionStream==="undefined")throw Error("Этот браузер не поддерживает локальную распаковку gzip.");
@@ -66,8 +98,10 @@
   }
   function mount(host,vol){
     const doc=host.ownerDocument,el=(tag,text)=>{const n=doc.createElement(tag);if(text!==undefined)n.textContent=text;return n;};
+    const names=vol.planeNames||["Ось I","Ось J","Ось K"];
+    host.classList.add("brain-view-content");
     host.append(el("p",vol.shape.join(" × ")+" вокс. · "+vol.voxel.map(v=>Number(v.toPrecision(5))).join(" × ")+" мм"));
-    const warning=el("p","Срезы по трём осям воксельной сетки I/J/K, не анатомическая ориентация R/L/A/P/S/I. Масштаб с учётом шага вокселей; без пространственной регистрации и диагностического QC.");warning.className="muted";host.append(warning);
+    const warning=el("p","Названия плоскостей по ориентации NIfTI, если она близка к анатомическим осям. Иначе I/J/K. Без регистрации, меток сторон и диагностического QC.");warning.className="muted";host.append(warning);
     const controls=el("div");controls.className="brain-window";
     const lowLabel=el("label","Нижний порог"),highLabel=el("label","Верхний порог");
     const low=el("input"),high=el("input");
@@ -75,30 +109,41 @@
     low.value=String(vol.window[0]);high.value=String(vol.window[1]);lowLabel.append(low);highLabel.append(high);
     const reset=el("button","Сбросить контраст");reset.type="button";controls.append(lowLabel,highLabel,reset);host.append(controls);
     const status=el("p");status.setAttribute("role","status");host.append(status);
-    const grid=el("div");grid.className="brain-planes";host.append(grid);
-    const planes=[];
-    for(let axis=0;axis<3;axis++){
-      const box=el("div");box.className="brain-plane";
-      const title=el("strong","Ось "+"IJK"[axis]),label=el("label"),slider=el("input");
-      slider.type="range";slider.min="0";slider.max=String(vol.shape[axis]-1);slider.value=String(Math.floor(vol.shape[axis]/2));slider.setAttribute("aria-label","Срез "+"IJK"[axis]);
-      const count=el("span");label.append(count,slider);
-      const canvas=el("canvas"),scratch=el("canvas");canvas.setAttribute("aria-label","Синтетическое МРТ, плоскость "+"IJK"[axis]);
-      box.append(title,label,canvas);grid.append(box);
-      const draw=()=>{
-        const a=Number(low.value),b=Number(high.value);
-        if(low.value===""||high.value===""||!Number.isFinite(a)||!Number.isFinite(b)||b<=a){status.textContent="Верхний порог должен быть больше нижнего.";return;}
-        status.textContent="";
-        const index=Number(slider.value),s=slice(vol,axis,index,a,b);
-        count.textContent="Срез "+(index+1)+" / "+vol.shape[axis];
-        scratch.width=s.width;scratch.height=s.height;
-        const sc=scratch.getContext("2d");sc.putImageData(new ImageData(s.rgba,s.width,s.height),0,0);
-        canvas.width=s.displayWidth;canvas.height=s.displayHeight;
-        const ctx=canvas.getContext("2d");ctx.imageSmoothingEnabled=false;ctx.drawImage(scratch,0,0,canvas.width,canvas.height);
-      };
-      planes.push(draw);slider.addEventListener("input",draw);
-      canvas.addEventListener("wheel",e=>{e.preventDefault();slider.value=String(Math.max(0,Math.min(vol.shape[axis]-1,Number(slider.value)+Math.sign(e.deltaY))));draw();},{passive:false});
+    const nav=el("div");nav.className="brain-plane-tabs";nav.setAttribute("aria-label","Плоскость просмотра");host.append(nav);
+    const box=el("div");box.className="brain-plane-large";host.append(box);
+    const toolbar=el("div");toolbar.className="brain-plane-toolbar";
+    const label=el("label"),slider=el("input"),count=el("span");slider.type="range";slider.min="0";label.append(count,slider);
+    const full=el("button","На весь экран");full.type="button";full.hidden=typeof host.requestFullscreen!=="function";
+    full.addEventListener("click",async()=>{try{if(doc.fullscreenElement===host)await doc.exitFullscreen();else await host.requestFullscreen();}catch(e){status.textContent="Полноэкранный режим недоступен.";}});
+    toolbar.append(label,full);box.append(toolbar);
+    const canvas=el("canvas"),scratch=el("canvas");canvas.className="brain-large-canvas";box.append(canvas);
+    const indices=vol.shape.map(n=>Math.floor(n/2)),buttons=[];
+    let axis=0;
+    function draw(){
+      const a=Number(low.value),b=Number(high.value);
+      if(low.value===""||high.value===""||!Number.isFinite(a)||!Number.isFinite(b)||b<=a){status.textContent="Верхний порог должен быть больше нижнего.";return;}
+      status.textContent="";
+      const index=indices[axis],s=slice(vol,axis,index,a,b);
+      count.textContent="Срез "+(index+1)+" / "+vol.shape[axis];
+      scratch.width=s.width;scratch.height=s.height;
+      scratch.getContext("2d").putImageData(new ImageData(s.rgba,s.width,s.height),0,0);
+      // Canvas aspect includes voxel spacing. CSS scales it to available area.
+      canvas.width=s.displayWidth;canvas.height=s.displayHeight;
+      const ctx=canvas.getContext("2d");ctx.imageSmoothingEnabled=false;ctx.drawImage(scratch,0,0,canvas.width,canvas.height);
     }
-    const redraw=()=>planes.forEach(f=>f());low.addEventListener("change",redraw);high.addEventListener("change",redraw);reset.addEventListener("click",()=>{low.value=String(vol.window[0]);high.value=String(vol.window[1]);redraw();});redraw();
+    function selectPlane(i){
+      axis=i;
+      buttons.forEach((b,k)=>{b.classList.toggle("selected",k===axis);b.setAttribute("aria-pressed",String(k===axis));});
+      slider.max=String(vol.shape[axis]-1);slider.value=String(indices[axis]);
+      slider.setAttribute("aria-label","Срез "+names[axis]);canvas.setAttribute("aria-label","Синтетическое МРТ: "+names[axis]);
+      draw();
+    }
+    for(let i=0;i<3;i++){
+      const b=el("button",names[i]);b.type="button";b.title="Ось "+"IJK"[i];b.addEventListener("click",()=>selectPlane(i));buttons.push(b);nav.append(b);
+    }
+    slider.addEventListener("input",()=>{indices[axis]=Number(slider.value);draw();});
+    canvas.addEventListener("wheel",e=>{e.preventDefault();indices[axis]=Math.max(0,Math.min(vol.shape[axis]-1,indices[axis]+Math.sign(e.deltaY)));slider.value=String(indices[axis]);draw();},{passive:false});
+    low.addEventListener("change",draw);high.addEventListener("change",draw);reset.addEventListener("click",()=>{low.value=String(vol.window[0]);high.value=String(vol.window[1]);draw();});selectPlane(0);
   }
   return {parse,decodeGzip,slice,mount};
 });
