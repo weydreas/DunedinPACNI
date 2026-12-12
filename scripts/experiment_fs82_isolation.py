@@ -131,7 +131,7 @@ def main():
     env["PYTHONPATH"] = "/" + HOME + "/python/packages"
     env["PATH"] = "/" + HOME + "/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     for k,v in env.items():
-        if not isinstance(v,str) or any(c in v for c in "\\n\\r\\x00"):
+        if not isinstance(v,str) or any(ord(c) in (0,10,13) for c in v):
             raise ValueError("Unsafe image environment")
     subprocess.run(offline(SOURCE, "/bin/bash", "-c",
         'echo PYTHON_KiB; du -sk "$FREESURFER_HOME/python"; '
@@ -165,6 +165,10 @@ def main():
         if exporter.wait() or importer.wait():
             raise RuntimeError("Export/import failed")
         image = docker("image","inspect","--format","{{.Id}}",stage)
+        layers = json.loads(docker("image","inspect","--format","{{json .RootFS.Layers}}",image))
+        old_layers = json.loads(docker("image","inspect","--format","{{json .RootFS.Layers}}",SOURCE))
+        if len(layers) != 1 or set(layers) & set(old_layers):
+            raise RuntimeError("Candidate is not independent of source layers")
         smoke(image)
         require_idle()
         docker("tag",image,TAG)
