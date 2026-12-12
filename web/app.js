@@ -1,7 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
 let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
-let scanning=false,catalogBusy=false,catalog=null,catalogDate=null;
+let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false;
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
 const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",clinical:"Recon-all-clinical"};
@@ -24,14 +24,15 @@ for(const b of document.querySelectorAll("[data-tab]")) b.addEventListener("clic
 function enabled(){
   $("pick").disabled=scanning||uploading||catalogBusy;
   $("series").disabled=scanning||uploading;
+  for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
+  $("save").disabled=scanning||uploading||!currentReport||!folder||studyId!==currentReport.study_id;
   $("catalogSave").disabled=!catalog||scanning||uploading||catalogBusy||!catalog.series.length;
   $("catalogDelete").disabled=!catalog||scanning||uploading||catalogBusy;
   $("run").disabled=Boolean(scanning||catalogBusy||!choices[Number($("series").value)]?.selectable||state.active||state.interrupted||uploading||!folder||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
-  for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||state.interrupted||uploading);
+  for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||state.interrupted||uploading||scanning||catalogBusy);
   const j=state.jobs.find(x=>x.id===$("jobs").value);
   $("discard").disabled=!j||j.state==="running"||uploading;
   $("remove").disabled=!currentReport||state.active===currentReport.id;
-  $("save").disabled=!currentReport||!folder||studyId!==currentReport.study_id;
 }
 for(const id of ["exam","contrast","series","consent","method"])$(id).addEventListener("change",enabled);
 async function privateDir(){if(!folder)throw Error("Подключите локальную папку.");return folder.getDirectoryHandle("DunedinPACNI",{create:true});}
@@ -94,7 +95,7 @@ $("pick").addEventListener("click",safe(async()=>{
   if(scanning||uploading||catalogBusy)return;
   if(!window.showDirectoryPicker)throw Error("Нужен Chromium-браузер и безопасный контекст (HTTPS или localhost).");
   const selected=await window.showDirectoryPicker({mode:"readwrite"});
-  scanning=true;catalog=null;catalogDate=null;folder=selected;studyId=null;choices=[];clear("series");clear("inventory");
+  scanning=true;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;studyId=null;choices=[];clear("series");clear("inventory");
   $("inventoryPanel").hidden=true;$("catalogStatus").textContent="";$("selectionInfo").textContent="";$("exam").value="";$("contrast").value="";$("consent").checked=false;
   $("folder").textContent="Подключено: "+folder.name;clear("localReports");enabled();
   try{
@@ -106,7 +107,7 @@ $("pick").addEventListener("click",safe(async()=>{
     }catch(e){if(e.name!=="NotFoundError")throw e;studyId=uuid();await writeFile(dir,"study.json",JSON.stringify({schema:1,study_id:studyId},null,2));}
     let visited=0,ignored=0;
     const groups=new Map(),unreadableDirs=new Set(),studies=new Set(),dates=new Set();
-    function add(format,entries,meta,label,extension){choices.push({format,extension,handles:entries.map(x=>x.h),paths:entries.map(x=>x.path),series_id:uuid(),label,...meta});}
+    function add(format,entries,meta,label,extension){choices.push({format,extension,handles:entries.map(x=>x.h),paths:entries.map(x=>x.path),snapshots:entries.map(x=>({size:x.size,lastModified:x.lastModified})),series_id:uuid(),label,...meta});}
     async function walk(current,prefix,depth){
       for await(const [name,h] of current.entries()){
         if(++visited>6000)throw Error("Слишком большая папка. Выберите более узкую папку исследования.");
@@ -120,7 +121,8 @@ $("pick").addEventListener("click",safe(async()=>{
         if(lower.endsWith(".nii")||lower.endsWith(".nii.gz")){
           let meta=MRIInventory.base();
           try{
-            const info=await MRIInventory.niftiInfo(await h.getFile());
+            const file=await h.getFile();entry.size=file.size;entry.lastModified=file.lastModified;
+            const info=await MRIInventory.niftiInfo(file);
             let sidecar={};
             const sideName=name.replace(/\.nii(?:\.gz)?$/i,".json");
             try{const file=await (await current.getFileHandle(sideName)).getFile();if(file.size<=256*1024){const parsed=JSON.parse(await file.text());if(parsed&&typeof parsed==="object"&&!Array.isArray(parsed))sidecar=parsed;}}catch(_){}
@@ -132,6 +134,7 @@ $("pick").addEventListener("click",safe(async()=>{
         if(lower==="dicomdir"||/\.(json|txt|csv|pdf|jpg|jpeg|png|html|xml|md|mgz|gz|zip)$/i.test(lower)){ignored++;continue;}
         const file=await h.getFile(),magic=String.fromCharCode(...new Uint8Array(await file.slice(128,132).arrayBuffer()))==="DICM";
         if(!magic&&!/\.(dcm|ima)$/i.test(name)&&name.includes(".")){ignored++;continue;}
+        entry.size=file.size;entry.lastModified=file.lastModified;
         try{
           const header=await MRIInventory.dicomHeader(file),key=header.study+"|"+header.series;
           studies.add(header.study);const date=MRIInventory.dateValue(header.date);if(date)dates.add(date);
@@ -166,19 +169,20 @@ $("pick").addEventListener("click",safe(async()=>{
   finally{scanning=false;enabled();}
 }));
 $("catalogSave").addEventListener("click",safe(async()=>{
-  if(!catalog||scanning||uploading)return;
+  if(!catalog||scanning||uploading||catalogBusy)return;
   if(!confirm("Сохранить на VDS псевдонимный каталог с датами обследования и техническими параметрами? Имена файлов, описания и DICOM UID не передаются. Каталог содержит чувствительные данные."))return;
   const snapshot=catalog;catalogBusy=true;enabled();
   try{const saved=await api("/api/catalog",{...snapshot,confirm:true});
     if(saved.catalog_id!==snapshot.catalog_id)throw Error("Не удалось подтвердить сохранение каталога");
+    catalogSaved=true;
     $("catalogStatus").textContent="Каталог сохранён на VDS и локально.";
   }finally{catalogBusy=false;enabled();}
 }));
 $("catalogDelete").addEventListener("click",safe(async()=>{
-  if(!catalog||scanning||uploading)return;
+  if(!catalog||scanning||uploading||catalogBusy)return;
   if(!confirm("Удалить только серверный каталог этого исследования? Локальные файлы и отчёты не изменятся."))return;
   catalogBusy=true;enabled();
-  try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});$("catalogStatus").textContent="Серверный каталог удалён. Локальный сохранён.";}
+  try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;$("catalogStatus").textContent="Серверный каталог удалён. Локальный сохранён.";}
   finally{catalogBusy=false;enabled();}
 }));
 function uploadFile(id,index,file,previous,total){
@@ -192,11 +196,15 @@ function uploadFile(id,index,file,previous,total){
 $("run").addEventListener("click",safe(async()=>{
   if($("run").disabled)return;
   const c=choices[Number($("series").value)];if(!c?.selectable)throw Error("Серия не выбрана или не прошла проверку");
-  const files=await Promise.all(c.handles.map(h=>h.getFile()));const total=files.reduce((n,f)=>n+f.size,0);
-  if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"))return;
-  uploading=true;enabled();$("upload").hidden=false;$("upload").value=0;
+  const request={study_id:studyId,exam_date:$("exam").value,method:$("method").value,contrast:$("contrast").value,format:c.format,extension:c.extension,confirm:true};
+  if(catalogSaved){request.catalog_id=catalog.catalog_id;request.series_id=c.series_id;}
+  uploading=true;enabled();
   try{
-    const job=await api("/api/job",{study_id:studyId,exam_date:$("exam").value,method:$("method").value,contrast:$("contrast").value,format:c.format,extension:c.extension,count:files.length,bytes:total,confirm:true});
+    const files=await Promise.all(c.handles.map(h=>h.getFile()));const total=files.reduce((n,f)=>n+f.size,0);
+    if(files.some((f,i)=>f.size!==c.snapshots[i].size||f.lastModified!==c.snapshots[i].lastModified))throw Error("Файлы изменились после сканирования. Повторно выберите папку.");
+    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"))return;
+    $("upload").hidden=false;$("upload").value=0;
+    const job=await api("/api/job",{...request,count:files.length,bytes:total});
     selectedJob=job.id;let previous=0;
     for(let i=0;i<files.length;i++){await uploadFile(job.id,i+1,files[i],previous,total);previous+=files[i].size;}
     await api("/api/start/"+job.id,{});$("uploadText").textContent="Передача завершена. Расчёт запущен на сервере.";
@@ -215,6 +223,7 @@ function showReport(r,server){
   p.append(node("p","Дата обследования: "+r.exam_date+" | Начало расчёта: "+r.started_utc+" | Завершение: "+r.finished_utc));
   p.append(node("h2","DunedinPACNI: "+fmt(r.pacni)));
   p.append(node("p","Статус: "+r.status+" · Структурный QC: "+r.structural_qc+" · Без GWR · Визуальный QC: не выполнен"));
+  if(r.source_inventory)p.append(node("p","Каталог серии: "+r.source_inventory.catalog_id+" · рекомендация: "+(methodNames[r.source_inventory.series.recommendation]||"ручная проверка")+" · локальная проверка заголовков, не QC изображения."));
   if(r.reason)p.append(node("p",r.reason));
   const global=r.morphometry?.global||{},d=r.comparison?.global_deltas||{};
   table(p,["Метрика","Значение","Отклонение от оригинала, %"],Object.entries(global).map(([k,v])=>[metricNames[k]||k,fmt(v),fmt(d[k]?.pct)]));
