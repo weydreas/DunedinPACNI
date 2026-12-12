@@ -207,6 +207,8 @@ class CloudTests(unittest.TestCase):
                 with self.assertRaises(ValueError):self.store.open_reconstruction(id)
                 continue
             info=report["reconstruction"]
+            summary=next(r for r in self.store.list()["reports"] if r["id"]==id)
+            self.assertEqual(summary["reconstruction"],info)
             self.assertEqual(info["sha256"],hashlib.sha256(data).hexdigest())
             self.assertEqual(info["filename"],"supersynth-"+id+".nii.gz")
             f,descriptor=self.store.open_reconstruction(id)
@@ -216,6 +218,7 @@ class CloudTests(unittest.TestCase):
             self.store.delete_reconstruction(id,"DELETE")
             self.assertFalse((folder/"reconstruction.nii.gz").exists())
             self.assertFalse(server.read(self.store.reports/(id+".json"))["reconstruction"]["available"])
+            self.assertNotIn("reconstruction",next(r for r in self.store.list()["reports"] if r["id"]==id))
             self.assertEqual(server.read(self.store.reports/(id+".json"))["reconstruction"]["sha256"],info["sha256"])
             with self.assertRaises(ValueError):self.store.open_reconstruction(id)
 

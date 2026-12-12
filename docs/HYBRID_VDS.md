@@ -182,3 +182,21 @@ For SynthSR / SuperSynth, explicitly check the reconstruction-retention option b
 Open the report and connect the matching original study folder to enable the local export. The browser verifies the byte length and SHA-256, saves the volume to `DunedinPACNI-synthetic/<method>-<job-id>.nii.gz`, checks the saved file again and writes a JSON provenance sidecar. Conflicting existing files are not overwritten. The authenticated server copy remains available until explicitly deleted; deleting just that copy preserves the report and its digest. Neither the synthetic volume nor its provenance is a clinical validation of the reconstruction.
 
 Reselect the local study folder to scan exported data and explicitly register the updated catalog if desired. Known synthetic series (explicit metadata or recognizable synthesis names) display a yellow badge and cannot be selected as original acquisitions. A derived/secondary tag alone does not establish AI synthesis, and undocumented synthetic data may remain undetected. Older registered catalogs continue to work; they need rescanning and re-registration to acquire the new provenance flag.
+
+
+The study table also lists available retained synthetic images for the selected
+study, independently of whether a local source folder is connected. These
+are live server rows, not additions to the persisted local inventory; a local
+copy and a server copy may appear separately. Select opens the reconstruction
+report; Download saves a verified NIfTI and provenance JSON to the matching
+study folder (prompts to connect it if necessary); Delete from VDS removes only
+the retained image, with confirmation. Reports and local files remain intact.
+Synthetic local series can be selected for inspection of metadata, but never
+submitted as original acquisitions. A server row disappears when its retained
+file is deleted or no longer available. Geometry is actual reconstruction
+geometry from new reports; older reports may not contain it.
+
+The contrast column distinguishes documented administration, explicit absence,
+and absence of information. Old catalogs without a positive or negative tag
+remain unknown. The voxel geometry column reports in-plane spacing and slice
+step separately from slice thickness.

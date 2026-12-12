@@ -192,7 +192,7 @@ def clean_catalog(req):
             require(isinstance(exam,str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}",exam)))
             require(date.fromisoformat(exam)<=date.today())
         contrast=enum(row["contrast"],{"T1","T2","FLAIR","other","unknown"})
-        agent=enum(row["agent"],{"documented","unknown"})
+        agent=enum(row["agent"],{"documented","absent","unknown"})
         acquisition=enum(row["acquisition"],{"2D","3D","unknown"})
         shape=vector(row["shape"],dim);voxel=vector(row["voxel_mm"],scalar)
         thickness=None if row["thickness_mm"] is None else scalar(row["thickness_mm"])
@@ -475,7 +475,17 @@ class Store:
                 if not ID.fullmatch(p.stem) or p.is_symlink(): continue
                 try:
                     r=read(p)
-                    reports.append({k:r.get(k) for k in ("id","study_id","exam_date","started_utc","finished_utc","method","pacni","status","structural_qc")})
+                    summary={k:r.get(k) for k in ("id","study_id","exam_date","started_utc","finished_utc","method","pacni","status","structural_qc")}
+                    info=r.get("reconstruction")
+                    if isinstance(info,dict) and info.get("available") is True and r.get("method") in {"supersynth","synthsr"} and r.get("id")==p.stem and self.active!=p.stem:
+                        try:
+                            f,descriptor=self.open_reconstruction(p.stem)
+                            f.close()
+                            summary["reconstruction"]=descriptor
+                            summary["reconstruction_geometry"]=r.get("reconstruction_geometry")
+                        except (OSError,ValueError,KeyError,TypeError):
+                            pass
+                    reports.append(summary)
                 except (OSError,ValueError): pass
             return {"active":self.active,"interrupted":self.interrupted,
                     "jobs":sorted(jobs,key=lambda r:r.get("created_utc",""),reverse=True),
