@@ -135,6 +135,10 @@ function classify(m){
     return {...m,quality:"restoration_candidate",recommendation:"supersynth",reason:"resolution_or_contrast",selectable:true};
   return {...m,reason:"manual_review",selectable:true};
 }
+function syntheticEvidence(...values){
+  // Derived/secondary alone is not evidence of neural synthesis.
+  return /(?:^|[^a-z0-9])(?:super[ _-]?synth|synth[ _-]?sr|synth[ _-]?t1|synthetic)(?:$|[^a-z0-9])/i.test(values.flat().filter(x=>typeof x==="string").join(" "));
+}
 function analyzeDicom(headers){
   const m=base(),first=headers[0];if(!first)return m;
   const all=fn=>headers.every(fn),unique=fn=>new Set(headers.map(fn));
@@ -143,6 +147,7 @@ function analyzeDicom(headers){
   const agents=unique(x=>agentStatus(x.agent));
   Object.assign(m,{exam_date:dates.size===1?[...dates][0]:null,contrast:contrast.size===1?[...contrast][0]:"unknown",
     agent:agents.size===1?[...agents][0]:"unknown",acquisition:all(x=>x.acquisition===first.acquisition)&&["2D","3D"].includes(first.acquisition)?first.acquisition:"unknown"});
+  if(headers.some(x=>syntheticEvidence(x.imageType,x.description,x.protocol,x.sequence)))return {...m,synthetic:true,reason:"derived_source"};
   if(!all(x=>x.sopClass===MR&&x.modality==="MR"&&(!x.frames||number(x.frames)===1)&&!/mosaic|derived|secondary/i.test(x.imageType||"")))
     return {...m,reason:"unsupported_dicom"};
   if(!all(x=>x.study===first.study&&x.series===first.series&&x.frame===first.frame&&x.acquisition===first.acquisition&&x.rows===first.rows&&x.cols===first.cols)||
@@ -173,9 +178,10 @@ function analyzeDicom(headers){
   if(m.acquisition==="2D"&&!m.thickness_mm)return {...m,reason:"geometry_missing"};
   return classify(m);
 }
-function analyzeNifti(geometry,meta={}){
+function analyzeNifti(geometry,meta={},filename=""){
   const m={...base(),...geometry,exam_date:dateValue(meta.StudyDate),contrast:sequenceType(meta.SeriesDescription,meta.ProtocolName,meta.SequenceName,meta.PulseSequenceDetails),agent:agentStatus(meta.ContrastBolusAgent),
     acquisition:["2D","3D"].includes(meta.MRAcquisitionType)?meta.MRAcquisitionType:"unknown",thickness_mm:positive(meta.SliceThickness)?round(meta.SliceThickness):null};
+  if(meta.Synthetic===true||meta.DunedinPACNI?.synthetic===true||syntheticEvidence(filename,meta.ImageType,meta.SeriesDescription,meta.ProtocolName))return {...m,synthetic:true,reason:"derived_source"};
   if(/derived|secondary|synthsr|supersynth/i.test([meta.ImageType,meta.SeriesDescription,meta.ProtocolName].flat().join(" ")))return {...m,reason:"derived_source"};
   // Sidecar is not proof of original acquisition or image quality; no green if provenance unknown.
   return classify(m);
@@ -213,7 +219,7 @@ function matchCatalog(saved,mapping,scanned){
       mapping.homogeneity!==saved.homogeneity||!Array.isArray(mapping.series)||!Array.isArray(saved.series)||
       mapping.series.length!==saved.series.length||scanned.length!==saved.series.length)return null;
   const keys=["format","count","exam_date","contrast","agent","acquisition","shape","voxel_mm","thickness_mm","quality","recommendation","reason","selectable"];
-  const same=(a,b)=>a&&b&&keys.every(k=>JSON.stringify(a[k])===JSON.stringify(b[k]));
+  const same=(a,b)=>a&&b&&Boolean(a.synthetic)===Boolean(b.synthetic)&&keys.every(k=>JSON.stringify(a[k])===JSON.stringify(b[k]));
   const files=r=>Array.isArray(r?.files)&&r.files.length===r.count&&r.files.every(x=>typeof x==="string")&&new Set(r.files).size===r.files.length?JSON.stringify([...r.files].sort()):null;
   const ids=new Set(),byFiles=new Map();
   for(const row of mapping.series){
@@ -231,6 +237,6 @@ function matchCatalog(saved,mapping,scanned){
   return byFiles.size===0?matches:null;
 }
 
-return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog};
+return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence};
 })();
 if(typeof module!=="undefined")module.exports=MRIInventory;
