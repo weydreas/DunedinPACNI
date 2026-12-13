@@ -4,7 +4,7 @@ import os
 
 COMMON=("prepare","input","morphometry","qc","score","publish")
 def stages(method):
-    if method in ("supersynth","synthsr"):
+    if method in ("supersynth","supersynth_isolated","synthsr"):
         return ("prepare","input","synthesis","morphometry","qc","score","publish")
     return COMMON
 
@@ -19,7 +19,7 @@ def mark(job,method,stage):
         pass  # Monitoring must not prevent processing.
 
 def snapshot(job,meta):
-    if meta.get("kind")=="model" or meta.get("method") not in ("native","supersynth","synthsr","clinical"):
+    if meta.get("kind")=="model" or meta.get("method") not in ("native","supersynth","supersynth_isolated","synthsr","clinical"):
         return None
     plan=stages(meta["method"])
     stage=None
