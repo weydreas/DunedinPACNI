@@ -95,13 +95,16 @@ function enabled(){
   $("retainSource").disabled=!catalogSaved||!folder||!!stored||scanning||uploading||catalogBusy;
   if($("retainSource").disabled)$("retainSource").checked=false;
   const eligible=flairCandidates(chosen),oldFlair=$("flairSeries").value;
-  clear("flairSeries");$("flairSeries").add(new Option("Выбрать 3D FLAIR",""));
-  for(const c of eligible){const o=new Option(c.label+" · "+c.voxel_mm.join(" × ")+" мм",c.series_id);o.disabled=!sourceFor(c)&&!c.handles?.length;$("flairSeries").add(o);}
-  $("flairSeries").value=eligible.some(c=>c.series_id===oldFlair)?oldFlair:"";
+  const options=[new Option("Выбрать 3D FLAIR",""),...eligible.map(c=>{const o=new Option(c.label+" · "+c.voxel_mm.join(" × ")+" мм",c.series_id);o.disabled=!sourceFor(c)&&!c.handles?.length;return o;})];
+  const optionKey=o=>JSON.stringify([o.value,o.label,!!o.disabled]);
+  if(Array.from($("flairSeries").options).map(optionKey).join("|")!==options.map(optionKey).join("|")){
+    clear("flairSeries");for(const o of options)$("flairSeries").add(o);
+    $("flairSeries").value=eligible.some(c=>c.series_id===oldFlair)?oldFlair:"";
+  }
   const paired=eligible.find(c=>c.series_id===$("flairSeries").value);
   const supported=!!chosen?.selectable&&chosen.contrast==="T1"&&$("contrast").value==="T1"&&catalogSaved&&!clinical&&catalog?.homogeneity!=="mixed";
   $("flairRefine").disabled=!supported||scanning||uploading||catalogBusy;
-  if(!supported){$("flairRefine").checked=false;$("flairSeries").value="";}
+  if(!supported){if($("flairRefine").checked)$("consent").checked=false;$("flairRefine").checked=false;$("flairSeries").value="";}
   $("flairSeriesLabel").hidden=!$("flairRefine").checked;
   $("flairSeries").disabled=!$("flairRefine").checked||scanning||uploading||catalogBusy;
   $("flairStatus").textContent=clinical?"Clinical: уточнение 3D FLAIR пока не поддерживается; доступна морфометрия без PACNI.":!supported?"Для PACNI зарегистрируйте каталог и выберите измеренное T1.":!eligible.length?"Подходящий измеренный 3D FLAIR той же даты (до 1,5 мм) не найден.":$("flairRefine").checked?"Подтвердите, что T1 и FLAIR относятся к одному человеку и одному обследованию.":"Без уточнения доступна только морфометрия.";
@@ -622,7 +625,7 @@ function reportType(r){
   if(Object.prototype.hasOwnProperty.call(r,"report_type"))return typeof r.report_type==="string"&&r.report_type?r.report_type:"unknown";
   return Object.prototype.hasOwnProperty.call(methodNames,r.method)?"brain_age":"unknown";
 }
-function reportTypeName(r){const type=reportType(r);return type==="brain_age"?"Биовозраст мозга":type==="unknown"?"Неизвестный тип":type;}
+function reportTypeName(r){const type=reportType(r);return type==="brain_age"?(r.score_protocol==="morphometry_only"?"Морфометрия мозга":"Биовозраст мозга"):type==="unknown"?"Неизвестный тип":type;}
 function sameReportType(a,b){return !!a&&!!b&&a.id!==b.id&&reportType(a)==="brain_age"&&reportType(a)===reportType(b);}
 function reportAction(r){
   if(currentReport?.serverCopy&&currentReport.id===r.id)return "hide";
@@ -692,6 +695,8 @@ function renderReportComparison(){
   p.append(node("p","Структурный QC: A — "+(a.structural_qc||"—")+", B — "+(b.structural_qc||"—")+". Визуальный QC: A — "+(a.visual_qc||"—")+", B — "+(b.visual_qc||"—")+"."));
   const identity=(x,y)=>x&&y?(x===y?"совпадает":"различается"):"не подтверждено";
   p.append(node("p","Исходные данные: "+identity(a.source_sha256,b.source_sha256)+" · Веса: "+identity(a.weight_sha256,b.weight_sha256)+" · FreeSurfer морфометрия: "+identity(a.freesurfer_image_id,b.freesurfer_image_id)+" · R: "+identity(a.r_image_id,b.r_image_id)+"."));
+  const fs=r=>r.flair_refinement?.status||"исторический, не зарегистрировано";
+  p.append(node("p","3D FLAIR: A — "+fs(a)+"; B — "+fs(b)+". Источник FLAIR: "+identity(a.flair_refinement?.source_sha256,b.flair_refinement?.source_sha256)+". Протоколы без FLAIR не эквивалентны уточнённым."));
   const note=node("p",(a.study_id!==b.study_id||a.exam_date!==b.exam_date?"Разные исследования или даты. ":"")+"Δ = B − A; % = Δ / |A| × 100. Пропущенные значения и деление на ноль показаны как «—». PACNI — темп старения, не возраст в годах. Сравнение не доказывает клиническую эквивалентность.");
   note.className="muted";p.append(note);
   const rows=reportComparisonRows(a,b),headers=["Метрика","A","B","Δ","Δ, %"],render=(where,data)=>table(where,headers,data.map(([name,...nums])=>[name,...nums.map(fmt)]));
@@ -712,7 +717,7 @@ function showReport(r,server){
   }
   p.append(node("p","Дата обследования: "+r.exam_date+" | Начало расчёта: "+r.started_utc+" | Завершение: "+r.finished_utc));
   p.append(node("h2","DunedinPACNI: "+fmt(r.pacni)));
-  p.append(node("p",r.flair_refinement?.status==="applied"?"3D FLAIR: уточнение выполнено · "+(r.score_protocol==="flair_refined_synthetic_t1"||r.score_protocol==="flair_refined_synthetic_t1_experimental"?"синтетическое T1, экспериментальный протокол":"измеренное T1, исследовательский протокол"):r.flair_refinement?"3D FLAIR: уточнение не подтверждено; PACNI не рассчитывается.":"Исторический расчёт: уточнение 3D FLAIR не зарегистрировано; исследовательский результат."));
+  p.append(node("p",r.flair_refinement?.status==="applied"?"3D FLAIR: уточнение выполнено · "+(r.score_protocol==="flair_refined_synthetic_t1_experimental"?"синтетическое T1, экспериментальный протокол":"измеренное T1, исследовательский протокол"):r.flair_refinement?"3D FLAIR: уточнение не подтверждено; PACNI не рассчитывается.":"Исторический расчёт: уточнение 3D FLAIR не зарегистрировано; исследовательский результат."));
   p.append(node("p","Статус: "+r.status+" · Структурный QC: "+r.structural_qc+" · Без GWR · Визуальный QC: не выполнен"));
   if(r.source_inventory)p.append(node("p","Каталог серии: "+r.source_inventory.catalog_id+" · рекомендация: "+(methodNames[r.source_inventory.series.recommendation]||"ручная проверка")+" · локальная проверка заголовков, не QC изображения."));
   if(r.reason)p.append(node("p",r.reason));
