@@ -89,6 +89,24 @@ def preflight(home):
     return patched
 
 
+def complete_aseg_stats(home,folder,sid):
+    required=tuple(p for p in REQUIRED if not p.endswith(".orig.nofix"))
+    require_files(folder,required)
+    args=segstats_args(home,sid)
+    if not all((folder/p).is_file() for p in ("surf/lh.orig.nofix","surf/rh.orig.nofix")):
+        args.remove("--euler")
+    target=folder/"stats/aseg.stats"
+    temporary=folder/"stats/aseg.pacni-tmp.stats"
+    args[4]="stats/aseg.pacni-tmp.stats"
+    if target.exists() or temporary.exists() or temporary.is_symlink(): raise RuntimeError("Refusing to overwrite existing stats")
+    try:
+        subprocess.run(args,cwd=str(folder),check=True)
+        require_files(folder,("stats/aseg.pacni-tmp.stats",))
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def main():
     home = Path(os.environ["FREESURFER_HOME"])
     if sys.argv[1:] == ["--probe"]:
@@ -99,21 +117,7 @@ def main():
         sid=sys.argv[2]
         if not re.fullmatch(r"pacni_[a-f0-9]{32}",sid): raise RuntimeError("Unexpected subject")
         folder=Path("/subjects")/sid
-        required=tuple(p for p in REQUIRED if not p.endswith(".orig.nofix"))
-        require_files(folder,required)
-        args=segstats_args(home,sid)
-        if not all((folder/p).is_file() for p in ("surf/lh.orig.nofix","surf/rh.orig.nofix")):
-            args.remove("--euler")
-        target=folder/"stats/aseg.stats"
-        temporary=folder/"stats/aseg.pacni-tmp.stats"
-        args[4]="stats/aseg.pacni-tmp.stats"
-        if target.exists() or temporary.exists() or temporary.is_symlink(): raise RuntimeError("Refusing to overwrite existing stats")
-        try:
-            subprocess.run(args,cwd=str(folder),check=True)
-            require_files(folder,("stats/aseg.pacni-tmp.stats",))
-            temporary.replace(target)
-        finally:
-            temporary.unlink(missing_ok=True)
+        complete_aseg_stats(home,folder,sid)
         print("CLINICAL_SEGSTATS_OK")
         return
     src, sid, threads, subjects = sys.argv[1:]
