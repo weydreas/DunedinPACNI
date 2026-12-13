@@ -67,14 +67,36 @@ class ClinicalEXP2Tests(unittest.TestCase):
             self.assertEqual((selected,entry),("control",None))
             self.assertEqual(args,["recon-all-clinical.sh","-i","/source.nii.gz","-subjid","pacni_test","-threads","8","-sdir","/subjects"])
 
+    def test_export_clinical_only_final_volume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)/"subject";mri=folder/"mri";mri.mkdir(parents=True)
+            generated=Path(tmp)/"generated";generated.mkdir()
+            (mri/"native.mgz").write_bytes(b"native");(mri/"synthSR.raw.mgz").write_bytes(b"raw")
+            execute=mock.Mock();mount=mock.Mock(side_effect=lambda p,t,ro=True:(p,t,ro))
+            with self.assertRaises(ValueError):
+                worker.export_clinical_volume(folder,generated,"image",execute,mount,"license")
+            execute.assert_not_called()
+            final=mri/"synthSR.mgz";final.write_bytes(b"derived")
+            geometry={"volumes":1,"shape":[160,160,160],"voxel_mm":[1,1,1]}
+            with mock.patch.object(worker.sr,"nifti_info",return_value=geometry):
+                self.assertEqual(worker.export_clinical_volume(folder,generated,"image",execute,mount,"license"),geometry)
+            execute.assert_called_once_with("image",["mri_convert","/clinical.mgz","/output/T1.nii.gz"],[(final,"/clinical.mgz",True),(generated,"/output",False),"license"],"Convert-Clinical")
+            with mock.patch.object(worker.sr,"nifti_info",return_value=dict(geometry,volumes=4)):
+                with self.assertRaises(ValueError):
+                    worker.export_clinical_volume(folder,generated,"image",execute,mount,"license")
+
     def test_api_and_report_type(self):
         req={"study_id":"a"*32,"exam_date":"2020-01-01","method":"clinical_fs74",
              "contrast":"T1","format":"nifti","extension":".nii.gz","count":1,"bytes":4,"confirm":True}
         self.assertEqual(server.clean_request(req)["method"],"clinical_fs74")
         self.assertEqual(server.report_type(req),"brain_age")
         self.assertEqual(cloud_progress.stages("clinical_fs74"),cloud_progress.stages("clinical"))
+        self.assertTrue(server.clean_request(dict(req,retain_reconstruction=True))["retain_reconstruction"])
+        self.assertTrue(server.clean_request(dict(req,retain_clinical_work=True))["retain_clinical_work"])
         with self.assertRaises(ValueError):
-            server.clean_request(dict(req,retain_reconstruction=True))
+            server.clean_request(dict(req,method="native",retain_clinical_work=True))
+        with self.assertRaises(ValueError):
+            server.clean_request(dict(req,retain_clinical_work="true"))
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp);cloud_progress.mark(p,"clinical_fs74","morphometry")
             self.assertEqual(cloud_progress.snapshot(p,req)["stage"],"morphometry")
