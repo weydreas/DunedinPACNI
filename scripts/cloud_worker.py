@@ -293,7 +293,7 @@ def run(job, meta, shared):
         if not (folder/"scripts"/"recon-all.done").is_file(): raise RuntimeError("Missing FreeSurfer completion marker")
     stage("qc")
     morphology=metrics(folder/"stats")
-    report={"schema":1,"id":meta["id"],"study_id":meta["study_id"],"exam_date":meta["exam_date"],
+    report={"schema":1,"report_type":"brain_age","id":meta["id"],"study_id":meta["study_id"],"exam_date":meta["exam_date"],
             "started_utc":meta["started_utc"],"finished_utc":now(),"method":method,
             "contrast":meta["contrast"],"source_format":meta["format"],"source_geometry":geom,
             "source_sha256":sha(path),"freesurfer_image_id":used_image,"runtime_image_id":runtime_image,

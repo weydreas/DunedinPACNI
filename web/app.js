@@ -2,6 +2,7 @@
 const $=id=>document.getElementById(id);
 let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
 let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",renderedSources="",pendingFolder=null;
+let comparisonReport=null,reportRequest=0;
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
 const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",supersynth_isolated:"SuperSynth Standalone · EXP1",clinical:"Recon-all-clinical"};
@@ -263,7 +264,7 @@ function clearStudy(){
   $("exam").value="";$("contrast").value="";$("method").value="supersynth";$("consent").checked=false;$("retain").checked=false;
   $("upload").hidden=true;$("upload").value=0;
   $("localReports").textContent="Подключите папку.";
-  currentReport=null;$("detail").hidden=true;clear("metrics");$("detailTitle").textContent="";
+  hideReport();
   // No server mutation, no job cancellation and no disk writes.
   enabled();
 }
@@ -545,11 +546,99 @@ function table(parent,headers,rows){
   for(const x of headers)tr.append(node("th",x));h.append(tr);t.append(h);const b=node("tbody");
   for(const row of rows){const r=node("tr");for(const x of row)r.append(node("td",x));b.append(r);}t.append(b);parent.append(t);
 }
+function reportType(r){
+  if(!r)return "unknown";
+  if(Object.prototype.hasOwnProperty.call(r,"report_type"))return typeof r.report_type==="string"&&r.report_type?r.report_type:"unknown";
+  return Object.prototype.hasOwnProperty.call(methodNames,r.method)?"brain_age":"unknown";
+}
+function reportTypeName(r){const type=reportType(r);return type==="brain_age"?"Биовозраст мозга":type==="unknown"?"Неизвестный тип":type;}
+function sameReportType(a,b){return !!a&&!!b&&a.id!==b.id&&reportType(a)==="brain_age"&&reportType(a)===reportType(b);}
+function reportAction(r){
+  if(currentReport?.serverCopy&&currentReport.id===r.id)return "hide";
+  if(comparisonReport?.id===r.id)return "uncompare";
+  return sameReportType(currentReport,r)?"compare":"show";
+}
+function hideReport(){
+  reportRequest++;currentReport=null;comparisonReport=null;
+  $("detail").hidden=true;clear("metrics");clear("reportComparison");$("reportComparison").hidden=true;
+  $("metrics").hidden=false;$("detailTitle").textContent="";$("saved").textContent="";
+  renderReportList();enabled();
+}
+function renderReportList(){
+  clear("reportList");
+  for(const r of state.reports){
+    const row=node("div");row.className="report";
+    const info=node("div");info.className="report-info";
+    info.append(node("strong",(methodNames[r.method]||r.method||"Отчёт")+" · "+(r.exam_date||"—")),node("p","Расчёт: "+(r.finished_utc||"—")+(reportType(r)==="brain_age"?" · PACNI "+fmt(r.pacni):"")+" · "+(r.status||"—")));
+    const type=node("span",reportTypeName(r));type.className="report-type";
+    const action=reportAction(r),labels={show:"Показать",hide:"Скрыть",compare:"Сравнить",uncompare:"Убрать сравнение"};
+    const b=node("button",labels[action]);b.type="button";b.className="report-action";
+    const active=action==="hide"||action==="uncompare";
+    b.classList.toggle("report-active",active);b.setAttribute("aria-pressed",String(active));
+    b.addEventListener("click",safe(()=>selectServerReport(r.id)));
+    row.append(info,type,b);$("reportList").append(row);
+  }
+  if(!state.reports.length)$("reportList").append(node("p","Серверных отчётов пока нет."));
+}
+async function selectServerReport(id){
+  const summary=state.reports.find(r=>r.id===id);if(!summary)return;
+  const action=reportAction(summary);
+  if(action==="hide"){hideReport();return;}
+  if(action==="uncompare"){reportRequest++;comparisonReport=null;renderReportComparison();renderReportList();return;}
+  const ticket=++reportRequest,base=currentReport;
+  const r=await api("/api/report/"+id);
+  if(ticket!==reportRequest||!state.reports.some(x=>x.id===id))return;
+  if(r.id!==id||reportType(r)!==reportType(summary))throw Error("Тип или идентификатор отчёта изменился. Обновите список.");
+  if(action==="compare"){
+    if(currentReport!==base||!sameReportType(base,r))return;
+    comparisonReport=r;renderReportComparison();renderReportList();
+  }else showReport(r,true);
+}
+function reportComparisonRows(a,b){
+  const finite=x=>typeof x==="number"&&Number.isFinite(x);
+  const values=(label,x,y)=>{const d=finite(x)&&finite(y)?y-x:null;return [label,x,y,d,d!==null&&x!==0?100*d/Math.abs(x):null];};
+  const union=(x,y)=>[...new Set([...Object.keys(x||{}),...Object.keys(y||{})])];
+  const ag=a.morphometry?.global||{},bg=b.morphometry?.global||{};
+  const cortex=r=>Object.fromEntries((r.morphometry?.cortex||[]).flatMap(x=>["thickness_mm","area_mm2","gray_mm3"].map(k=>[JSON.stringify([x.region,x.hemisphere,k]),x[k]])));
+  const ac=cortex(a),bc=cortex(b),ca=a.morphometry?.aseg_mm3||{},cb=b.morphometry?.aseg_mm3||{};
+  const feature=r=>Object.fromEntries((r.features||[]).map(x=>[x.feature,x]));
+  const af=feature(a),bf=feature(b);
+  const fieldNames={thickness_mm:"толщина, мм",area_mm2:"площадь, мм²",gray_mm3:"объём, мм³"};
+  return {global:[values("DunedinPACNI",a.pacni,b.pacni),...union(ag,bg).map(k=>values(metricNames[k]||k,ag[k],bg[k]))],
+    cortex:union(ac,bc).map(k=>{const [region,side,field]=JSON.parse(k);return values(region+" · "+side+" · "+fieldNames[field],ac[k],bc[k]);}),
+    aseg:union(ca,cb).map(k=>values(k,ca[k],cb[k])),
+    features:union(af,bf).map(k=>{const x=af[k],y=bf[k],unit=x?.unit||y?.unit||"";return values(k+(unit?" · "+unit:""),x?.value,x&&y&&x.unit!==y.unit?null:y?.value);})};
+}
+function renderReportComparison(){
+  const p=$("reportComparison");clear("reportComparison");
+  const a=currentReport,b=comparisonReport,show=sameReportType(a,b);
+  p.hidden=!show;$("metrics").hidden=show;$("reportActionsLabel").hidden=!show;
+  if(!show)return;
+  const title=r=>(methodNames[r.method]||r.method||"Отчёт")+" · "+(r.exam_date||"—");
+  p.append(node("h3","Сравнение отчётов · "+reportTypeName(a)));
+  p.append(node("p","A — "+title(a)+" | "+(a.finished_utc||"—")));
+  p.append(node("p","B — "+title(b)+" | "+(b.finished_utc||"—")));
+  p.append(node("p","Структурный QC: A — "+(a.structural_qc||"—")+", B — "+(b.structural_qc||"—")+". Визуальный QC: A — "+(a.visual_qc||"—")+", B — "+(b.visual_qc||"—")+"."));
+  const identity=(x,y)=>x&&y?(x===y?"совпадает":"различается"):"не подтверждено";
+  p.append(node("p","Исходные данные: "+identity(a.source_sha256,b.source_sha256)+" · Веса: "+identity(a.weight_sha256,b.weight_sha256)+" · FreeSurfer морфометрия: "+identity(a.freesurfer_image_id,b.freesurfer_image_id)+" · R: "+identity(a.r_image_id,b.r_image_id)+"."));
+  const note=node("p",(a.study_id!==b.study_id||a.exam_date!==b.exam_date?"Разные исследования или даты. ":"")+"Δ = B − A; % = Δ / |A| × 100. Пропущенные значения и деление на ноль показаны как «—». PACNI — темп старения, не возраст в годах. Сравнение не доказывает клиническую эквивалентность.");
+  note.className="muted";p.append(note);
+  const rows=reportComparisonRows(a,b),headers=["Метрика","A","B","Δ","Δ, %"],render=(where,data)=>table(where,headers,data.map(([name,...nums])=>[name,...nums.map(fmt)]));
+  render(p,rows.global);
+  for(const [label,data] of [["Региональная морфометрия",rows.cortex],["Структуры ASEG",rows.aseg],["Признаки DunedinPACNI",rows.features]]){
+    if(!data.length)continue;const d=node("details");d.append(node("summary",label));render(d,data);p.append(d);
+  }
+}
 function showReport(r,server){
-  currentReport=r;currentReport.serverCopy=server;$("detail").hidden=false;
+  reportRequest++;comparisonReport=null;currentReport={...r,serverCopy:server};$("detail").hidden=false;
+  renderReportComparison();renderReportList();
   $("detailTitle").textContent=(methodNames[r.method]||r.method)+" · "+r.exam_date;
   clear("metrics");$("saved").textContent="";
   const p=$("metrics");
+  if(reportType(r)!=="brain_age"){
+    p.append(node("p","Тип: "+reportTypeName(r)+". Специализированный просмотр и сравнение для этого типа пока не реализованы. Доступен исходный JSON."));
+    $("remove").hidden=!server;enabled();return;
+  }
   p.append(node("p","Дата обследования: "+r.exam_date+" | Начало расчёта: "+r.started_utc+" | Завершение: "+r.finished_utc));
   p.append(node("h2","DunedinPACNI: "+fmt(r.pacni)));
   p.append(node("p","Статус: "+r.status+" · Структурный QC: "+r.structural_qc+" · Без GWR · Визуальный QC: не выполнен"));
@@ -574,18 +663,13 @@ function showReport(r,server){
 async function refresh(){
   state=await api("/api/state");csrf=state.csrf;$("connection").textContent="VDS подключён";
   if(catalog&&!scanning&&!catalogBusy&&!uploading&&!exporting&&(renderedArtifacts!==artifactSignature(studyArtifacts(state.reports,studyId))||renderedSources!==JSON.stringify((state.sources||[]).filter(s=>s.study_id===studyId))))renderInventory();
-  clear("reportList");
-  for(const r of state.reports){
-    const row=node("div");row.className="report";
-    const info=node("div");info.append(node("strong",(methodNames[r.method]||r.method)+" · "+r.exam_date),node("p","Расчёт: "+r.finished_utc+" · PACNI "+fmt(r.pacni)+" · "+r.status));
-    const b=node("button","Открыть");b.addEventListener("click",safe(async()=>showReport(await api("/api/report/"+r.id),true)));row.append(info,b);$("reportList").append(row);
-  }
-  if(!state.reports.length)$("reportList").append(node("p","Серверных отчётов пока нет."));
+  if(currentReport?.serverCopy&&!state.reports.some(r=>r.id===currentReport.id))hideReport();
+  else if(comparisonReport&&!state.reports.some(r=>r.id===comparisonReport.id)){reportRequest++;comparisonReport=null;renderReportComparison();}
+  renderReportList();
   const old=selectedJob||$("jobs").value;clear("jobs");$("jobs").add(new Option("Выбрать задачу",""));
   for(const j of state.jobs)$("jobs").add(new Option((methodNames[j.method]||j.action||"Задача")+" · "+j.state+" · "+j.created_utc,j.id));
   $("jobs").value=state.jobs.some(x=>x.id===old)?old:(state.active||state.jobs[0]?.id||"");selectedJob=$("jobs").value;
   $("active").textContent=state.interrupted?"Есть прерванная задача. Проверьте контейнеры, затем удалите её.":state.active?"Активная задача: "+state.active:"Нет активной задачи";
-  if(currentReport?.serverCopy&&!state.reports.some(r=>r.id===currentReport.id)){currentReport=null;$("detail").hidden=true;}
   enabled();await jobOutput();
   const model=state.jobs.find(x=>x.kind==="model"&&x.action==="status"&&x.state!=="running");
   if(model&&model.id!==modelOutputId){$("modelOutput").textContent=(await api("/api/output/"+model.id)).output;modelOutputId=model.id;}

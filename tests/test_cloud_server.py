@@ -68,6 +68,20 @@ class CloudTests(unittest.TestCase):
         with f:self.assertEqual(f.read(),data)
         self.assertEqual(descriptor,summary["reconstruction"])
 
+    def test_typed_report_summary_and_legacy_read_without_rewrite(self):
+        legacy={"id":"b"*32,"method":"supersynth","status":"complete"}
+        new=dict(legacy,id="c"*32,method="supersynth_isolated",report_type="brain_age")
+        other={"id":"d"*32,"report_type":"eeg","status":"complete"}
+        unknown={"id":"e"*32,"method":"future","status":"complete"}
+        for r in (legacy,new,other,unknown):
+            server.write(self.store.reports/(r["id"]+".json"),r)
+        original=(self.store.reports/(legacy["id"]+".json")).read_bytes()
+        summaries={r["id"]:r["report_type"] for r in self.store.list()["reports"]}
+        self.assertEqual(summaries,{legacy["id"]:"brain_age",new["id"]:"brain_age",other["id"]:"eeg",unknown["id"]:"unknown"})
+        for id,kind in summaries.items():
+            self.assertEqual(self.store.report(id)["report_type"],kind)
+        self.assertEqual((self.store.reports/(legacy["id"]+".json")).read_bytes(),original)
+
     def test_validate_reject_path_and_oversize(self):
         for changes in ({"study_id":"../"},{"method":"shell"},{"bytes":server.MAX_UPLOAD+1},
                         {"confirm":False},{"exam_date":"2020-02-31"},{"contrast":"T2"}):

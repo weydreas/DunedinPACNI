@@ -193,6 +193,7 @@ const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
 let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,pendingFolder=null,processingJob="",currentReport=null,state={jobs:[],active:"running-job"};
 let rendered=false;function renderInventory(){rendered=true;}
+function hideReport(){currentReport=null;$("detail").hidden=true;clear("metrics");$("detailTitle").textContent="";}
 let connections=[];async function openFolder(expected,handle=null){connections.push([expected.study_id,handle]);folder=handle||{name:"manual"};enabled();}
 let skipped=0;let calls=[];const api=async path=>{calls.push(path);if(path==="/api/catalogs")return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped};if(path==="/api/catalog/"+saved.study_id)return saved;throw Error("unexpected API "+path);};
 `+code.slice(code.indexOf("function sourceFor("),code.indexOf("function sourcePath("))+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+code.slice(code.indexOf("async function reconnectFolder()"),code.indexOf('for(const id of ["catalogReconnect","reconnectNearRun"])$(id).addEventListener'))+String.raw`
@@ -471,6 +472,66 @@ return (async()=>{
 })();
 `);
 test(assert).catch(error=>{console.error(error);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
+
+
+    def test_typed_report_selection_and_keyed_comparison(self):
+        html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
+        self.assertIn('id="reportComparison" hidden',html)
+        js=r"""
+const assert=require("node:assert/strict"),fs=require("node:fs");
+const code=fs.readFileSync(process.argv[1],"utf8");
+const start=code.indexOf("function reportType("),end=code.indexOf("async function refresh()",start);
+assert.ok(start>=0&&end>start);
+const test=new Function("assert",String.raw`
+let currentReport=null,comparisonReport=null,reportRequest=0;
+const methodNames={native:"Native",supersynth:"SuperSynth",supersynth_isolated:"EXP1",clinical:"Clinical",synthsr:"SynthSR"};
+const metricNames={thickness:"Thickness"};
+const fmt=x=>typeof x==="number"&&Number.isFinite(x)?String(x):"—";
+const els=new Map();
+function node(tag,text){return {tag,textContent:text,children:[],classList:{toggle(){}},append(...x){this.children.push(...x);},setAttribute(){},addEventListener(e,fn){this.click=fn;}};}
+const $=id=>{if(!els.has(id))els.set(id,node(id));return els.get(id);};
+const clear=id=>$(id).children=[];
+const safe=fn=>fn,enabled=()=>{},folder=null,studyId=null;
+const tables=[];function table(parent,headers,rows){tables.push({headers,rows});parent.append(node("table"));}
+const a={id:"a",method:"supersynth",study_id:"s",exam_date:"2015-07-11",pacni:2,morphometry:{global:{thickness:2,zero:0,onlyA:4},cortex:[{region:"insula",hemisphere:"left",thickness_mm:1,area_mm2:5},{region:"insula",hemisphere:"right",thickness_mm:3}],aseg_mm3:{hippo:5}},features:[{feature:"CT",unit:"mm",value:2}]};
+const b={...a,id:"b",method:"supersynth_isolated",report_type:"brain_age",pacni:1.9,morphometry:{global:{zero:1,thickness:3,onlyB:9},cortex:[{region:"insula",hemisphere:"right",thickness_mm:4},{region:"insula",hemisphere:"left",thickness_mm:2,area_mm2:7}],aseg_mm3:{hippo:6}},features:[{feature:"CT",unit:"mm",value:3}]};
+const c={id:"c",method:"other",report_type:"eeg"};
+const state={reports:[a,b,c]};
+let delayed=null;
+const api=async path=>{const r=state.reports.find(x=>path.endsWith("/"+x.id));if(delayed)await delayed;return {...r};};
+`+code.slice(start,end)+String.raw`
+return (async()=>{
+ assert.equal(reportType(a),"brain_age");assert.equal(reportType(c),"eeg");
+ assert.equal(reportType({...a,report_type:null}),"unknown");
+ assert.deepEqual(state.reports.map(reportAction),["show","show","show"]);
+ await selectServerReport("a");
+ assert.deepEqual(state.reports.map(reportAction),["hide","compare","show"]);
+ assert.equal($("detail").hidden,false);
+ await selectServerReport("b");
+ assert.deepEqual(state.reports.map(reportAction),["hide","uncompare","show"]);
+ assert.equal($("reportComparison").hidden,false);assert.equal($("metrics").hidden,true);
+ const rows=reportComparisonRows(a,b);
+ assert.deepEqual(rows.global.find(x=>x[0]==="Thickness"),["Thickness",2,3,1,50]);
+ assert.deepEqual(rows.global.find(x=>x[0]==="zero"),["zero",0,1,1,null]);
+ assert.equal(rows.global.find(x=>x[0]==="onlyA")[3],null);
+ assert.equal(rows.global.find(x=>x[0]==="onlyB")[3],null);
+ assert.deepEqual(rows.cortex.find(x=>x[0].includes("left")&&x[0].includes("толщина")),["insula · left · толщина, мм",1,2,1,100]);
+ assert.deepEqual(rows.aseg[0],["hippo",5,6,1,20]);
+ assert.deepEqual(rows.features[0],["CT · mm",2,3,1,50]);
+ await selectServerReport("b");assert.equal($("metrics").hidden,false);
+ await selectServerReport("a");assert.equal($("detail").hidden,true);
+ assert.deepEqual(state.reports.map(reportAction),["show","show","show"]);
+ await selectServerReport("a");await selectServerReport("c");
+ assert.deepEqual(state.reports.map(reportAction),["show","show","hide"]);
+ await selectServerReport("c");await selectServerReport("a");
+ let resolve;delayed=new Promise(r=>resolve=r);
+ const pending=selectServerReport("b");await selectServerReport("a");resolve();await pending;
+ assert.equal(currentReport,null);assert.equal(comparisonReport,null);
+})();
+`);
+test(assert).catch(e=>{console.error(e);process.exitCode=1;});
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
 
