@@ -590,7 +590,7 @@ class Store:
                 except (OSError,ValueError): pass
             return {"active":self.active,"interrupted":self.interrupted,"sources":self.sources.list(),
                     "jobs":sorted(jobs,key=lambda r:r.get("created_utc",""),reverse=True),
-                    "reports":sorted(reports,key=lambda r:r.get("finished_utc",""),reverse=True)}
+                    "reports":sorted(reports,key=lambda r:r.get("finished_utc") or "",reverse=True)}
 
     def report(self,id):
         from cloud_worker import compare
