@@ -51,6 +51,33 @@ class ClinicalEXP2Tests(unittest.TestCase):
         for flag in ("--pv","--brainmask","--etiv","--surf-wm-vol","--surf-ctx-vol","--euler","--supratent"):
             self.assertIn(flag,args)
 
+    def test_segstats_atomic_and_no_overwrite(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for name in adapter.REQUIRED:
+                p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(b"fixture")
+            temporary=root/"stats/aseg.pacni-tmp.stats"
+            target=root/"stats/aseg.stats"
+            def fail(args,**kw):
+                temporary.write_bytes(b"partial")
+                raise subprocess.CalledProcessError(1,args)
+            with mock.patch.object(adapter.subprocess,"run",side_effect=fail):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    adapter.complete_aseg_stats(root,root,"pacni_test")
+            self.assertFalse(target.exists());self.assertFalse(temporary.exists())
+            def success(args,**kw):
+                self.assertEqual(args[4],"stats/aseg.pacni-tmp.stats")
+                self.assertEqual(kw["cwd"],str(root))
+                temporary.write_bytes(b"measured stats")
+            with mock.patch.object(adapter.subprocess,"run",side_effect=success) as run:
+                adapter.complete_aseg_stats(root,root,"pacni_test")
+                with self.assertRaises(RuntimeError):
+                    adapter.complete_aseg_stats(root,root,"pacni_test")
+                run.assert_called_once()
+            self.assertEqual(target.read_bytes(),b"measured stats")
+            self.assertFalse(temporary.exists())
+
     def test_exp2_dispatch_no_fs82_and_control_unchanged(self):
         image="sha256:10b6468cbd9f"+"a"*52
         with mock.patch.object(worker.models,"runtime_id",side_effect=AssertionError("FS82 forbidden")), \
