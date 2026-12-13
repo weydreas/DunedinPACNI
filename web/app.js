@@ -76,6 +76,11 @@ function enabled(){
   $("series").disabled=scanning||uploading||catalogBusy;
   for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
   $("save").disabled=scanning||uploading||catalogBusy||exporting||!currentReport||!folder||studyId!==currentReport.study_id;
+  const legacy=state.legacy_fs82_enabled===true;
+  for(const opt of document.querySelectorAll("#method option[data-fs82]")){opt.disabled=!legacy;opt.hidden=!legacy;}
+  if(!legacy&&["supersynth","clinical"].includes($("method").value)){
+    $("method").value=$("method").value==="clinical"?"clinical_fs74":"supersynth_isolated";$("consent").checked=false;
+  }
   const methods=[$("method").value,$("batchMethod2").value,$("batchMethod3").value].filter(Boolean);
   const batchable=["native","synthsr","supersynth_isolated"];
   const queued=state.jobs.some(j=>j.state==="queued");
@@ -127,7 +132,12 @@ function enabled(){
   $("queueResume").hidden=!queued||!!state.active||!!state.interrupted;
   $("queueResume").disabled=planLocked&&(!queued||!!state.active||!!state.interrupted||uploading||catalogBusy||scanning);
   $("run").disabled=Boolean(!batchOK||queued||($("flairRefine").checked&&(!paired||(!sourceFor(paired)&&!paired.handles?.length)))||scanning||catalogBusy||!chosen?.selectable||state.active||state.interrupted||uploading||(!stored&&!chosen?.handles?.length)||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
-  for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||queued||state.interrupted||uploading||scanning||catalogBusy);
+  for(const b of document.querySelectorAll("[data-model]")){
+    const action=b.dataset?.model;
+    if(action==="install-runtime")b.hidden=!legacy;
+    if(action==="delete-fs82-image")b.hidden=legacy;
+    b.disabled=Boolean(state.active||queued||state.interrupted||uploading||scanning||catalogBusy||(action==="install-runtime"&&!legacy)||(action==="delete-fs82-image"&&legacy));
+  }
   const j=state.jobs.find(x=>x.id===$("jobs").value);
   $("discard").disabled=!j||j.state==="running"||uploading||catalogBusy||exporting;
   $("remove").disabled=!currentReport||state.active===currentReport.id||catalogBusy||exporting;
@@ -1020,8 +1030,10 @@ async function remove(id){if(catalogBusy||exporting)return;if(prompt("Удали
 $("remove").addEventListener("click",safe(async()=>{if(currentReport?.serverCopy)await remove(currentReport.id);}));
 $("discard").addEventListener("click",safe(async()=>{if(selectedJob)await remove(selectedJob);}));
 for(const b of document.querySelectorAll("[data-model]"))b.addEventListener("click",safe(async()=>{
+  if(b.disabled||b.hidden)return;
   const action=b.dataset.model;
-  if(action.startsWith("delete-")){if(prompt("Удалить только выбранные веса/образ? Введите DELETE")!=="DELETE")return;}
+  if(action==="delete-fs82-image"){if(prompt("Удалить только полный образ FreeSurfer 8.2 после проверок? Отчёты, МРТ, FS7.4.1 и веса сохраняются. Введите DELETE FS82")!=="DELETE FS82")return;}
+  else if(action.startsWith("delete-")){if(prompt("Удалить только выбранные веса/образ? Введите DELETE")!=="DELETE")return;}
   else if(action!=="status"&&!confirm("Запустить "+action+" на VDS? Убедитесь в наличии диска и RAM."))return;
   const j=await api("/api/model",{action,confirm:true});selectedJob=j.id;await refresh();
 }));
