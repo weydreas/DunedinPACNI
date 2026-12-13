@@ -263,7 +263,7 @@ def download_model(root=ROOT):
             raise RuntimeErrorLocal("Local SynthSR weights changed; preserve for review")
         print("MODEL_STAGE download", flush=True)
         fetch_archive(part)
-        print("MODEL_STAGE verify", flush=True)
+        print("MODEL_STAGE weights-verify", flush=True)
         fd, name = tempfile.mkstemp(prefix=".download-", suffix=".tmp", dir=p.parent)
         os.close(fd)
         tmp = Path(name)
@@ -307,7 +307,7 @@ def prepare_image(root=ROOT, tag=None):
         image = local_image(tag)
         if image is None:
             raise RuntimeErrorLocal("SynthSR image not found after build")
-    print("MODEL_STAGE verify", flush=True)
+    print("MODEL_STAGE runtime-verify", flush=True)
     verify_runtime(image)
     return image
 
@@ -342,7 +342,7 @@ def prepare(root=ROOT, tag=None):
         verify_runtime(image)
     if cache_state(root) != "VERIFIED":
         raise RuntimeErrorLocal("SynthSR weight verification failed")
-    print("MODEL_STAGE verify", flush=True)
+    print("MODEL_STAGE runtime-verify", flush=True)
     print("Using verified local SynthSR weights; inference is offline.", flush=True)
     return image, model_path(root).resolve()
 

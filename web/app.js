@@ -913,13 +913,13 @@ function modelTaskView(output,job){
   const action=job.action;
   const parsed=modelProgress(output,job);
   if(parsed){const bar=parsed.bars[parsed.bars.length-1];return {stage:parsed.stage,value:bar?.value,max:bar?.max,detail:parsed.detail};}
-  const phases=[...output.matchAll(/MODEL_STAGE (download|build|verify)/g)];
+  const phases=[...output.matchAll(/MODEL_STAGE (download|build|weights-verify|runtime-verify)/g)];
   const last=phases.at(-1)?.[1];
   if(["prepare-synthsr","install-synthsr-image","download-synthsr-weights"].includes(action)){
-    const plan=action==="prepare-synthsr"?["download","build","verify"]:action==="install-synthsr-image"?["build","verify"]:["download","verify"];
+    const plan=action==="prepare-synthsr"?["download","weights-verify","build","runtime-verify"]:action==="install-synthsr-image"?["build","runtime-verify"]:["download","weights-verify"];
     const inferred=last||(/Building SynthSR|^#\d+ |Collecting tensorflow/m.test(output)?"build":/Downloading SynthSR archive/.test(output)?"download":null);
     const index=plan.indexOf(inferred);
-    if(index>=0)return {stage:"Этап "+(index+1)+" из "+plan.length+" · "+({download:"Загрузка весов",build:"Сборка Docker-образа",verify:"Проверка целостности"}[inferred]),detail:"Шкала по этапам, не по времени.",value:index,max:plan.length};
+    if(index>=0)return {stage:"Этап "+(index+1)+" из "+plan.length+" · "+({download:"Загрузка весов",build:"Сборка Docker-образа","weights-verify":"Проверка SHA-256 весов","runtime-verify":"Проверка runtime"}[inferred]),detail:"Шкала по этапам, не по времени.",value:index,max:plan.length};
     return {stage:"Подготовка SynthSR"};
   }
   return {stage:action==="status"?"Проверка компонентов":action.startsWith("delete-")?"Проверка и удаление выбранного компонента":"Подготовка окружения"};

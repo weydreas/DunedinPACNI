@@ -51,7 +51,7 @@ assert.equal(parse("",{kind:"model",action:"status"}),null);
 assert.equal(parse("",{kind:"mri",action:"install-runtime"}),null);
 const view=new Function(code.slice(start,end)+"\nreturn modelTaskView;")();
 assert.match(view("MODEL_STAGE build\n"+"#1 ".repeat(10000),job("install-synthsr-image")).stage,/Этап 1 из 2/);
-assert.match(view("MODEL_STAGE verify",job("download-synthsr-weights")).stage,/Этап 2 из 2/);
+assert.match(view("MODEL_STAGE weights-verify",job("download-synthsr-weights")).stage,/Этап 2 из 2/);
 assert.match(view("unbounded terminal output",job("prepare-synthsr","failed")).stage,/Ошибка/);
 assert.equal(view("anything",job("prepare-synthsr","command_exited")).value,1);
 const a=code.indexOf("function parseModelInventory("),b=code.indexOf("function renderBatchStatus(");
@@ -59,6 +59,20 @@ const inv=new Function(code.slice(a,b)+"\nreturn {parseModelInventory,modelSize}
 assert.equal(inv.parseModelInventory("old unstructured log"),null);
 assert.equal(inv.parseModelInventory('MODEL_INVENTORY {"version":1,"rows":{"fs82_image":{"state":"missing"}}}').rows.fs82_image.state,"missing");
 assert.match(inv.modelSize(1070000000),/1,07 ГБ/);
+assert.match(view("MODEL_STAGE weights-verify",job("prepare-synthsr")).stage,/Этап 2 из 4/);
+assert.match(view("MODEL_STAGE weights-verify\nMODEL_STAGE build",job("prepare-synthsr")).stage,/Этап 3 из 4/);
+const elements=new Map(), get=id=>{if(!elements.has(id))elements.set(id,{dataset:{},textContent:""});return elements.get(id);};
+const render=new Function("$",code.slice(a,b)+"\nreturn renderModelInventory;")(get);
+const snapshot={version:1,free_bytes:59000000000,rows:{super_weights:{state:"present",bytes:1070000000},fs82_image:{state:"missing",bytes:null},synth_image:{state:"missing",bytes:null}}};
+render(snapshot,null,null);
+assert.equal(get("model-super_weights").dataset.state,"present");
+assert.match(get("model-super_weights").textContent,/Загружено · 1,07 ГБ/);
+assert.match(get("model-fs82_image").textContent,/Не установлено/);
+render(snapshot,{action:"install-synthsr-image"},null);
+assert.equal(get("model-synth_image").dataset.state,"busy");
+assert.match(get("modelOutput").textContent,/Вычисления на VDS/);
+render(null,null,null);
+assert.equal(get("model-super_weights").dataset.state,"unknown");
 """
         subprocess.run(["node", "-e", js, str(source)], check=True)
 
