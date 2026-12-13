@@ -24,6 +24,50 @@ class CloudTests(unittest.TestCase):
         with mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
             return self.store.create(self.request)
 
+    def test_isolated_super_dispatch_never_uses_fs82(self):
+        image=worker.models.ISOLATED_SUPER_ID
+        with mock.patch.object(worker.models.sr,"local_image",return_value=image), \
+             mock.patch.object(worker.models,"runtime_id",side_effect=AssertionError("FS82 forbidden")), \
+             mock.patch.object(worker.models,"probe_runtime",side_effect=AssertionError("FS82 forbidden")):
+            selected,args,entry=worker.super_invocation("supersynth_isolated","/source.nii.gz","8")
+            self.assertEqual(selected,image)
+            self.assertIsNone(entry)
+            self.assertEqual(args,["--i","/source.nii.gz","--o","/output","--mode","invivo","--threads","8","--device","cpu","--model_file","/pacni-model.pth","--test_time_flipping"])
+        for bad in (None,"sha256:"+"a"*64):
+            with mock.patch.object(worker.models.sr,"local_image",return_value=bad), \
+                 mock.patch.object(worker.models,"runtime_id",side_effect=AssertionError("fallback forbidden")):
+                with self.assertRaises(RuntimeError):
+                    worker.super_invocation("supersynth_isolated","/source.nii.gz","8")
+        with mock.patch.object(worker.models,"runtime_id",return_value="control"), \
+             mock.patch.object(worker.models,"probe_runtime",return_value=(True,True)):
+            selected,args,entry=worker.super_invocation("supersynth","/source.nii.gz","8")
+            self.assertEqual((selected,entry),("control","bash"))
+            self.assertIn("--test_time_flipping",args[1])
+
+    def test_isolated_synthetic_retention_and_progress(self):
+        import gzip
+        import cloud_progress
+        self.request.update(method="supersynth_isolated",retain_reconstruction=True)
+        j=self.create();id=j["id"];folder=self.store.job(id)
+        self.store.upload(id,1,4,io.BytesIO(b"data"))
+        with mock.patch.object(self.store,"launch"): meta=self.store.start(id)
+        cloud_progress.mark(folder,j["method"],"synthesis")
+        self.assertEqual(cloud_progress.snapshot(folder,meta)["stage"],"synthesis")
+        data=gzip.compress(b"synthetic fixture")
+        def complete(*args,**kwargs):
+            (folder/"generated").mkdir()
+            (folder/"generated"/"T1.nii.gz").write_bytes(data)
+            server.write(folder/"report.json",{"id":id,"status":"complete","method":j["method"],
+                "study_id":j["study_id"],"exam_date":j["exam_date"],"finished_utc":server.now()})
+            return mock.Mock(returncode=0)
+        with mock.patch.object(server.subprocess,"run",side_effect=complete),mock.patch.object(server,"no_active_job_container"):
+            self.store.worker(folder,meta)
+        summary=next(r for r in self.store.list()["reports"] if r["id"]==id)
+        self.assertEqual(summary["reconstruction"]["filename"],"supersynth_isolated-"+id+".nii.gz")
+        f,descriptor=self.store.open_reconstruction(id)
+        with f:self.assertEqual(f.read(),data)
+        self.assertEqual(descriptor,summary["reconstruction"])
+
     def test_validate_reject_path_and_oversize(self):
         for changes in ({"study_id":"../"},{"method":"shell"},{"bytes":server.MAX_UPLOAD+1},
                         {"confirm":False},{"exam_date":"2020-02-31"},{"contrast":"T2"}):
