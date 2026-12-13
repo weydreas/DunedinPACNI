@@ -415,6 +415,66 @@ assert.equal(view({...job,kind:"model"}),null);
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
 
 
+    def test_single_vds_progress_and_upload_handoff(self):
+        html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
+        self.assertEqual(html.count('class="processing-progress"'),1)
+        self.assertNotIn('id="processing"',html)
+        self.assertIn('id="pipelineProgress"',html[html.index('<section id="tasks">'):])
+        js = r"""
+const assert=require("node:assert/strict"),fs=require("node:fs");
+const code=fs.readFileSync(process.argv[1],"utf8");
+assert.ok(!code.includes("renderProcessingProgress")&&!code.includes("processingJob"));
+const panelStart=code.indexOf("const pipelineLabels=");
+const panelEnd=code.indexOf('$("jobs").addEventListener("change"',panelStart);
+const launchStart=code.indexOf('$("run").addEventListener("click"');
+const launchEnd=code.indexOf("function table(",launchStart);
+assert.ok(panelStart>=0&&panelEnd>panelStart&&launchStart>=0&&launchEnd>launchStart);
+const test=new Function("assert",String.raw`
+const els=new Map();
+function node(tag,text){return {tag,textContent:text,children:[],append(x){this.children.push(x);},setAttribute(){}};}
+function $(id){if(!els.has(id))els.set(id,node(id));return els.get(id);}
+const clear=id=>$(id).children=[];
+const stages=["prepare","input","synthesis","morphometry","qc","score","publish"];
+let selectedJob="",state={jobs:[]},calls=[],uploading=false,studyId="study",catalogSaved=false,stored=null,handler;
+const file={size:12,lastModified:1};
+const choices=[{selectable:true,format:"nifti",extension:".nii.gz",handles:[{getFile:async()=>file}],snapshots:[file]}];
+$("series").value="0";$("method").value="supersynth_isolated";$("contrast").value="T1";$("exam").value="2020-01-01";$("retain").checked=true;
+$("run").addEventListener=(event,fn)=>handler=fn;
+const sourceFor=()=>stored,confirm=()=>true,safe=x=>x,enabled=()=>{};
+const uploadFile=async()=>{calls.push("upload");assert.equal($("upload").hidden,false);};
+const api=async(path,body)=>{
+ calls.push(path);
+ if(path==="/api/job")return {id:"new"};
+ if(path==="/api/start/new"){state.jobs=[{id:"new",state:"running",method:"supersynth_isolated",pipeline_progress:{stages,stage:"synthesis"}}];return {};}
+ if(path==="/api/output/new")return {output:"running"};
+ throw Error(path);
+};
+const renderModelProgress=()=>false,progressBars=()=>{};
+async function refresh(){await jobOutput();}
+`+code.slice(panelStart,panelEnd)+code.slice(launchStart,launchEnd)+String.raw`
+return (async()=>{
+ await handler();
+ assert.equal($("upload").hidden,true);
+ assert.match($("uploadText").textContent,/Передача завершена/);
+ assert.equal(selectedJob,"new");
+ assert.equal($("pipelineProgress").hidden,false);
+ assert.match($("pipelineProgress").children[0].textContent,/Этап 3 из 7/);
+ assert.equal(els.has("processing"),false);
+ assert.ok(calls.includes("upload"));
+ studyId=null;await jobOutput();assert.equal($("pipelineProgress").hidden,false);
+ state.jobs[0].state="complete";await jobOutput();assert.equal($("pipelineProgress").children[0].textContent,"Обработка завершена");
+ selectedJob="";await jobOutput();assert.equal($("pipelineProgress").hidden,true);
+ calls=[];stored={extension:".nii.gz",count:1,bytes:12};studyId="study";
+ await handler();assert.equal($("upload").hidden,true);
+ assert.match($("uploadText").textContent,/без повторной загрузки/);
+ assert.ok(!calls.includes("upload"));assert.equal($("pipelineProgress").hidden,false);
+})();
+`);
+test(assert).catch(error=>{console.error(error);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
+
+
 class CatalogServerTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
