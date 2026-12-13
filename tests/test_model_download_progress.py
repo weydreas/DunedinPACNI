@@ -49,6 +49,16 @@ assert.match(parse("",job("download-super","command_exited")).stage,/прове�
 assert.match(parse("",job("download-super","failed")).stage,/Ошибка/);
 assert.equal(parse("",{kind:"model",action:"status"}),null);
 assert.equal(parse("",{kind:"mri",action:"install-runtime"}),null);
+const view=new Function(code.slice(start,end)+"\nreturn modelTaskView;")();
+assert.match(view("MODEL_STAGE build\n"+"#1 ".repeat(10000),job("install-synthsr-image")).stage,/Этап 1 из 2/);
+assert.match(view("MODEL_STAGE verify",job("download-synthsr-weights")).stage,/Этап 2 из 2/);
+assert.match(view("unbounded terminal output",job("prepare-synthsr","failed")).stage,/Ошибка/);
+assert.equal(view("anything",job("prepare-synthsr","command_exited")).value,1);
+const a=code.indexOf("function parseModelInventory("),b=code.indexOf("function renderBatchStatus(");
+const inv=new Function(code.slice(a,b)+"\nreturn {parseModelInventory,modelSize};")();
+assert.equal(inv.parseModelInventory("old unstructured log"),null);
+assert.equal(inv.parseModelInventory('MODEL_INVENTORY {"version":1,"rows":{"fs82_image":{"state":"missing"}}}').rows.fs82_image.state,"missing");
+assert.match(inv.modelSize(1070000000),/1,07 ГБ/);
 """
         subprocess.run(["node", "-e", js, str(source)], check=True)
 

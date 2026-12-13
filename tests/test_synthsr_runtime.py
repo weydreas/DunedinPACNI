@@ -41,6 +41,15 @@ class RuntimeTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, code)
         return fake_run
 
+    def test_image_only_never_downloads_or_adopts_weights(self):
+        with mock.patch.object(rt,"engine",return_value="RUNNING"), mock.patch.object(rt,"local_image",side_effect=[None,IMAGE]), mock.patch.object(rt,"verify_runtime") as verify, mock.patch.object(rt,"download_model") as download, mock.patch.object(rt,"adopt") as adopt, mock.patch.object(rt.subprocess,"run") as run:
+            self.assertEqual(rt.prepare_image(self.root),IMAGE)
+            self.assertIn("INCLUDE_MODEL=0",run.call_args.args[0])
+            verify.assert_called_once_with(IMAGE)
+            download.assert_not_called()
+            adopt.assert_not_called()
+        self.assertFalse(self.path.exists())
+
     def test_existing_cache_and_image_never_build_or_download(self):
         self.store()
         with mock.patch.object(rt, "engine", return_value="RUNNING (Linux 29.7.2)"), \

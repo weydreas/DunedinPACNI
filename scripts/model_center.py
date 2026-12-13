@@ -345,6 +345,66 @@ def remove_fs82_image(root=ROOT):
     print("FS82_REMOVED; replacement smoke passed. Reports, MRI and caches untouched.")
 
 
+def cloud_snapshot(root=ROOT):
+    """Read-only inventory; Docker logical image sizes and actual host file bytes."""
+    engine = sr.engine()
+    rows = {}
+    def image_row(key, ref, expected=None):
+        rows[key] = {"state":"unknown","bytes":None}
+        if not engine.startswith("RUNNING"):
+            return
+        try:
+            image = sr.local_image(ref)
+            if not image:
+                rows[key]["state"] = "missing"
+                return
+            info = inspect_image(image)
+            size = info.get("Size")
+            rows[key] = {"state":"present" if expected is None or expected==image else "unverified",
+                         "bytes":size if type(size) is int and size>0 else None}
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+            pass
+    def weight_row(key, path, status, partial=None):
+        try:
+            p = safe_path(path, root)
+            size = p.stat().st_size if p.is_file() else None
+            if partial is not None:
+                part = safe_path(partial, root)
+                if part.is_file():
+                    size = (size or 0)+part.stat().st_size
+                    if status=="missing": status="partial"
+            rows[key] = {"state":status,"bytes":size}
+        except (OSError,ValueError,RuntimeError):
+            rows[key] = {"state":"unknown","bytes":None}
+    image_row("super_image", ISOLATED_SUPER_TAG, ISOLATED_SUPER_ID)
+    image_row("fs82_image", FS82)
+    image_row("fs74_image", os.environ.get("PACNI_FS_IMAGE","freesurfer/freesurfer:7.4.1"))
+    image_row("synth_image", sr.image_name())
+    image_row("r_image", os.environ.get("PACNI_R_IMAGE","dunedinpacni-r:local"))
+    w, _, part = cache_paths(root)
+    super_status, digest = super_state(root)
+    weight_row("super_weights", w, "present" if digest else "missing" if super_status=="MISSING" else "partial" if super_status=="PARTIAL DOWNLOAD" else "unverified", part)
+    p = sr.model_path(root)
+    ss = sr.cache_state(root)
+    weight_row("synth_weights", p, "present" if ss=="VERIFIED" else "missing" if ss=="MISSING" else "unverified", p.parent/"models.zip.part")
+    return {"version":1,"engine":engine,"free_bytes":shutil.disk_usage(root).free,
+            "rows":rows,"synth_default":sr.image_name()==sr.DEFAULT_IMAGE}
+
+
+def print_cloud_snapshot():
+    print("MODEL_INVENTORY "+json.dumps(cloud_snapshot(),ensure_ascii=False),flush=True)
+
+
+def restore_fs82_image():
+    """Restore only the historical image; does not enable retired calculation methods."""
+    if not runtime_id():
+        result = sr.capture(["docker","info","--format","{{.DockerRootDir}}"])
+        path = Path(result.stdout.strip())
+        if result.returncode or not path.is_absolute() or shutil.disk_usage(path).free < 50*1024**3:
+            raise RuntimeError("Need at least 50 GiB free on Docker storage to restore FS8.2")
+    install_runtime()
+
+
 def menu():
     while True:
         print_status()

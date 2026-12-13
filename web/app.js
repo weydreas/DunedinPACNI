@@ -3,6 +3,7 @@ const $=id=>document.getElementById(id);
 let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
 let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",renderedSources="",pendingFolder=null;
 let comparisonReport=null,reportRequest=0;
+let modelInventory=null;
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
 const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",supersynth_isolated:"SuperSynth Standalone · EXP1",clinical:"Recon-all-clinical · FS 8.2",clinical_fs74:"Recon-all-clinical · FS 7.4.1 · EXP2"};
@@ -134,9 +135,12 @@ function enabled(){
   $("run").disabled=Boolean(!batchOK||queued||($("flairRefine").checked&&(!paired||(!sourceFor(paired)&&!paired.handles?.length)))||scanning||catalogBusy||!chosen?.selectable||state.active||state.interrupted||uploading||(!stored&&!chosen?.handles?.length)||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
   for(const b of document.querySelectorAll("[data-model]")){
     const action=b.dataset?.model;
-    if(action==="install-runtime")b.hidden=!legacy;
-    if(action==="delete-fs82-image")b.hidden=legacy;
-    b.disabled=Boolean(state.active||queued||state.interrupted||uploading||scanning||catalogBusy||(action==="install-runtime"&&!legacy)||(action==="delete-fs82-image"&&legacy));
+    const component=b.dataset?.component;
+    const item=component&&typeof modelInventory!=="undefined"?modelInventory?.rows?.[component]:null;
+    const available=item?.state==="present",partial=item?.state==="partial",invalid=item?.state==="unverified";
+    const show=b.dataset?.when==="present"?(available||invalid||partial&&component==="super_weights"):b.dataset?.when==="missing"?(!available&&!invalid):true;
+    b.hidden=!show||(action==="delete-fs82-image"&&legacy);
+    b.disabled=Boolean(state.active||queued||state.interrupted||uploading||scanning||catalogBusy||!show||(component&&(!item||item.state==="unknown"))||(action==="delete-fs82-image"&&legacy)||(action==="delete-synthsr-image"&&modelInventory?.synth_default===false));
   }
   const j=state.jobs.find(x=>x.id===$("jobs").value);
   $("discard").disabled=!j||j.state==="running"||uploading||catalogBusy||exporting;
@@ -800,9 +804,40 @@ async function refresh(){
   $("jobs").value=state.jobs.some(x=>x.id===old)?old:(state.active||state.jobs[0]?.id||"");selectedJob=$("jobs").value;
   $("active").textContent=state.interrupted?"Есть прерванная задача. Проверьте контейнеры, затем удалите её.":state.active?"Активная задача: "+state.active:"Нет активной задачи";
   renderBatchStatus();enabled();await jobOutput();
-  const model=state.jobs.find(x=>x.kind==="model"&&x.action==="status"&&x.state!=="running");
-  if(model&&model.id!==modelOutputId){$("modelOutput").textContent=(await api("/api/output/"+model.id)).output;modelOutputId=model.id;}
-  if(!model){$("modelOutput").textContent="Нажмите «Проверить модели».";modelOutputId="";}
+  const model=state.jobs.find(x=>x.kind==="model"&&x.state!=="running");
+  if(model&&model.id!==modelOutputId){
+    const id=model.id,output=(await api("/api/output/"+id)).output;
+    if(state.jobs.find(x=>x.kind==="model"&&x.state!=="running")?.id===id){
+      modelInventory=model.state==="command_exited"?parseModelInventory(output):null;modelOutputId=id;
+    }
+  }
+  if(!model){modelInventory=null;modelOutputId="";}
+  renderModelInventory(modelInventory,state.jobs.find(x=>x.kind==="model"&&x.state==="running"),model);
+  enabled();
+}
+function parseModelInventory(output){
+  const line=output.split(/\r?\n/).findLast(x=>x.startsWith("MODEL_INVENTORY "));
+  if(!line)return null;
+  try{
+    const data=JSON.parse(line.slice("MODEL_INVENTORY ".length));
+    if(data.version!==1||!data.rows||typeof data.rows!=="object")return null;
+    return data;
+  }catch(_){return null;}
+}
+function modelSize(bytes){
+  if(!Number.isFinite(bytes)||bytes<=0)return "";
+  return bytes>=1e9?(bytes/1e9).toLocaleString("ru-RU",{maximumFractionDigits:2})+" ГБ":(bytes/1e6).toLocaleString("ru-RU",{maximumFractionDigits:1})+" МБ";
+}
+function renderModelInventory(inventory,running,latest){
+  const labels={present:"Загружено",missing:"Не установлено",partial:"Частично загружено",unverified:"Не проверено",unknown:"Нет данных"};
+  const targets={"download-super":"super_weights","delete-super":"super_weights","install-synthsr-image":"synth_image","delete-synthsr-image":"synth_image","download-synthsr-weights":"synth_weights","delete-synthsr":"synth_weights","restore-fs82-image":"fs82_image","install-runtime":"fs82_image","delete-fs82-image":"fs82_image"};
+  for(const key of ["super_image","super_weights","synth_image","synth_weights","fs74_image","fs82_image","r_image"]){
+    const pill=$("model-"+key),item=inventory?.rows?.[key],active=running&&(targets[running.action]===key||(running.action==="prepare-synthsr"&&key.startsWith("synth_")));
+    const status=active?"busy":item?.state||"unknown";
+    pill.dataset.state=status;
+    pill.textContent=active?"Выполняется":(labels[status]||labels.unknown)+(modelSize(item?.bytes)?" · "+modelSize(item.bytes):"");
+  }
+  $("modelOutput").textContent=running?"Выполняется операция. Прогресс — в разделе «Вычисления на VDS».":inventory?("Свободно на диске проекта: "+(modelSize(inventory.free_bytes)||"нет данных")+" · проверено "+(latest?.finished_utc?new Date(latest.finished_utc).toLocaleString("ru-RU"):"")):"Нет актуальной проверки. Нажмите «Проверить модели».";
 }
 function renderBatchStatus(){
   const panel=$("batchStatus");clear("batchStatus");
@@ -826,11 +861,11 @@ $("queueResume").addEventListener("click",safe(async()=>{
   const data=await api("/api/queue-resume",{confirm:true});if(data.job)selectedJob=data.job.id;await refresh();
 }));
 function modelProgress(output,job){
-  if(!job||job.kind!=="model"||!["install-runtime","download-super"].includes(job.action))return null;
+  if(!job||job.kind!=="model"||!["install-runtime","restore-fs82-image","download-super"].includes(job.action))return null;
   const lines=output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").split(/[\r\n]+/);
   const running=job.state==="running", exited=job.state==="command_exited", bars=[];
   let stage="Ожидание запуска",detail="";
-  if(job.action==="install-runtime"){
+  if(["install-runtime","restore-fs82-image"].includes(job.action)){
     const layers=new Map();
     for(const line of lines){
       const m=line.match(/^\s*([0-9a-f]{12,64}):\s*(Pulling fs layer|Waiting|Downloading|Download complete|Extracting|Pull complete|Already exists|Verifying Checksum)\b/i);
@@ -870,16 +905,34 @@ function modelProgress(output,job){
   if(!running)for(let i=bars.length-1;i>=0;i--)if(bars[i].value===undefined)bars.splice(i,1);
   return {bars,stage,detail};
 }
+function modelTaskView(output,job){
+  if(!job||job.kind!=="model")return null;
+  if(job.state==="failed")return {stage:"Ошибка операции. Откройте диагностику."};
+  if(job.state!=="running"&&job.state!=="command_exited")return {stage:"Операция остановлена"};
+  if(job.state==="command_exited")return {stage:"Операция завершена. Проверьте статус компонентов.",value:1,max:1};
+  const action=job.action;
+  const parsed=modelProgress(output,job);
+  if(parsed){const bar=parsed.bars[parsed.bars.length-1];return {stage:parsed.stage,value:bar?.value,max:bar?.max,detail:parsed.detail};}
+  const phases=[...output.matchAll(/MODEL_STAGE (download|build|verify)/g)];
+  const last=phases.at(-1)?.[1];
+  if(["prepare-synthsr","install-synthsr-image","download-synthsr-weights"].includes(action)){
+    const plan=action==="prepare-synthsr"?["download","build","verify"]:action==="install-synthsr-image"?["build","verify"]:["download","verify"];
+    const inferred=last||(/Building SynthSR|^#\d+ |Collecting tensorflow/m.test(output)?"build":/Downloading SynthSR archive/.test(output)?"download":null);
+    const index=plan.indexOf(inferred);
+    if(index>=0)return {stage:"Этап "+(index+1)+" из "+plan.length+" · "+({download:"Загрузка весов",build:"Сборка Docker-образа",verify:"Проверка целостности"}[inferred]),detail:"Шкала по этапам, не по времени.",value:index,max:plan.length};
+    return {stage:"Подготовка SynthSR"};
+  }
+  return {stage:action==="status"?"Проверка компонентов":action.startsWith("delete-")?"Проверка и удаление выбранного компонента":"Подготовка окружения"};
+}
 function renderModelProgress(output,job){
-  const progress=modelProgress(output,job);
+  const progress=modelTaskView(output,job);
   if(!progress)return false;
   clear("bars");
-  for(const bar of progress.bars){
-    const wrap=node("div"),p=node("progress");
-    const label=node("label",bar.label);
-    p.setAttribute("aria-label",bar.label);
-    if(bar.value!==undefined){p.max=bar.max;p.value=bar.value;}
-    wrap.append(label,p);$("bars").append(wrap);
+  if(job.state==="running"||progress.value!==undefined){
+    const p=node("progress");
+    p.setAttribute("aria-label",progress.stage);
+    if(progress.value!==undefined){p.max=progress.max;p.value=progress.value;}
+    $("bars").append(p);
   }
   if(progress.detail){const p=node("p",progress.detail);p.className="muted";$("bars").append(p);}
   $("stage").textContent=progress.stage;
@@ -1032,10 +1085,11 @@ $("discard").addEventListener("click",safe(async()=>{if(selectedJob)await remove
 for(const b of document.querySelectorAll("[data-model]"))b.addEventListener("click",safe(async()=>{
   if(b.disabled||b.hidden)return;
   const action=b.dataset.model;
-  if(action==="delete-fs82-image"){if(prompt("Удалить только полный образ FreeSurfer 8.2 после проверок? Отчёты, МРТ, FS7.4.1 и веса сохраняются. Введите DELETE FS82")!=="DELETE FS82")return;}
+  if(action==="restore-fs82-image"){if(prompt("Восстановить исторический образ FreeSurfer 8.2 (~41,2 ГБ)? Старые методы останутся отключены. Введите RESTORE FS82")!=="RESTORE FS82")return;}
+  else if(action==="delete-fs82-image"){if(prompt("Удалить только полный образ FreeSurfer 8.2 после проверок? Отчёты, МРТ, FS7.4.1 и веса сохраняются. Введите DELETE FS82")!=="DELETE FS82")return;}
   else if(action.startsWith("delete-")){if(prompt("Удалить только выбранные веса/образ? Введите DELETE")!=="DELETE")return;}
   else if(action!=="status"&&!confirm("Запустить "+action+" на VDS? Убедитесь в наличии диска и RAM."))return;
-  const j=await api("/api/model",{action,confirm:action==="delete-fs82-image"?"DELETE FS82":true});selectedJob=j.id;await refresh();
+  const j=await api("/api/model",{action,confirm:action==="delete-fs82-image"?"DELETE FS82":action==="restore-fs82-image"?"RESTORE FS82":true});selectedJob=j.id;await refresh();
 }));
 // Shared information control: pointer hover, keyboard focus, tap/click, Escape.
 function bindInfoWidgets(doc){

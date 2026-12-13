@@ -43,6 +43,19 @@ class CloudTests(unittest.TestCase):
             job=store.model({"action":"delete-fs82-image","confirm":"DELETE FS82"})
         self.assertEqual(job["action"],"delete-fs82-image")
 
+    def test_split_model_actions_and_explicit_restore(self):
+        store=server.Store(self.root,allow_legacy_fs82=False)
+        with self.assertRaisesRegex(ValueError,"unconfirmed"):
+            store.model({"action":"restore-fs82-image","confirm":True})
+        for action,confirm in (("install-synthsr-image",True),("download-synthsr-weights",True),("restore-fs82-image","RESTORE FS82")):
+            with mock.patch.object(store,"launch"):
+                job=store.model({"action":action,"confirm":confirm})
+            self.assertEqual(job["action"],action)
+            store.active=None
+        self.assertFalse(store.allow_legacy_fs82)
+        self.assertEqual(server.MODEL_ACTIONS["install-synthsr-image"][0],"sr.prepare_image()")
+        self.assertEqual(server.MODEL_ACTIONS["download-synthsr-weights"][0],"sr.download_model()")
+
     def test_isolated_super_dispatch_never_uses_fs82(self):
         image=worker.models.ISOLATED_SUPER_ID
         with mock.patch.object(worker.models.sr,"local_image",return_value=image), \
