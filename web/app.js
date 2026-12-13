@@ -40,14 +40,22 @@ async function openViewer(r){
   const close=node("button","×");close.type="button";close.className="viewer-close";close.setAttribute("aria-label","Закрыть "+id.slice(0,8));close.addEventListener("click",()=>closeViewer(id));
   header.append(select,close);$("brainNav").append(header);
   const panel=node("section");panel.className="brain-viewer";
-  panel.append(node("h2",r.original?short:(methodNames[r.method]||r.method)+" · "+short));
-  const note=node("p",(r.original?"Измеренное МРТ · конвертация формата без нейросети":"Синтетическое МРТ")+" · исследовательский просмотр, не диагностический инструмент.");note.className="muted";panel.append(note);
+  const heading=node("div");heading.className="section-heading viewer-heading";
+  const titleText=r.original?short:(methodNames[r.method]||r.method)+" · "+short;
+  const title=node("h2",titleText);
+  const badge=node("span",r.original?"Измеренное МРТ":"Синтетическое МРТ");badge.className=r.original?"measured-tag":"synthetic-tag";
+  const help=node("details");help.className="viewer-help";
+  const trigger=node("summary","i");trigger.className="info-trigger";trigger.setAttribute("aria-label","Информация о просмотре МРТ");
+  const helpPanel=node("div");helpPanel.className="info-panel";
+  helpPanel.append(node("p",r.original?"Измеренное МРТ: конвертация формата без нейросети.":"Синтетическое МРТ: реконструированное, а не измеренное изображение."),node("p","Исследовательский просмотр, не диагностический инструмент. При подтверждённой почти осевой ориентации NIfTI: аксиальная и корональная плоскости — R слева, L справа; сагиттальная — A слева, P справа. S — верх, I — низ. При неизвестной или косой ориентации используются I/J/K без анатомических меток. Без регистрации томов и диагностического QC."));
+  help.append(trigger,helpPanel);heading.append(title,badge,help);panel.append(heading);
   const body=node("div");body.append(node("p","Загрузка и проверка NIfTI…"));panel.append(body);$("viewerHost").append(panel);
   const controller=new AbortController(),v={header,panel,controller};viewerTabs.set(id,v);tab(id);
   try{
     const blob=r.original?await fetchSourceView(r.original,controller.signal):await fetchReconstruction(r,controller.signal);
     const volume=await BrainViewer.decodeGzip(blob,controller.signal);
     if(viewerTabs.get(id)!==v)return;
+    title.textContent=titleText+" ("+BrainViewer.geometryText(volume)+")";
     body.replaceChildren();BrainViewer.mount(body,volume);
   }catch(e){
     if(viewerTabs.get(id)!==v)return;
@@ -58,6 +66,7 @@ async function openViewer(r){
 for(const b of document.querySelectorAll("[data-tab]")) b.addEventListener("click",()=>tab(b.dataset.tab));
 function enabled(){
   $("pick").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy||exporting;
+  $("localizeData").disabled=$("pick").disabled;
   $("catalogSelect").disabled=scanning||uploading||catalogBusy;
   $("catalogReconnect").hidden=Boolean(folder)||!catalog||!catalogSaved;
   $("catalogReconnect").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy;
@@ -479,6 +488,7 @@ async function openFolder(expected=null,provided=null,reindex=false){
   }finally{scanning=false;syncCatalogSelection();enabled();}
 }
 $("pick").addEventListener("click",safe(()=>openFolder()));
+$("localizeData").addEventListener("click",safe(async()=>{if($("localizeData").disabled)return;$("connectionMenu").open=false;tab("local");await openFolder();}));
 async function reconnectFolder(){
   if(scanning||uploading||catalogBusy||!catalogSaved||folder||!catalog)return;
   const expected=catalog,handle=pendingFolder;
@@ -679,7 +689,7 @@ function showReport(r,server){
   $("save").disabled=!folder||studyId!==r.study_id;enabled();
 }
 async function refresh(){
-  state=await api("/api/state");csrf=state.csrf;$("connection").textContent="VDS подключён";
+  state=await api("/api/state");csrf=state.csrf;$("connection").textContent="VDS подключён";$("connectionMenu").dataset.connected="true";
   if(catalog&&!scanning&&!catalogBusy&&!uploading&&!exporting&&(renderedArtifacts!==artifactSignature(studyArtifacts(state.reports,studyId))||renderedSources!==JSON.stringify((state.sources||[]).filter(s=>s.study_id===studyId))))renderInventory();
   if(currentReport?.serverCopy&&!state.reports.some(r=>r.id===currentReport.id))hideReport();
   else if(comparisonReport&&!state.reports.some(r=>r.id===comparisonReport.id)){reportRequest++;comparisonReport=null;renderReportComparison();}
@@ -940,6 +950,6 @@ if(!window.showDirectoryPicker){$("pick").disabled=true;$("compat").textContent=
       try{await loadCatalogList();}catch(e){$("catalogListStatus").textContent="Не удалось загрузить каталоги; повторим при следующем подключении.";$("catalogListStatus").hidden=false;error(e);}
       finally{catalogBusy=false;enabled();}
     }
-  }catch(e){$("connection").textContent="Нет связи с VDS";error(e);}
+  }catch(e){$("connection").textContent="Нет связи с VDS";$("connectionMenu").dataset.connected="false";error(e);}
   setTimeout(poll,5000);
 })();
