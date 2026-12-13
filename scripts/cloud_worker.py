@@ -16,6 +16,7 @@ import freesurfer_progress as progress
 import mri_pipeline as pipeline
 import console_output as console
 import cloud_progress
+import cloud_followup as followup
 
 CODE = Path(__file__).resolve().parents[1]
 SUPER_METHODS = ("supersynth", "supersynth_isolated")
@@ -241,26 +242,29 @@ def flair_args(path):
 def run(job, meta, shared):
     method=meta["method"]
     if method not in METHODS: raise ValueError("Unknown method")
+    operation=meta.get("operation")
+    reused=operation=="flair_refine" and bool(meta.get("reconstruction_parent_id"))
+    score_only=operation=="pacni_score"
     refine=meta.get("flair_refine") is True
-    if refine and (method in CLINICAL_METHODS or meta["contrast"]!="T1" or not meta.get("flair")):
+    if refine and ((method in CLINICAL_METHODS and not reused) or meta["contrast"]!="T1" or not meta.get("flair")):
         raise ValueError("FLAIR refinement requires paired T1 and standard recon-all")
-    def stage(name): cloud_progress.mark(job,method,name)
+    def stage(name): cloud_progress.mark(job,method,name,operation)
     stage("prepare")
     license_file=shared/"license.txt"
-    if not license_file.is_file(): raise RuntimeError("Server FreeSurfer license missing")
+    if not score_only and not license_file.is_file(): raise RuntimeError("Server FreeSurfer license missing")
     if not models.sr.engine().startswith("RUNNING"): raise RuntimeError("Docker Linux engine unavailable")
     security=models.sr.capture(["docker","info","--format","{{json .SecurityOptions}}"])
     if security.returncode or "name=rootless" not in security.stdout:
         raise RuntimeError("Cloud pilot requires isolated rootless Docker")
-    fs7=models.sr.local_image(pipeline.FS_IMAGE)
-    r_image=models.sr.local_image(pipeline.R_IMAGE)
-    if (refine and not r_image) or (method!="clinical" and not fs7):
+    fs7=None if score_only else models.sr.local_image(pipeline.FS_IMAGE)
+    r_image=models.sr.local_image(pipeline.R_IMAGE) if score_only or not meta.get("defer_score") else None
+    if ((score_only or (refine and not meta.get("defer_score"))) and not r_image) or (not score_only and (method!="clinical" or reused) and not fs7):
         raise RuntimeError("Prepare local FreeSurfer 7.4.1 and PACNI R images first")
     available=int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:")))*1024
     budget=min(int(available/1024**3)-4,int(models.docker_memory_gib())-2)
-    if budget < (24 if method in SUPER_METHODS else 8):
+    if budget < (24 if method in SUPER_METHODS and not reused and not score_only else 4 if score_only else 8):
         raise RuntimeError("Insufficient currently available RAM with server reserve")
-    if shutil.disk_usage(job).free < 15*1024**3: raise RuntimeError("Need at least 15 GiB free scratch space")
+    if not score_only and shutil.disk_usage(job).free < 15*1024**3: raise RuntimeError("Need at least 15 GiB free scratch space")
     sid="pacni_"+meta["id"]
     subjects=job/"subjects";subjects.mkdir()
     folder=subjects/sid
@@ -276,6 +280,19 @@ def run(job, meta, shared):
         for m in mounts: cmd.extend(m)
         if entry: cmd.extend(["--entrypoint",entry])
         console.run_logged(cmd+[image,*args],job/"logs",label)
+    if score_only:
+        parent=json.loads((job/"parent-report.json").read_text(encoding="utf-8"))
+        if parent.get("id")!=meta["refinement_parent_id"] or parent.get("operation")!="flair_refine" or parent.get("method")!=method or parent.get("structural_qc")!="pass" or parent.get("flair_refinement",{}).get("status")!="applied":
+            raise ValueError("Invalid PACNI refinement provenance")
+        folder.mkdir()
+        followup.copy_stats(job/"score-input",folder/"stats",parent.get("score_stats"))
+        report=dict(parent)
+        for key in ("score_stats","reason","reconstruction","batch_id","batch_index","batch_total"):
+            report.pop(key,None)
+        report.update(id=meta["id"],operation="pacni_score",refinement_parent_id=parent["id"],
+                      started_utc=meta["started_utc"],finished_utc=now(),r_image_id=r_image,status="pacni_blocked",pacni=None,features=None)
+        stage("score")
+        return score_report(report,execute,mount,r_image,subjects,output,sid)
     def convert(output_dir,input_dir=None):
         image=models.sr.local_image("dunedinpacni-dicom:local")
         if not image: raise RuntimeError("Prepare local DICOM converter image first (see deployment guide)")
@@ -283,6 +300,13 @@ def run(job, meta, shared):
                 [mount(input_dir or job/"input","/dicom"),mount(output_dir,"/converted",False)],"DICOM-conversion")
     stage("input")
     path,geom=input_image(job,meta,convert)
+    parent=None
+    if reused:
+        parent=json.loads((job/"parent-report.json").read_text(encoding="utf-8"))
+        if parent.get("id")!=meta["reconstruction_parent_id"] or parent.get("reconstruction",{}).get("sha256")!=meta["reconstruction_sha256"] or sha(path)!=meta["reconstruction_sha256"]:
+            raise ValueError("Saved synthetic T1 provenance mismatch")
+        if any(not .9<=v<=1.1 for v in geom["voxel_mm"]):
+            raise ValueError("Saved synthetic T1 must have 1 mm geometry")
     flair_path=None;flair_info={"status":"not_requested"}
     if refine:
         part=meta["flair"]
@@ -316,9 +340,11 @@ def run(job, meta, shared):
     common=[mount(subjects,"/subjects",False),license_mount]
     used_image=fs7; model_hash=None; runtime_image=None
     clinical_export=None;clinical_stats=None;clinical_export_error=None
-    if method in SYNTHETIC_METHODS: stage("synthesis")
-    elif method in CLINICAL_METHODS: stage("morphometry")
-    if method=="synthsr":
+    if not reused and method in SYNTHETIC_METHODS: stage("synthesis")
+    elif not reused and method in CLINICAL_METHODS: stage("morphometry")
+    if reused:
+        runtime_image=parent.get("runtime_image_id");model_hash=parent.get("weight_sha256")
+    elif method=="synthsr":
         image=models.sr.local_image(models.sr.image_name())
         if not image or models.sr.cache_state(CODE)!="VERIFIED": raise RuntimeError("Prepare SynthSR in Model Center first")
         models.sr.verify_runtime(image);model_hash=models.sr.MODEL_SHA;runtime_image=image
@@ -359,8 +385,8 @@ def run(job, meta, shared):
                 clinical_stats={"status":"generated","tool":"mri_segstats"}
             except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
                 clinical_stats["error"]=type(error).__name__
-    if method not in CLINICAL_METHODS:
-        t1=path if method=="native" else generated/"T1.nii.gz"
+    if reused or method not in CLINICAL_METHODS:
+        t1=path if reused or method=="native" else generated/"T1.nii.gz"
         if method!="native":
             g=sr.nifti_info(t1)
             if not g or g["volumes"]!=1 or any(not .9<=v<=1.1 for v in g["voxel_mm"]): raise RuntimeError("Invalid synthetic 1 mm image")
@@ -386,21 +412,26 @@ def run(job, meta, shared):
             "flair_refinement":flair_info,"score_protocol":"flair_refined_"+("measured_t1" if method=="native" else "synthetic_t1_experimental") if flair_info["status"]=="applied" else "morphometry_only",
             "status":"pacni_blocked","structural_qc":"fail",
             "note":"Research only. PACNI is a pace score, not age in years. Synthetic/clinical inputs are not validated for longitudinal clinical use."}
-    if method in CLINICAL_METHODS:
+    if method in CLINICAL_METHODS and not reused:
         report["clinical_aseg_stats"]=clinical_stats
         if clinical_export is not None:
             report["reconstruction_geometry"]=clinical_export
             report["reconstruction_kind"]="clinical_surface_refined_synthsr"
         if clinical_export_error:
             report["reconstruction_error"]=clinical_export_error
-    if method=="clinical_fs74":
+    if method=="clinical_fs74" and not reused:
         report["clinical_parameters"]=json.loads((folder/"scripts"/"pacni-clinical-exp2.json").read_text(encoding="utf-8"))
-    if method in SYNTHETIC_METHODS:
+    if reused or method in SYNTHETIC_METHODS:
         report["reconstruction_geometry"]=g
-    if method in SUPER_METHODS:
+    if method in SUPER_METHODS and not reused:
         report["super_parameters"]={"mode":"invivo","device":"cpu","threads":int(threads),"test_time_flipping":True,"sharpen":False}
     if meta.get("source_inventory") is not None:
         report["source_inventory"]=meta["source_inventory"]
+    if operation: report["operation"]=operation
+    if reused:
+        report.update(reconstruction_parent_id=parent["id"],morphometry_input_sha256=sha(path))
+        for key in ("source_sha256","source_geometry","source_format","contrast","clinical_parameters","super_parameters","reconstruction_kind"):
+            if key in parent:report[key]=parent[key]
     counts=morphology["stats_rows"]
     if counts["aseg"]<35 or counts["lh"]<30 or counts["rh"]<30:
         report["reason"]="Missing/incomplete standard FreeSurfer statistics"
@@ -409,7 +440,15 @@ def run(job, meta, shared):
     if flair_info["status"]!="applied":
         report["reason"]="PACNI requires verified 3D FLAIR pial refinement under Brain Cloud policy"
         return report
+    if meta.get("defer_score"):
+        report["score_stats"]=followup.save_stats(folder/"stats",job/"score-stats")
+        report["reason"]="FLAIR refinement verified; PACNI not requested"
+        return report
     stage("score")
+    return score_report(report,execute,mount,r_image,subjects,output,sid)
+
+
+def score_report(report,execute,mount,r_image,subjects,output,sid):
     (output/"sublist.csv").write_text("ID\n"+sid+"\n",encoding="ascii")
     try:
         execute(r_image,["Rscript","/audit.R","/subjects","/results"],

@@ -103,6 +103,115 @@ class FlairProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.create(req)
         self.assertIsNone(self.store.active)
 
+    def test_saved_low_resolution_synthetic_admission_and_stats_only_score(self):
+        import gzip
+        inventory=self.store.catalog(STUDY)
+        origin=inventory["series"][0]
+        origin.update(acquisition="2D",voxel_mm=[.5,.5,6.5],thickness_mm=6.5,quality="restoration_candidate",recommendation="supersynth",reason="resolution_or_contrast")
+        server.write(self.store.catalogs/(STUDY+".json"),inventory)
+        pid="e"*32;folder=self.store.jobs/pid;folder.mkdir()
+        data=gzip.compress(b"synthetic fixture")
+        path=folder/"reconstruction.nii.gz";path.write_bytes(data)
+        parent={"id":pid,"method":"clinical_fs74","study_id":STUDY,"exam_date":DATE,"status":"pacni_blocked",
+                "source_inventory":{"catalog_id":CATALOG,"series":origin,"source":inventory["source"]},
+                "reconstruction":{"available":True,"bytes":len(data),"sha256":server.digest(path)}}
+        server.write(folder/"job.json",{"id":pid,"state":"pacni_blocked"})
+        server.write(self.store.reports/(pid+".json"),parent)
+        req=dict(REQUEST["flair"],confirm=True)
+        with mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
+            j=self.store.create_saved_refinement(pid,req)
+        self.assertEqual(j["method"],"clinical_fs74")
+        self.assertEqual(j["operation"],"flair_refine")
+        self.assertTrue(j["defer_score"])
+        self.assertEqual((self.store.job(j["id"])/"input/000001.nii.gz").read_bytes(),data)
+        self.store.upload(j["id"],1,5,io.BytesIO(b"FLAIR"),role="flair")
+        with mock.patch.object(self.store,"launch"):self.store.start(j["id"])
+        self.store.active=None
+        fid=j["id"];ff=self.store.job(fid);stats=ff/"fixture-stats";stats.mkdir()
+        for name in server.followup.STATS:(stats/name).write_bytes(name.encode())
+        manifest=server.followup.save_stats(stats,ff/"score-stats")
+        report={"id":fid,"method":"clinical_fs74","study_id":STUDY,"exam_date":DATE,"operation":"flair_refine","structural_qc":"pass",
+                "flair_refinement":{"status":"applied"},"score_stats":manifest,"status":"pacni_blocked","reconstruction_parent_id":pid}
+        server.write(self.store.reports/(fid+".json"),report)
+        meta=server.read(ff/"job.json");meta["state"]="pacni_blocked";server.write(ff/"job.json",meta)
+        with mock.patch.object(self.store,"launch"):score=self.store.create_saved_score(fid,True)
+        self.assertEqual(score["operation"],"pacni_score")
+        self.assertFalse((self.store.job(score["id"])/"input").exists())
+        self.assertEqual(path.read_bytes(),data)
+        self.store.active=None
+        (ff/"score-stats"/"aseg.stats").write_bytes(b"tampered")
+        with self.assertRaises(ValueError):self.store.create_saved_score(fid,True)
+
+    def test_staged_worker_runs_no_synthesis_and_score_runs_only_r(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);job=root/"refine";job.mkdir();shared=root/"shared";shared.mkdir()
+            (shared/"license.txt").write_text("fixture")
+            primary=job/"source.nii.gz";primary.write_bytes(b"synthetic T1")
+            secondary=job/"flair.nii.gz";secondary.write_bytes(b"measured FLAIR")
+            pid="f"*32;rid="e"*32
+            parent={"id":pid,"method":"clinical_fs74","source_sha256":"a"*64,"weight_sha256":"b"*64,
+                    "reconstruction":{"sha256":worker.sha(primary)},"source_geometry":{"voxel_mm":[.5,.5,6.5]}}
+            server.write(job/"parent-report.json",parent)
+            meta=dict(REQUEST,id=rid,method="clinical_fs74",started_utc=server.now(),operation="flair_refine",defer_score=True,
+                      reconstruction_parent_id=pid,reconstruction_sha256=worker.sha(primary),flair=server.clean_request(REQUEST)["flair"])
+            geom={"shape":[160,160,160],"voxel_mm":[1,1,1],"volumes":1}
+            subject=job/"subjects"/("pacni_"+rid);calls=[];original_read=Path.read_text
+            def read(p,*a,**kw):
+                if str(p).replace("\\","/")=="/proc/meminfo":return "MemAvailable: 33554432 kB\n"
+                return original_read(p,*a,**kw)
+            def command(cmd,logs,label):
+                calls.append((label,cmd))
+                if label=="FreeSurfer":
+                    self.output_fixture(subject,True)
+                    (subject/"stats/aseg.stats").write_bytes(b"aseg")
+                elif label=="DunedinPACNI":
+                    out=logs.parent/"scoring"
+                    (out/"result_df_pacni.csv").write_text("fixture")
+                    (out/"features.csv").write_text("feature,group,unit,native,weight\nx,g,mm,2,1\n")
+            with ExitStack() as stack:
+                for obj,name,kwargs in [
+                    (Path,"read_text",{"autospec":True,"side_effect":read}),
+                    (worker.models.sr,"engine",{"return_value":"RUNNING"}),
+                    (worker.models.sr,"capture",{"return_value":mock.Mock(returncode=0,stdout="name=rootless")}),
+                    (worker.models.sr,"local_image",{"return_value":"image"}),
+                    (worker.models,"docker_memory_gib",{"return_value":32}),
+                    (worker.shutil,"disk_usage",{"return_value":mock.Mock(free=100*1024**3)}),
+                    (worker,"input_image",{"side_effect":lambda p,*a:(secondary if p.name=="flair" else primary,geom)}),
+                    (worker.sr,"nifti_info",{"return_value":geom}),
+                    (worker.progress,"track",{"return_value":nullcontext()}),
+                    (worker.console,"run_logged",{"side_effect":command}),
+                    (worker,"metrics",{"return_value":{"stats_rows":{"aseg":40,"lh":34,"rh":34}}}),
+                    (worker.pipeline,"read_score",{"return_value":1.05}),
+                    (worker,"clinical_invocation",{"side_effect":AssertionError("Clinical synthesis must not run again")})]:
+                    stack.enter_context(mock.patch.object(obj,name,**kwargs))
+                report=worker.run(job,meta,shared)
+                self.assertEqual([x[0] for x in calls],["FreeSurfer"])
+                self.assertIn("-FLAIRpial",calls[0][1])
+                self.assertEqual(report["reconstruction_parent_id"],pid)
+                self.assertEqual(report["source_sha256"],"a"*64)
+                self.assertEqual(report["morphometry_input_sha256"],worker.sha(primary))
+                self.assertEqual(report["flair_refinement"]["status"],"applied")
+                self.assertIsNone(report["pacni"])
+                worker.followup.verify_stats(job/"score-stats",report["score_stats"])
+                score_job=root/"score";score_job.mkdir()
+                worker.followup.copy_stats(job/"score-stats",score_job/"score-input",report["score_stats"])
+                server.write(score_job/"parent-report.json",report)
+                calls.clear()
+                (shared/"license.txt").unlink()
+                result=worker.run(score_job,{"id":"d"*32,"method":"clinical_fs74","operation":"pacni_score","refinement_parent_id":rid,"started_utc":server.now()},shared)
+                self.assertEqual([x[0] for x in calls],["DunedinPACNI"])
+                self.assertEqual(result["pacni"],1.05)
+                self.assertEqual(result["refinement_parent_id"],rid)
+                self.assertEqual(result["reconstruction_parent_id"],pid)
+                self.assertFalse((score_job/"input").exists())
+
+    def test_clinical_in_reconstruction_batch_but_not_combined_flair(self):
+        req=dict(REQUEST,method="synthsr",retain_reconstruction=True,batch_methods=[
+            {"method":"synthsr","retain_reconstruction":True},{"method":"clinical_fs74","retain_reconstruction":True}])
+        with self.assertRaisesRegex(ValueError,"separate FLAIR"):server.clean_request(req)
+        req.pop("flair");req["flair_refine"]=False
+        self.assertEqual(server.clean_request(req)["batch_methods"][1]["method"],"clinical_fs74")
+
     @staticmethod
     def output_fixture(folder,verified):
         files=["scripts/recon-all.done"]

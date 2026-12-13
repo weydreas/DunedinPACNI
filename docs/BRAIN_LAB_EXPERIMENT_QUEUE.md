@@ -17,3 +17,11 @@
 - Runtime verification pending on VDS: actual browser layout, single upload + sequential real calculations, FLAIR registration, resource usage and restart/resume behavior. CI fixtures are not real inference equivalence tests.
 
 After decommission-control deployment, use the guarded Model Center removal action and check its console for FS82_REMOVED and reclaimed bytes before admitting EXP3. Historical reports remain readable; FS8.2 controls are disabled by default on the cloud service.
+
+## Staged reconstruction → refinement → scoring (new operator workflow)
+
+The initial reconstruction plan accepts Clinical FS7.4.1, SynthSR and SuperSynth on the same low-resolution measured T1. Native remains an optional independent reference requiring measured high-resolution 3D T1. Do not select native just to pass an eligibility gate. Save synthetic volumes. Legacy combined API remains available for compatibility but the UI starts FLAIR from eligible catalog rows, not a global checkbox.
+
+Each saved synthetic T1 with registered measured T1 provenance can be refined using a distinct measured high-resolution 3D FLAIR of the same examination. The worker verifies the saved volume SHA-256 and 1 mm geometry and runs standard FS7.4.1 without invoking the synthesis network or the original clinical pipeline. Existing original and reconstruction reports remain unchanged. For measured T1, the row must itself qualify for native. No matching registered FLAIR means no refinement action; local files may need reconnection. No synthetic FLAIR is substituted. Older reconstructions with missing/unverifiable source provenance require an explicit future provenance-recovery workflow, not guessed matching.
+
+After confirmed pial refinement and structural QC, persist only the three statistics files used by the current missing-GWR R calculation (aseg, lh.aparc, rh.aparc), with a SHA-256 manifest. The separate PACNI action verifies these files, copies them to a private job and runs only R. A refined report has no score until that action; the child score report links to its refinement and the original saved reconstruction. Preserve earlier scores and reports; no overwrite. New and historical saved images are not re-inferred. A legacy report without retained stats needs refinement again before the staged score path. Real VDS and MRI acceptance remain mandatory.
