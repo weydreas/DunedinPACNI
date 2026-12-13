@@ -65,6 +65,20 @@ def super_state(root=ROOT):
 def runtime_id():
     return sr.local_image(FS82)
 
+# EXP1 is tied to the exact VDS candidate accepted by the operator's build log.
+ISOLATED_SUPER_TAG = "dunedinpacni-supersynth:fs82-isolated-exp1"
+ISOLATED_SUPER_ID = "sha256:4087c0b0ea76e61dac9326605f822a929d5d346eab5846540bd484e00ae01e3e"
+
+
+def isolated_super_id():
+    image = sr.local_image(ISOLATED_SUPER_TAG)
+    if image is None:
+        return None
+    if image != ISOLATED_SUPER_ID:
+        raise RuntimeError("Unexpected SuperSynth EXP1 image identity; no fallback")
+    return image
+
+
 
 def probe_runtime(image):
     if not image:
@@ -113,6 +127,11 @@ def print_status(root=ROOT):
         return
     try:
         print("Docker Linux VM total RAM: {:.1f} GiB".format(docker_memory_gib()))
+        try:
+            isolated = isolated_super_id()
+            print("SuperSynth Standalone EXP1:", "PRESENT (exact accepted image)" if isolated else "MISSING")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print("SuperSynth Standalone EXP1: UNVERIFIED:", error)
         image = runtime_id()
         print("FreeSurfer 8.2 shared runtime:", "PRESENT" if image else "MISSING")
         if image:
