@@ -67,9 +67,13 @@ function enabled(){
   $("series").disabled=scanning||uploading||catalogBusy;
   for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
   $("save").disabled=scanning||uploading||catalogBusy||exporting||!currentReport||!folder||studyId!==currentReport.study_id;
-  const retainable=["supersynth","supersynth_isolated","synthsr"].includes($("method").value);
+  const retainable=["supersynth","supersynth_isolated","synthsr","clinical","clinical_fs74"].includes($("method").value);
   $("retain").disabled=!retainable||scanning||uploading||catalogBusy;
   if(!retainable)$("retain").checked=false;
+  const clinical=["clinical","clinical_fs74"].includes($("method").value);
+  $("retainClinicalWork").disabled=!clinical||scanning||uploading||catalogBusy;
+  $("retainClinicalWorkLabel").hidden=!clinical;
+  if(!clinical)$("retainClinicalWork").checked=false;
   const artifact=currentReport?.serverCopy&&currentReport.reconstruction?.available===true;
   $("saveReconstruction").hidden=!artifact;
   $("saveReconstruction").disabled=!artifact||!folder||studyId!==currentReport?.study_id||scanning||uploading||catalogBusy||exporting;
@@ -118,7 +122,7 @@ function selectSeries(){
     inventoryReasons[c.reason],c.exam_date?"Дата из заголовка / sidecar":catalogDate?"Дата предложена по метаданным исследования; подтвердите": "Дата не определена; укажите по оригиналу",
     "Контраст: "+agentLabels[c.agent],c.synthetic?"Синтетическая серия: повторный расчёт как оригинала недоступен.":"Сигнал и дату подтвердите; метод можно изменить."
   ].join(" · "):"";
-  $("consent").checked=false;$("retain").checked=false;$("retainSource").checked=false;enabled();
+  $("consent").checked=false;$("retain").checked=false;$("retainSource").checked=false;$("retainClinicalWork").checked=false;enabled();
 }
 $("series").addEventListener("change",selectSeries);
 function sourceFor(c){
@@ -143,7 +147,7 @@ async function sourceAction(s,action){
   try{await api("/api/source-delete/"+sourcePath(s),{confirm:"DELETE"});closeViewer("source-"+s.series_id);}
   finally{catalogBusy=false;await refresh();enabled();}
 }
-function studyArtifacts(reports,id){return (reports||[]).filter(r=>r.study_id===id&&validId(r.id)&&["supersynth","supersynth_isolated","synthsr"].includes(r.method)&&r.reconstruction?.available===true);}
+function studyArtifacts(reports,id){return (reports||[]).filter(r=>r.study_id===id&&validId(r.id)&&["supersynth","supersynth_isolated","synthsr","clinical","clinical_fs74"].includes(r.method)&&r.reconstruction?.available===true);}
 function artifactParent(r){
   const source=r.source_series;
   if(!catalog||!validId(source?.catalog_id)||!validId(source?.series_id)||catalog.catalog_id!==source.catalog_id)return null;
@@ -519,13 +523,15 @@ $("run").addEventListener("click",safe(async()=>{
   if($("run").disabled)return;
   const c=choices[Number($("series").value)];if(!c?.selectable)throw Error("Серия не выбрана или не прошла проверку");
   const request={study_id:studyId,exam_date:$("exam").value,method:$("method").value,contrast:$("contrast").value,format:c.format,extension:c.extension,confirm:true,retain_reconstruction:$("retain").checked};
+  if($("retainClinicalWork").checked===true)request.retain_clinical_work=true;
+  const workNotice=request.retain_clinical_work?" При блокировке PACNI рабочие файлы Clinical (включая копии МРТ в реконструкции) останутся до удаления задачи.":"";
   if(catalogSaved){request.catalog_id=catalog.catalog_id;request.series_id=c.series_id;}
   const stored=sourceFor(c);if(stored){request.reuse_source=true;request.extension=stored.extension;}
   else if($("retainSource").checked)request.retain_source=true;
   uploading=true;enabled();
   try{
     if(stored){
-      if(!confirm("Использовать сохранённый оригинал на VDS без повторной передачи?"))return;
+      if(!confirm("Использовать сохранённый оригинал на VDS без повторной передачи?"+(request.retain_reconstruction?" Синтетический том останется до отдельного удаления.":"")+workNotice))return;
       const job=await api("/api/job",{...request,count:stored.count,bytes:stored.bytes});
       selectedJob=job.id;await api("/api/start/"+job.id,{});
       $("upload").hidden=true;$("uploadText").textContent="Расчёт запущен из сохранённого оригинала без повторной загрузки.";
@@ -533,7 +539,7 @@ $("run").addEventListener("click",safe(async()=>{
     }
     const files=await Promise.all(c.handles.map(h=>h.getFile()));const total=files.reduce((n,f)=>n+f.size,0);
     if(files.some((f,i)=>f.size!==c.snapshots[i].size||f.lastModified!==c.snapshots[i].lastModified))throw Error("Файлы изменились после сканирования. Повторно выберите папку.");
-    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==(request.method==="supersynth_isolated"?"supersynth":request.method==="clinical_fs74"?"clinical":request.method)?" Метод отличается от рекомендации каталога.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS до отдельного удаления.":"")+(request.retain_source?" Оригинал останется на VDS до отдельного удаления.":"")))return;
+    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==(request.method==="supersynth_isolated"?"supersynth":request.method==="clinical_fs74"?"clinical":request.method)?" Метод отличается от рекомендации каталога.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS до отдельного удаления.":"")+(request.retain_source?" Оригинал останется на VDS до отдельного удаления.":"")+workNotice))return;
     $("upload").hidden=false;$("upload").value=0;
     const job=await api("/api/job",{...request,count:files.length,bytes:total});
     selectedJob=job.id;let previous=0;
@@ -646,6 +652,8 @@ function showReport(r,server){
   if(r.reason)p.append(node("p",r.reason));
   if(r.reconstruction)p.append(node("p","Синтетическое МРТ: "+(r.reconstruction.available?"сохранено на VDS":"серверная копия удалена")+" · "+(r.reconstruction.bytes/1024**2).toFixed(1)+" МиБ · "+r.reconstruction.filename));
   if(r.reconstruction_error)p.append(node("p","Не удалось сохранить синтетический том; временные файлы оставлены на VDS."));
+  if(r.clinical_aseg_stats)p.append(node("p","ASeg: "+r.clinical_aseg_stats.status+(r.clinical_aseg_stats.error?" · "+r.clinical_aseg_stats.error:"")));
+  if(r.clinical_work_retained)p.append(node("p","Рабочие файлы Clinical сохранены для повторного расчёта статистики; удаляются вместе с задачей."));
   const global=r.morphometry?.global||{},d=r.comparison?.global_deltas||{};
   table(p,["Метрика","Значение","Отклонение от оригинала, %"],Object.entries(global).map(([k,v])=>[metricNames[k]||k,fmt(v),fmt(d[k]?.pct)]));
   if(r.comparison){
@@ -810,7 +818,7 @@ async function saveVerifiedReconstruction(dir,filename,blob,info){
 }
 async function fetchReconstruction(r,signal){
   const info=r.reconstruction;
-  if(!validId(r.id)||!["supersynth","supersynth_isolated","synthsr"].includes(r.method)||!info||info.available!==true||info.filename!==r.method+"-"+r.id+".nii.gz"||
+  if(!validId(r.id)||!["supersynth","supersynth_isolated","synthsr","clinical","clinical_fs74"].includes(r.method)||!info||info.available!==true||info.filename!==r.method+"-"+r.id+".nii.gz"||
      !Number.isSafeInteger(info.bytes)||info.bytes<1||info.bytes>256*1024**2||!/^[a-f0-9]{64}$/.test(info.sha256))throw Error("Некорректное описание синтетического файла.");
   const response=await fetch("/api/reconstruction/"+r.id,{cache:"no-store",signal});
   if(!response.ok||Number(response.headers.get("Content-Length"))!==info.bytes)throw Error("Синтетическое МРТ недоступно или размер изменился.");

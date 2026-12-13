@@ -201,6 +201,20 @@ def clinical_invocation(method,fs7,src,sid,threads):
     return image,["recon-all-clinical.sh","-i",src,"-subjid",sid,"-threads",threads,"-sdir","/subjects"],None
 
 
+def export_clinical_volume(folder,generated,image,execute,mount,license_mount):
+    """Export the final surface-refined SynthSR image, never native/labels/norm."""
+    source=folder/"mri"/"synthSR.mgz"
+    if source.is_symlink() or not source.is_file() or source.stat().st_size==0:
+        raise ValueError("Final clinical synthSR.mgz not present")
+    execute(image,["mri_convert","/clinical.mgz","/output/T1.nii.gz"],
+            [mount(source,"/clinical.mgz"),mount(generated,"/output",False),license_mount],"Convert-Clinical")
+    t1=generated/"T1.nii.gz"
+    g=sr.nifti_info(t1)
+    if not g or g["volumes"]!=1 or len(g["shape"])!=3 or any(not math.isfinite(v) or v<=0 for v in g["voxel_mm"]):
+        raise ValueError("Invalid clinical synthetic geometry")
+    return g
+
+
 def run(job, meta, shared):
     method=meta["method"]
     if method not in METHODS: raise ValueError("Unknown method")
@@ -266,6 +280,7 @@ def run(job, meta, shared):
     license_mount=mount(license_file,"/pacni-license.txt")
     common=[mount(subjects,"/subjects",False),license_mount]
     used_image=fs7; model_hash=None; runtime_image=None
+    clinical_export=None;clinical_stats=None;clinical_export_error=None
     if method in SYNTHETIC_METHODS: stage("synthesis")
     elif method in CLINICAL_METHODS: stage("morphometry")
     if method=="synthsr":
@@ -292,6 +307,23 @@ def run(job, meta, shared):
         log=folder/"scripts"/"recon-all-clinical.log"
         if not log.is_file() or "All done!" not in log.read_text(errors="replace") or (folder/"scripts"/"IsRunning.lh+rh").exists():
             raise RuntimeError("Clinical reconstruction completion not confirmed")
+        if meta.get("retain_reconstruction"):
+            try:
+                clinical_export=export_clinical_volume(folder,generated,image,execute,mount,license_mount)
+            except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
+                clinical_export_error=type(error).__name__
+                # Never publish a partial conversion.
+                (generated/"T1.nii.gz").unlink(missing_ok=True)
+        aseg=folder/"stats"/"aseg.stats"
+        clinical_stats={"status":"vendor"}
+        if not aseg.is_file():
+            clinical_stats={"status":"blocked"}
+            try:
+                execute(image,["/pacni-clinical.py","--stats",sid],
+                        [*common,mount(CODE/"scripts"/"clinical_fs74.py","/pacni-clinical.py")],"Clinical-ASeg-Stats","fspython")
+                clinical_stats={"status":"generated","tool":"mri_segstats"}
+            except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
+                clinical_stats["error"]=type(error).__name__
     if method not in CLINICAL_METHODS:
         t1=path if method=="native" else generated/"T1.nii.gz"
         if method!="native":
@@ -313,6 +345,13 @@ def run(job, meta, shared):
             "morphometry":morphology,"pacni":None,"features":None,
             "status":"pacni_blocked","structural_qc":"fail",
             "note":"Research only. PACNI is a pace score, not age in years. Synthetic/clinical inputs are not validated for longitudinal clinical use."}
+    if method in CLINICAL_METHODS:
+        report["clinical_aseg_stats"]=clinical_stats
+        if clinical_export is not None:
+            report["reconstruction_geometry"]=clinical_export
+            report["reconstruction_kind"]="clinical_surface_refined_synthsr"
+        if clinical_export_error:
+            report["reconstruction_error"]=clinical_export_error
     if method=="clinical_fs74":
         report["clinical_parameters"]=json.loads((folder/"scripts"/"pacni-clinical-exp2.json").read_text(encoding="utf-8"))
     if method in SYNTHETIC_METHODS:

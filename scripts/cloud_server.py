@@ -26,6 +26,8 @@ from urllib.parse import urlsplit
 CODE=Path(__file__).resolve().parents[1]
 ID=re.compile(r"[0-9a-f]{32}\Z")
 METHODS={"native","synthsr","supersynth","supersynth_isolated","clinical","clinical_fs74"}
+CLINICAL_METHODS={"clinical","clinical_fs74"}
+RETAINABLE_METHODS=METHODS-{"native"}
 
 
 def report_type(r):
@@ -148,9 +150,13 @@ def clean_request(req):
     clean={"study_id":study,"exam_date":exam,"method":method,"contrast":contrast,
            "format":fmt,"extension":ext,"count":count,"bytes":total}
     retain=req.get("retain_reconstruction",False)
-    if type(retain)!=bool or (retain and method not in {"supersynth","supersynth_isolated","synthsr"}):
+    if type(retain)!=bool or (retain and method not in RETAINABLE_METHODS):
         raise ValueError("Invalid reconstruction retention request")
     clean["retain_reconstruction"]=retain
+    work=req.get("retain_clinical_work",False)
+    if type(work)!=bool or (work and method not in CLINICAL_METHODS):
+        raise ValueError("Invalid clinical working data retention request")
+    if work: clean["retain_clinical_work"]=True
     if "catalog_id" in req or "series_id" in req:
         clean.update(catalog_id=checked_id(req.get("catalog_id")),series_id=checked_id(req.get("series_id")))
     for flag in ("retain_source","reuse_source"):
@@ -456,6 +462,8 @@ class Store:
                     except (OSError,ValueError,subprocess.SubprocessError) as e:
                         report["reconstruction_error"]=type(e).__name__
                         retain_failed=True
+                keep_work=meta.get("retain_clinical_work") is True and meta.get("method") in CLINICAL_METHODS and report["status"]=="pacni_blocked"
+                if keep_work: report["clinical_work_retained"]=True
                 write(self.reports/(id+".json"),report)
                 meta["state"]=report["status"]
                 # Raw scans, reconstructed volumes, stats and logs are scratch;
@@ -464,10 +472,12 @@ class Store:
                     if retain_failed: raise ValueError("Reconstruction retention failed; scratch preserved")
                     no_active_job_container(id)
                     for name in ("input","converted","subjects","generated","scoring","logs","progress-history","report.json","console.log","source-view.nii.gz"):
+                        if keep_work and name in ("subjects","scoring","logs","console.log"): continue
                         path=folder/name
                         if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
                         elif path.exists() or path.is_symlink(): path.unlink()
-                    meta["scratch_removed"]=True
+                    meta["scratch_removed"]=not keep_work
+                    if keep_work: meta["clinical_work_retained"]=True
                 except (OSError,ValueError,subprocess.SubprocessError) as e:
                     # Report is already durably published. Retain scratch and
                     # surface the cleanup issue instead of hiding the score.
@@ -481,9 +491,9 @@ class Store:
                 finally: self.active=None
 
     def retain_reconstruction(self,folder,meta):
-        # The worker has validated the synthetic 1 mm NIfTI before morphometry.
+        # The worker validates the synthetic NIfTI geometry before publication.
         # Publish only a requested, completed reconstruction, never the input.
-        if meta["method"] not in {"supersynth","supersynth_isolated","synthsr"}:
+        if meta["method"] not in RETAINABLE_METHODS:
             raise ValueError("Not a synthetic reconstruction")
         no_active_job_container(meta["id"])
         generated=folder/"generated"
@@ -569,7 +579,7 @@ class Store:
                     summary={k:r.get(k) for k in ("id","study_id","exam_date","started_utc","finished_utc","method","pacni","status","structural_qc")}
                     summary["report_type"]=report_type(r)
                     info=r.get("reconstruction")
-                    if isinstance(info,dict) and info.get("available") is True and r.get("method") in {"supersynth","supersynth_isolated","synthsr"} and r.get("id")==p.stem and self.active!=p.stem:
+                    if isinstance(info,dict) and info.get("available") is True and r.get("method") in RETAINABLE_METHODS and r.get("id")==p.stem and self.active!=p.stem:
                         try:
                             f,descriptor=self.open_reconstruction(p.stem)
                             f.close()
