@@ -5,7 +5,7 @@
 
 .synthetic-tag{display:table;max-width:100%;margin:5px 0;padding:3px 7px;border-radius:4px;background:#f6cf55;color:#171400;font-size:12px;font-weight:700;line-height:1.35;overflow-wrap:anywhere}
 
-#inventory table{min-width:860px;table-layout:fixed}#inventory th:nth-child(1){width:25%}#inventory th:nth-child(2){width:17%}#inventory th:nth-child(3){width:20%}#inventory th:nth-child(4){width:38%}.series-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.series-actions button{white-space:nowrap}main{max-width:1280px}
+#inventory table{min-width:860px;table-layout:fixed}#inventory th:nth-child(1){width:25%}#inventory th:nth-child(2){width:17%}#inventory th:nth-child(3){width:20%}#inventory th:nth-child(4){width:38%}.series-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.series-actions button{white-space:nowrap}.series-choice{min-width:76px}.series-choice[aria-pressed="true"]{background:#f1f5f8;color:#18242f;border-color:#f1f5f8}.series-choice:focus-visible{outline:2px solid #75c5ef;outline-offset:3px}main{max-width:1280px}
 
 .processing-progress{margin:12px 0;padding:12px;border:1px solid #34404c;border-radius:6px}.processing-progress progress{display:block;margin:8px 0}.processing-progress p{font-size:13px;color:#a7b6c4;margin:4px 0}
 

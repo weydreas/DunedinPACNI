@@ -82,7 +82,7 @@ function enabled(){
   $("catalogSave").disabled=!folder||!catalog||scanning||uploading||catalogBusy||!catalog.series.length;
   $("catalogReindex").disabled=!catalogSaved||!catalog||(!folder&&!window.showDirectoryPicker)||scanning||uploading||catalogBusy||exporting;
   $("catalogDelete").disabled=!catalog||(!folder&&!catalogSaved)||scanning||uploading||catalogBusy;
-  const chosen=choices[Number($("series").value)],stored=sourceFor(chosen);
+  const chosen=$("series").value===""?null:choices[Number($("series").value)],stored=sourceFor(chosen);
   $("retainSource").disabled=!catalogSaved||!folder||!!stored||scanning||uploading||catalogBusy;
   if($("retainSource").disabled)$("retainSource").checked=false;
   $("run").disabled=Boolean(scanning||catalogBusy||!chosen?.selectable||state.active||state.interrupted||uploading||(!stored&&!chosen?.handles?.length)||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
@@ -122,7 +122,7 @@ function selectSeries(){
     inventoryReasons[c.reason],c.exam_date?"Дата из заголовка / sidecar":catalogDate?"Дата предложена по метаданным исследования; подтвердите": "Дата не определена; укажите по оригиналу",
     "Контраст: "+agentLabels[c.agent],c.synthetic?"Синтетическая серия: повторный расчёт как оригинала недоступен.":"Сигнал и дату подтвердите; метод можно изменить."
   ].join(" · "):"";
-  $("consent").checked=false;$("retain").checked=false;$("retainSource").checked=false;$("retainClinicalWork").checked=false;enabled();
+  $("consent").checked=false;$("retain").checked=false;$("retainSource").checked=false;$("retainClinicalWork").checked=false;syncSeriesSelection();enabled();
 }
 $("series").addEventListener("change",selectSeries);
 function sourceFor(c){
@@ -155,6 +155,14 @@ function artifactParent(r){
   return matches.length===1?matches[0]:null;
 }
 function artifactSignature(reports){return JSON.stringify(reports.map(r=>[r.id,r.reconstruction,r.reconstruction_geometry,r.source_series]));}
+function syncSeriesSelection(){
+  const selected=$("series").value;
+  for(const btn of $("inventory").querySelectorAll("[data-series-choice]")){
+    const active=selected!==""&&btn.dataset.seriesChoice===selected;
+    btn.textContent=active?"Отменить":"Выбрать";
+    btn.setAttribute("aria-pressed",String(active));
+  }
+}
 function renderInventory(){
   const artifacts=studyArtifacts(state.reports,studyId),linked=new Map(),unlinked=[];
   for(const r of artifacts){
@@ -185,7 +193,8 @@ function renderInventory(){
     const tag=node("strong",inventoryQuality[c.quality]);tag.className="quality-label";
     q.append(tag,node("p",inventoryReasons[c.reason]));
     const actions=node("div");actions.className="series-actions";
-    const btn=node("button","Выбрать");btn.type="button";btn.disabled=!c.selectable&&!c.synthetic;btn.addEventListener("click",()=>{if(scanning||uploading||catalogBusy||exporting)return;$("series").value=String(i);selectSeries();});actions.append(btn);q.append(actions);
+    const btn=node("button","Выбрать");btn.type="button";btn.className="series-choice";btn.dataset.seriesChoice=String(i);btn.disabled=!c.selectable&&!c.synthetic;
+    btn.addEventListener("click",()=>{if(btn.disabled||scanning||uploading||catalogBusy||exporting)return;$("series").value=$("series").value===String(i)?"":String(i);selectSeries();});actions.append(btn);q.append(actions);
     if(stored){
       const open=node("button","Открыть");open.type="button";open.disabled=!stored.view;
       open.title=stored.view?"Оригинальный том":"Просмотр станет доступен после успешной конвертации";
@@ -210,7 +219,7 @@ function renderInventory(){
     g.append(node("strong",geo?.voxel_mm?.join(" × ")?geo.voxel_mm.join(" × ")+" мм":"—"),node("p",geo?.shape?.join(" × ")?geo.shape.join(" × ")+" вокс.":"Геометрия не записана"));
     q.append(node("p","Восстановленное изображение; не оригинал"));
     const actions=node("div");actions.className="series-actions";
-    for(const [label,action] of [["Открыть","view"],["Выбрать","open"],["Удалить с VDS","delete"]]){
+    for(const [label,action] of [["Открыть","view"],["Отчёт","open"],["Удалить с VDS","delete"]]){
       const btn=node("button",label);btn.type="button";if(action==="delete")btn.className="danger";
       btn.addEventListener("click",safe(()=>artifactAction(r.id,action)));actions.append(btn);
     }
@@ -219,6 +228,7 @@ function renderInventory(){
   renderedArtifacts=artifactSignature(artifacts);renderedSources=JSON.stringify((state.sources||[]).filter(s=>s.study_id===studyId));
   tableEl.append(tbody);$("inventory").append(tableEl);
   $("series").value=previous!==""&&choices[Number(previous)]&&(choices[Number(previous)].selectable||choices[Number(previous)].synthetic)?previous:"";
+  syncSeriesSelection();
   $("inventoryPanel").hidden=false;
   $("inventoryTitle").textContent=folder?"Каталог серий · локальное сканирование":"Каталог серий · зарегистрирован на VDS";
 }
@@ -521,7 +531,7 @@ function uploadFile(id,index,file,previous,total){
 }
 $("run").addEventListener("click",safe(async()=>{
   if($("run").disabled)return;
-  const c=choices[Number($("series").value)];if(!c?.selectable)throw Error("Серия не выбрана или не прошла проверку");
+  const c=$("series").value===""?null:choices[Number($("series").value)];if(!c?.selectable)throw Error("Серия не выбрана или не прошла проверку");
   const request={study_id:studyId,exam_date:$("exam").value,method:$("method").value,contrast:$("contrast").value,format:c.format,extension:c.extension,confirm:true,retain_reconstruction:$("retain").checked};
   if($("retainClinicalWork").checked===true)request.retain_clinical_work=true;
   const workNotice=request.retain_clinical_work?" При блокировке PACNI рабочие файлы Clinical (включая копии МРТ в реконструкции) останутся до удаления задачи.":"";
