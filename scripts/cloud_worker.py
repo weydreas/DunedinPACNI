@@ -20,7 +20,8 @@ import cloud_progress
 CODE = Path(__file__).resolve().parents[1]
 SUPER_METHODS = ("supersynth", "supersynth_isolated")
 SYNTHETIC_METHODS = (*SUPER_METHODS, "synthsr")
-METHODS = ("native", *SYNTHETIC_METHODS, "clinical")
+CLINICAL_METHODS = ("clinical", "clinical_fs74")
+METHODS = ("native", *SYNTHETIC_METHODS, *CLINICAL_METHODS)
 STATS = ("aseg.stats", "lh.aparc.stats", "rh.aparc.stats")
 
 
@@ -189,6 +190,17 @@ def super_invocation(method,src,threads):
     return image,["-c",script,"supersynth",*common],"bash"
 
 
+def clinical_invocation(method,fs7,src,sid,threads):
+    if method=="clinical_fs74":
+        if not fs7 or not fs7.startswith("sha256:10b6468cbd9f") or len(fs7)!=71:
+            raise RuntimeError("EXP2 requires the inspected local FS7.4.1 image; no fallback")
+        return fs7,["/pacni-clinical.py",src,sid,threads,"/subjects"],"fspython"
+    if method!="clinical": raise ValueError("Unknown clinical method")
+    image=models.runtime_id();_,clinical_ok=models.probe_runtime(image)
+    if not image or not clinical_ok: raise RuntimeError("Prepare shared FreeSurfer 8.2 runtime first")
+    return image,["recon-all-clinical.sh","-i",src,"-subjid",sid,"-threads",threads,"-sdir","/subjects"],None
+
+
 def run(job, meta, shared):
     method=meta["method"]
     if method not in METHODS: raise ValueError("Unknown method")
@@ -255,7 +267,7 @@ def run(job, meta, shared):
     common=[mount(subjects,"/subjects",False),license_mount]
     used_image=fs7; model_hash=None; runtime_image=None
     if method in SYNTHETIC_METHODS: stage("synthesis")
-    elif method=="clinical": stage("morphometry")
+    elif method in CLINICAL_METHODS: stage("morphometry")
     if method=="synthsr":
         image=models.sr.local_image(models.sr.image_name())
         if not image or models.sr.cache_state(CODE)!="VERIFIED": raise RuntimeError("Prepare SynthSR in Model Center first")
@@ -271,16 +283,16 @@ def run(job, meta, shared):
                 mount(generated,"/output",False),license_mount],"SuperSynth",entry)
         execute(fs7,["mri_convert","/output/SynthT1.mgz","/output/T1.nii.gz"],
                 [mount(generated,"/output",False),license_mount],"Convert-SuperSynth")
-    elif method=="clinical":
-        image=models.runtime_id();super_ok,clinical_ok=models.probe_runtime(image)
-        if not image or not clinical_ok: raise RuntimeError("Prepare shared FreeSurfer 8.2 runtime first")
+    elif method in CLINICAL_METHODS:
+        image,args,entry=clinical_invocation(method,fs7,src,sid,threads)
         runtime_image=used_image=image
-        execute(image,["recon-all-clinical.sh","-i",src,"-subjid",sid,"-threads",threads,"-sdir","/subjects"],
-                [mount(path,src),*common],"Recon-all-clinical")
+        mounts=[mount(path,src),*common]
+        if method=="clinical_fs74": mounts.append(mount(CODE/"scripts"/"clinical_fs74.py","/pacni-clinical.py"))
+        execute(image,args,mounts,"Recon-all-clinical",entry)
         log=folder/"scripts"/"recon-all-clinical.log"
         if not log.is_file() or "All done!" not in log.read_text(errors="replace") or (folder/"scripts"/"IsRunning.lh+rh").exists():
             raise RuntimeError("Clinical reconstruction completion not confirmed")
-    if method!="clinical":
+    if method not in CLINICAL_METHODS:
         t1=path if method=="native" else generated/"T1.nii.gz"
         if method!="native":
             g=sr.nifti_info(t1)
@@ -301,6 +313,8 @@ def run(job, meta, shared):
             "morphometry":morphology,"pacni":None,"features":None,
             "status":"pacni_blocked","structural_qc":"fail",
             "note":"Research only. PACNI is a pace score, not age in years. Synthetic/clinical inputs are not validated for longitudinal clinical use."}
+    if method=="clinical_fs74":
+        report["clinical_parameters"]=json.loads((folder/"scripts"/"pacni-clinical-exp2.json").read_text(encoding="utf-8"))
     if method in SYNTHETIC_METHODS:
         report["reconstruction_geometry"]=g
     if method in SUPER_METHODS:

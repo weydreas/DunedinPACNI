@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 CODE=Path(__file__).resolve().parents[1]
 ID=re.compile(r"[0-9a-f]{32}\Z")
-METHODS={"native","synthsr","supersynth","supersynth_isolated","clinical"}
+METHODS={"native","synthsr","supersynth","supersynth_isolated","clinical","clinical_fs74"}
 
 
 def report_type(r):

@@ -19,7 +19,7 @@ def mark(job,method,stage):
         pass  # Monitoring must not prevent processing.
 
 def snapshot(job,meta):
-    if meta.get("kind")=="model" or meta.get("method") not in ("native","supersynth","supersynth_isolated","synthsr","clinical"):
+    if meta.get("kind")=="model" or meta.get("method") not in ("native","supersynth","supersynth_isolated","synthsr","clinical","clinical_fs74"):
         return None
     plan=stages(meta["method"])
     stage=None
