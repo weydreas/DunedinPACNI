@@ -421,6 +421,40 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(server.read(self.store.reports/(id+".json"))["reconstruction"]["sha256"],info["sha256"])
             with self.assertRaises(ValueError):self.store.open_reconstruction(id)
 
+    def test_clinical_blocked_retains_derivative_and_optional_workspace(self):
+        import gzip
+        data=gzip.compress(b"synthetic clinical fixture")
+        for method in ("clinical","clinical_fs74"):
+            for keep in (False,True):
+                self.request.update(method=method,retain_reconstruction=True,retain_clinical_work=keep)
+                j=self.create();id=j["id"];folder=self.store.job(id)
+                self.store.upload(id,1,4,io.BytesIO(b"data"))
+                with mock.patch.object(self.store,"launch"): meta=self.store.start(id)
+                def complete(*args,**kwargs):
+                    for name in ("generated","subjects","scoring","logs","converted"):
+                        (folder/name).mkdir()
+                    (folder/"generated"/"T1.nii.gz").write_bytes(data)
+                    (folder/"subjects"/"reconstruction.fixture").write_bytes(b"working data")
+                    server.write(folder/"report.json",{"id":id,"status":"pacni_blocked","method":method,
+                        "study_id":j["study_id"],"exam_date":j["exam_date"],"finished_utc":server.now(),
+                        "reconstruction_geometry":{"shape":[16,16,16],"voxel_mm":[1,1,1]}})
+                    return mock.Mock(returncode=0)
+                with mock.patch.object(server.subprocess,"run",side_effect=complete),mock.patch.object(server,"no_active_job_container"):
+                    self.store.worker(folder,meta)
+                report=server.read(self.store.reports/(id+".json"))
+                self.assertEqual(report["status"],"pacni_blocked")
+                self.assertEqual(report.get("clinical_work_retained",False),keep)
+                self.assertEqual(server.read(folder/"job.json")["scratch_removed"],not keep)
+                self.assertEqual((folder/"subjects").exists(),keep)
+                self.assertFalse((folder/"input").exists());self.assertFalse((folder/"converted").exists())
+                summary=next(r for r in self.store.list()["reports"] if r["id"]==id)
+                self.assertEqual(summary["reconstruction"]["filename"],method+"-"+id+".nii.gz")
+                f,info=self.store.open_reconstruction(id)
+                with f:self.assertEqual(f.read(),data)
+                self.store.delete_reconstruction(id,"DELETE")
+                self.assertEqual((folder/"subjects").exists(),keep)
+                self.assertFalse((folder/"reconstruction.nii.gz").exists())
+
     def test_retention_failure_preserves_scratch(self):
         self.request.update(method="supersynth",retain_reconstruction=True)
         j=self.create();id=j["id"];folder=self.store.job(id)
