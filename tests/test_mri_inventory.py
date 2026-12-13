@@ -364,15 +364,18 @@ $("series").value="0";renderInventory();
 assert.equal($("series").value,"0");
 const rows=$("inventory").children[0].children[1].children;
 assert.equal(rows.length,3);
-const actions=row=>row.children[3].children.at(-1).children;
+const actions=row=>row.children[3].children.find(n=>n.className==="series-actions").children;
+const tags=row=>row.children[3].children.find(n=>n.className==="series-tags")?.children.map(n=>n.textContent)||[];
 assert.deepEqual(actions(rows[0]).map(b=>b.textContent),["Отменить"]);
 assert.equal(actions(rows[0])[0].attrs["aria-pressed"],"true");
 assert.equal(actions(rows[2])[0].attrs["aria-pressed"],"false");
 assert.deepEqual(actions(rows[1]).map(b=>b.textContent),["Открыть","Отчёт","Удалить с VDS"]);
 assert.deepEqual(actions(rows[2]).map(b=>b.textContent),["Выбрать"]);
 assert.equal(rows[1].className,"derived-child");
-assert.equal(rows[1].children[0].children[2].textContent,"Синтетические данные");
-assert.equal(rows[2].children[0].children[1].textContent,"Синтетические данные");
+assert.deepEqual(tags(rows[1]),["Синтетические данные"]);
+assert.deepEqual(tags(rows[2]),["Синтетические данные"]);
+assert.ok(!rows[1].children[0].children.some(n=>n.className==="synthetic-tag"));
+
 for(const b of actions(rows[1]))b.click();
 assert.deepEqual(calls,[[id,"view"],[id,"open"],[id,"delete"]]);
 // Selecting from the table, cancelling, and dropdown selection share one state.
@@ -394,6 +397,7 @@ const grouped=$("inventory").children[0].children[1].children;
 assert.deepEqual(grouped.map(r=>r.children[0].children[0].textContent),["original","SuperSynth · "+repeat.id.slice(0,8),"SuperSynth · "+id.slice(0,8),"second original","SuperSynth · "+second.id.slice(0,8),"synthetic local","SuperSynth · "+unknown.id.slice(0,8),"SuperSynth · "+stale.id.slice(0,8)]);
 assert.equal(grouped[6].className,"derived-unlinked");assert.equal(grouped[7].className,"derived-unlinked");
 assert.notEqual(artifactSignature([report]),artifactSignature([stale]));
+assert.notEqual(artifactSignature([report]),artifactSignature([{...report,flair_status:"applied"}]));
 catalog=null;renderInventory();
 assert.equal($("inventory").children[0].children[1].children.filter(r=>r.className==="derived-child").length,0);
 choices.splice(1,1);
@@ -407,6 +411,9 @@ assert.deepEqual(actions(original).map(b=>b.textContent),["Открыть","От
 assert.equal(actions(original)[0].disabled,false);
 state.sources[0].view=null;renderInventory();
 assert.equal(actions($("inventory").children[0].children[1].children[0])[0].disabled,true);
+state.reports=[report];state.sources=[];
+report.flair_status="applied";renderInventory();assert.deepEqual(tags($("inventory").children[0].children[1].children[1]),["Синтетические данные","3D FLAIR"]);
+report.flair_status="unverified";renderInventory();assert.deepEqual(tags($("inventory").children[0].children[1].children[1]),["Синтетические данные"]);
 `);view(assert);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
@@ -428,6 +435,7 @@ assert.equal(view({...job,state:"pacni_blocked"}).value,undefined);
 assert.equal(view({...job,state:"failed"}).active,undefined);
 assert.equal(view({...job,state:"interrupted"}).active,undefined);
 assert.equal(view({...job,state:"uploading"}),null);
+assert.equal(view({...job,state:"queued"}).label,"В очереди");
 assert.equal(view({...job,kind:"model"}),null);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
@@ -505,7 +513,7 @@ const run=new Function("assert",String.raw`
 let handler,uploading=false,scanning=false,catalogBusy=false,exporting=false,catalogSaved=true,pendingFolder=null,currentReport=null,selectedJob="";
 const studyId="a".repeat(32),catalogId="b".repeat(32),pId="c".repeat(32),fId="d".repeat(32),date="2020-01-01",folder={name:"fixture"};
 const file={size:5,lastModified:1};
-const primary={series_id:pId,selectable:true,contrast:"T1",exam_date:date,format:"nifti",extension:".nii.gz"};
+const primary={series_id:pId,selectable:true,contrast:"T1",acquisition:"3D",voxel_mm:[1,1,1],exam_date:date,format:"nifti",extension:".nii.gz"};
 const flair={series_id:fId,label:"FLAIR",selectable:true,contrast:"FLAIR",acquisition:"3D",exam_date:date,format:"nifti",extension:".nii.gz",voxel_mm:[1,1,1.2],thickness_mm:1.2,handles:[{getFile:async()=>file}],snapshots:[file]};
 const choices=[primary,flair,{...flair,series_id:"e".repeat(32),acquisition:"2D"},{...flair,series_id:"f".repeat(32),synthetic:true},{...flair,series_id:"1".repeat(32),exam_date:"2020-02-01"}];
 const catalog={catalog_id:catalogId,homogeneity:"single_study",series:choices};
@@ -532,6 +540,11 @@ return (async()=>{
  assert.deepEqual(calls[1],["upload","flair",1,5]);assert.equal(calls[2][0],"/api/start/job");assert.match(confirmation,/одному человеку/);
  state.sources.push({study_id:studyId,catalog_id:catalogId,series_id:fId,extension:".nii.gz",bytes:5,count:1});
  calls=[];await handler();assert.equal(calls[0][1].flair.reuse_source,true);assert.equal(calls.length,2);
+ $("batchMethod2").value="synthsr";$("batchMethod3").value="supersynth_isolated";$("retain").checked=true;enabled();assert.equal($("run").disabled,false);assert.match($("run").textContent,/Запустить серию/);
+ calls=[];await handler();assert.deepEqual(calls[0][1].batch_methods,[{method:"native",retain_reconstruction:false},{method:"synthsr",retain_reconstruction:true},{method:"supersynth_isolated",retain_reconstruction:true}]);assert.match(confirmation,/последовательных/);assert.equal(calls.length,2);
+ primary.voxel_mm=[1,1,5];enabled();assert.equal($("run").disabled,true);primary.voxel_mm=[1,1,1];
+ state.jobs.push({state:"queued"});enabled();assert.equal($("run").disabled,true);assert.equal($("queueResume").hidden,false);state.jobs=[];
+ $("batchMethod2").value="native";enabled();assert.equal($("run").disabled,true);$("batchMethod2").value="";$("batchMethod3").value="";
  $("method").value="clinical_fs74";enabled();assert.equal($("flairRefine").disabled,true);assert.equal($("flairRefine").checked,false);assert.equal($("consent").checked,false);assert.match($("run").textContent,/без PACNI/);
 })();
 `);run(assert).catch(e=>{console.error(e);process.exitCode=1;});
