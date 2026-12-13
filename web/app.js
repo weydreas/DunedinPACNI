@@ -1,7 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
 let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
-let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",renderedSources="",pendingFolder=null,processingJob="";
+let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",renderedSources="",pendingFolder=null;
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
 const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",supersynth_isolated:"SuperSynth Standalone · EXP1",clinical:"Recon-all-clinical"};
@@ -261,7 +261,7 @@ function clearStudy(){
   clear("series");$("series").add(new Option("Выберите папку или каталог",""));$("series").value="";
   for(const id of ["sourceInfo","catalogStatus","selectionInfo","uploadText","saved"])$(id).textContent="";
   $("exam").value="";$("contrast").value="";$("method").value="supersynth";$("consent").checked=false;$("retain").checked=false;
-  $("upload").hidden=true;$("upload").value=0;processingJob="";$("processing").hidden=true;
+  $("upload").hidden=true;$("upload").value=0;
   $("localReports").textContent="Подключите папку.";
   currentReport=null;$("detail").hidden=true;clear("metrics");$("detailTitle").textContent="";
   // No server mutation, no job cancellation and no disk writes.
@@ -269,7 +269,7 @@ function clearStudy(){
 }
 function showRegisteredCatalog(saved){
   if(!saved||!validId(saved.study_id)||!validId(saved.catalog_id)||!Array.isArray(saved.series))throw Error("Некорректный зарегистрированный каталог");
-  pendingFolder=null;folder=null;studyId=saved.study_id;$("upload").hidden=true;$("uploadText").textContent="";$("processing").hidden=true;catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
+  pendingFolder=null;folder=null;studyId=saved.study_id;$("upload").hidden=true;$("uploadText").textContent="";catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
   choices=saved.series.map((s,i)=>({...s,label:"Серия "+(i+1)+" · "+s.format.toUpperCase()+" · "+s.series_id.slice(0,8)}));
   $("folder").textContent=": зарегистрированный каталог · "+displayDate(catalogDate)+" · МРТ мозга"+(saved.patient_code?" · ID "+saved.patient_code.slice(0,12):"");
   $("sourceInfo").textContent="Для расчёта из сохранённого оригинала подключать локальную папку не нужно. Для новых серий и локального экспорта подключите папку.";
@@ -338,7 +338,7 @@ async function openFolder(expected=null,provided=null,reindex=false){
       if(identity.study_id!==expected.study_id)throw Error("Это другая папка. Выберите исходную папку зарегистрированного исследования.");
     }
   }catch(e){scanning=false;enabled();if(e.name==="AbortError")return;throw e;}
-  pendingFolder=null;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;$("upload").hidden=true;$("uploadText").textContent="";$("processing").hidden=true;studyId=null;choices=[];clear("series");clear("inventory");
+  pendingFolder=null;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;$("upload").hidden=true;$("uploadText").textContent="";studyId=null;choices=[];clear("series");clear("inventory");
   if(!expected)$("catalogSelect").value="";
   $("inventoryPanel").hidden=true;$("catalogStatus").textContent="";$("selectionInfo").textContent="";$("exam").value="";$("contrast").value="";$("consent").checked=false;$("retain").checked=false;
   $("folder").textContent=": подключено "+folder.name;clear("localReports");enabled();
@@ -526,7 +526,7 @@ $("run").addEventListener("click",safe(async()=>{
     if(stored){
       if(!confirm("Использовать сохранённый оригинал на VDS без повторной передачи?"))return;
       const job=await api("/api/job",{...request,count:stored.count,bytes:stored.bytes});
-      selectedJob=job.id;processingJob=job.id;await api("/api/start/"+job.id,{});
+      selectedJob=job.id;await api("/api/start/"+job.id,{});
       $("upload").hidden=true;$("uploadText").textContent="Расчёт запущен из сохранённого оригинала без повторной загрузки.";
       return;
     }
@@ -535,9 +535,9 @@ $("run").addEventListener("click",safe(async()=>{
     if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==(request.method==="supersynth_isolated"?"supersynth":request.method)?" Метод отличается от рекомендации каталога.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS до отдельного удаления.":"")+(request.retain_source?" Оригинал останется на VDS до отдельного удаления.":"")))return;
     $("upload").hidden=false;$("upload").value=0;
     const job=await api("/api/job",{...request,count:files.length,bytes:total});
-    selectedJob=job.id;processingJob=job.id;let previous=0;
+    selectedJob=job.id;let previous=0;
     for(let i=0;i<files.length;i++){await uploadFile(job.id,i+1,files[i],previous,total);previous+=files[i].size;}
-    await api("/api/start/"+job.id,{});$("upload").value=100;$("uploadText").textContent="Передача завершена. Расчёт запущен на сервере.";
+    await api("/api/start/"+job.id,{});$("upload").value=100;$("upload").hidden=true;$("uploadText").textContent="Передача завершена. Расчёт запущен на сервере.";
   }finally{uploading=false;await refresh();enabled();}
 }));
 function table(parent,headers,rows){
@@ -586,7 +586,7 @@ async function refresh(){
   $("jobs").value=state.jobs.some(x=>x.id===old)?old:(state.active||state.jobs[0]?.id||"");selectedJob=$("jobs").value;
   $("active").textContent=state.interrupted?"Есть прерванная задача. Проверьте контейнеры, затем удалите её.":state.active?"Активная задача: "+state.active:"Нет активной задачи";
   if(currentReport?.serverCopy&&!state.reports.some(r=>r.id===currentReport.id)){currentReport=null;$("detail").hidden=true;}
-  enabled();renderProcessingProgress();await jobOutput();
+  enabled();await jobOutput();
   const model=state.jobs.find(x=>x.kind==="model"&&x.action==="status"&&x.state!=="running");
   if(model&&model.id!==modelOutputId){$("modelOutput").textContent=(await api("/api/output/"+model.id)).output;modelOutputId=model.id;}
   if(!model){$("modelOutput").textContent="Нажмите «Проверить модели».";modelOutputId="";}
@@ -687,10 +687,6 @@ function renderPipelinePanel(id,j){
     const p=node("progress");p.setAttribute("aria-label","Текущий этап выполняется; точный процент неизвестен");panel.append(p);
   }
   panel.append(node("p",v.detail));
-}
-function renderProcessingProgress(){
-  const local=studyId?(state.jobs.find(j=>j.id===state.active&&j.study_id===studyId)||state.jobs.find(j=>j.id===processingJob&&j.study_id===studyId)):null;
-  renderPipelinePanel("processing",local);
 }
 
 async function jobOutput(){
