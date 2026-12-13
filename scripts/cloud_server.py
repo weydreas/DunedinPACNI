@@ -406,6 +406,17 @@ class Store:
                          capture_output=True,text=True,timeout=25)
         if r.returncode or r.stdout.strip():raise ValueError("Resolve active cloud containers before resuming")
         folder=self.job(id)
+        if shutil.disk_usage(self.root).free < 15*1024**3+(MAX_RECONSTRUCTION if meta["retain_reconstruction"] else 0):
+            raise ValueError("Insufficient disk to start queued experiment")
+        expected=meta.get("batch_input_hashes")
+        if not isinstance(expected,dict):raise ValueError("Missing queued input manifest")
+        actual={}
+        for relative,part in (("input",meta),("flair/input",meta.get("flair"))):
+            if part is None:continue
+            for i in range(1,part["count"]+1):
+                name=relative+"/"+f"{i:06d}"+part["extension"]
+                actual[name]=digest(folder/name)
+        if actual!=expected:raise ValueError("Queued input digest mismatch; delete and replan")
         meta.update(state="running",started_utc=now());write(folder/"job.json",meta)
         self.active=id;self.launch(folder,meta)
         return meta
@@ -433,6 +444,7 @@ class Store:
                     child.pop(key,None)
                 child.update(item,id=id,state="batch_staging",batch_id=meta["id"],batch_index=index,batch_total=len(plan))
                 write(dest/"job.json",child)
+                hashes={}
                 for relative,part in (("input",meta),("flair/input",meta.get("flair"))):
                     if part is None:continue
                     target=dest/relative;target.mkdir(parents=True,mode=0o700)
@@ -440,7 +452,8 @@ class Store:
                         name=f"{i:06d}"+part["extension"];src=folder/relative/name;dst=target/name
                         expected=digest(src);shutil.copyfile(src,dst);dst.chmod(0o600)
                         if digest(dst)!=expected:raise ValueError("Queued input copy failed verification")
-                child["state"]="queued";write(dest/"job.json",child)
+                        hashes[relative+"/"+name]=expected
+                child.update(state="queued",batch_input_hashes=hashes);write(dest/"job.json",child)
             return children
         except BaseException:
             for id in children:shutil.rmtree(self.jobs/id)
