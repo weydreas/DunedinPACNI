@@ -335,7 +335,8 @@ const assert=require("node:assert/strict");
 const fs=require("node:fs");
 const code=fs.readFileSync(process.argv[1],"utf8");
 const start=code.indexOf("function sourceFor("),end=code.indexOf("function displayDate(",start);
-assert.ok(start>=0&&end>start);
+const selectStart=code.indexOf("function selectSeries()"),selectEnd=code.indexOf('$("series").addEventListener("change",selectSeries);',selectStart);
+assert.ok(start>=0&&end>start&&selectStart>=0&&selectEnd>selectStart);
 const view=new Function("assert",String.raw`
 const id="a".repeat(32),studyId="b".repeat(32),other="c".repeat(32);
 const reconstruction={available:true,bytes:1024,filename:"supersynth-"+id+".nii.gz"};
@@ -348,15 +349,15 @@ const choices=[{label:"original",series_id:seriesId,format:"dicom",count:2,contr
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
 const methodNames={supersynth:"SuperSynth"},agentLabels={unknown:"Без отметки о контрасте"},inventoryQuality={native_candidate:"HQ",unknown:"unknown"},inventoryReasons={high_resolution:"HQ",derived_source:"derived"};
 let renderedArtifacts="",renderedSources="",folder={},scanning=false,uploading=false,catalogBusy=false,exporting=false;
-let calls=[],selected=0;
-function selectSeries(){selected++}
+let calls=[],catalogDate="2015-07-11";
+function enabled(){}
 function safe(fn){return fn}
 function artifactAction(id,action){calls.push([id,action])}
-function node(tag,text){return {tag,textContent:text,children:[],options:[],value:"",append(...x){this.children.push(...x)},prepend(...x){this.children.unshift(...x)},add(x){this.options.push(x)},addEventListener(_,fn){this.click=fn}}}
+function node(tag,text){return {tag,textContent:text,children:[],options:[],value:"",dataset:{},attrs:{},append(...x){this.children.push(...x)},prepend(...x){this.children.unshift(...x)},add(x){this.options.push(x)},addEventListener(_,fn){this.click=fn},setAttribute(k,v){this.attrs[k]=v},querySelectorAll(selector){assert.equal(selector,"[data-series-choice]");const collect=n=>[...(n.dataset.seriesChoice!==undefined?[n]:[]),...n.children.flatMap(collect)];return collect(this)}}}
 const elems=new Map(),$=id=>{if(!elems.has(id))elems.set(id,node(id));return elems.get(id)};
 function clear(id){$(id).children=[];$(id).options=[];$(id).value=""}
 function Option(label,value){this.label=label;this.value=value}
-`+code.slice(start,end)+String.raw`
+`+code.slice(selectStart,selectEnd)+code.slice(start,end)+String.raw`
 assert.deepEqual(studyArtifacts(state.reports,studyId),[report]);
 for(const method of ["clinical","clinical_fs74"]){const clinical={...report,method,status:"pacni_blocked"};assert.deepEqual(studyArtifacts([clinical],studyId),[clinical]);}
 $("series").value="0";renderInventory();
@@ -364,14 +365,27 @@ assert.equal($("series").value,"0");
 const rows=$("inventory").children[0].children[1].children;
 assert.equal(rows.length,3);
 const actions=row=>row.children[3].children.at(-1).children;
-assert.deepEqual(actions(rows[0]).map(b=>b.textContent),["Выбрать"]);
-assert.deepEqual(actions(rows[1]).map(b=>b.textContent),["Открыть","Выбрать","Удалить с VDS"]);
+assert.deepEqual(actions(rows[0]).map(b=>b.textContent),["Отменить"]);
+assert.equal(actions(rows[0])[0].attrs["aria-pressed"],"true");
+assert.equal(actions(rows[2])[0].attrs["aria-pressed"],"false");
+assert.deepEqual(actions(rows[1]).map(b=>b.textContent),["Открыть","Отчёт","Удалить с VDS"]);
 assert.deepEqual(actions(rows[2]).map(b=>b.textContent),["Выбрать"]);
 assert.equal(rows[1].className,"derived-child");
 assert.equal(rows[1].children[0].children[2].textContent,"Синтетические данные");
 assert.equal(rows[2].children[0].children[1].textContent,"Синтетические данные");
 for(const b of actions(rows[1]))b.click();
 assert.deepEqual(calls,[[id,"view"],[id,"open"],[id,"delete"]]);
+// Selecting from the table, cancelling, and dropdown selection share one state.
+$("consent").checked=true;$("retain").checked=true;$("retainClinicalWork").checked=true;
+actions(rows[0])[0].click();assert.equal($("series").value,"");assert.equal($("contrast").value,"");
+assert.equal($("consent").checked,false);assert.equal($("retain").checked,false);assert.equal($("retainClinicalWork").checked,false);
+assert.equal(actions(rows[0])[0].textContent,"Выбрать");
+actions(rows[2])[0].click();assert.equal($("series").value,"1");assert.equal(actions(rows[2])[0].textContent,"Отменить");
+actions(rows[0])[0].click();assert.equal($("series").value,"0");assert.equal(actions(rows[2])[0].textContent,"Выбрать");
+assert.equal(actions(rows[0])[0].textContent,"Отменить");
+$("series").value="1";selectSeries();assert.equal(actions(rows[0])[0].attrs["aria-pressed"],"false");assert.equal(actions(rows[2])[0].attrs["aria-pressed"],"true");
+uploading=true;actions(rows[0])[0].click();assert.equal($("series").value,"1");uploading=false;
+$("series").value="0";selectSeries();$("consent").checked=true;renderInventory();assert.equal($("series").value,"0");assert.equal($("consent").checked,true);
 const otherOriginal={...choices[0],label:"second original",series_id:seriesId2};
 choices.splice(1,0,otherOriginal);
 const repeat={...report,id:"4".repeat(32)},second={...report,id:"5".repeat(32),source_series:{catalog_id:catalogId,series_id:seriesId2}},unknown={...report,id:"6".repeat(32),source_series:undefined},stale={...report,id:"7".repeat(32),source_series:{catalog_id:"8".repeat(32),series_id:seriesId}};
@@ -389,7 +403,7 @@ assert.equal($("series").value,"0");
 catalog={catalog_id:catalogId};state.sources=[{study_id:studyId,catalog_id:catalogId,series_id:seriesId,bytes:1024,count:2,view:{bytes:512}}];
 renderInventory();
 const original=$("inventory").children[0].children[1].children[0];
-assert.deepEqual(actions(original).map(b=>b.textContent),["Открыть","Выбрать","Удалить с VDS"]);
+assert.deepEqual(actions(original).map(b=>b.textContent),["Открыть","Отменить","Удалить с VDS"]);
 assert.equal(actions(original)[0].disabled,false);
 state.sources[0].view=null;renderInventory();
 assert.equal(actions($("inventory").children[0].children[1].children[0])[0].disabled,true);
