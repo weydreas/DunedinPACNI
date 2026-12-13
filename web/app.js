@@ -21,7 +21,7 @@ const viewerTabs=new Map();
 let activeTab="local";
 function tab(name){
   activeTab=name;
-  for(const n of ["local","reports","models"]){$(n).hidden=n!==name;}
+  for(const n of ["local","reports","models","help"]){$(n).hidden=n!==name;}
   for(const [id,v] of viewerTabs)v.panel.hidden=id!==name;
   for(const b of document.querySelectorAll("[data-tab]")) b.classList.toggle("selected",b.dataset.tab===name);
 }
@@ -76,7 +76,19 @@ function enabled(){
   $("series").disabled=scanning||uploading||catalogBusy;
   for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
   $("save").disabled=scanning||uploading||catalogBusy||exporting||!currentReport||!folder||studyId!==currentReport.study_id;
-  const retainable=["supersynth","supersynth_isolated","synthsr","clinical","clinical_fs74"].includes($("method").value);
+  const methods=[$("method").value,$("batchMethod2").value,$("batchMethod3").value].filter(Boolean);
+  const batchable=["native","synthsr","supersynth_isolated"];
+  const queued=state.jobs.some(j=>j.state==="queued");
+  const batch=methods.length>1;
+  const validBatch=!batch||(methods.every(m=>batchable.includes(m))&&new Set(methods).size===methods.length&&catalogSaved);
+  const planLocked=scanning||uploading||catalogBusy||!!state.active||queued||state.interrupted;
+  for(const n of [2,3]){
+    $("batchRow"+n).hidden=!$("batchMethod"+n).value;
+    $("batchMethod"+n).disabled=planLocked;$("batchRemove"+n).disabled=planLocked;
+  }
+  $("batchAdd").disabled=planLocked||!batchable.includes(methods[0])||methods.length>=3||!validBatch;
+  $("batchAdd").hidden=!batchable.includes(methods[0])&&!batch;
+  const retainable=methods.some(m=>["supersynth","supersynth_isolated","synthsr","clinical","clinical_fs74"].includes(m));
   $("retain").disabled=!retainable||scanning||uploading||catalogBusy;
   if(!retainable)$("retain").checked=false;
   const clinical=["clinical","clinical_fs74"].includes($("method").value);
@@ -108,15 +120,34 @@ function enabled(){
   $("flairSeriesLabel").hidden=!$("flairRefine").checked;
   $("flairSeries").disabled=!$("flairRefine").checked||scanning||uploading||catalogBusy;
   $("flairStatus").textContent=clinical?"Clinical: уточнение 3D FLAIR пока не поддерживается; доступна морфометрия без PACNI.":!supported?"Для PACNI зарегистрируйте каталог и выберите измеренное T1.":!eligible.length?"Подходящий измеренный 3D FLAIR той же даты (до 1,5 мм) не найден.":$("flairRefine").checked?"Подтвердите, что T1 и FLAIR относятся к одному человеку и одному обследованию.":"Без уточнения доступна только морфометрия.";
-  $("run").textContent=$("flairRefine").checked?"Рассчитать DunedinPACNI":"Реконструкция и морфометрия (без PACNI)";
-  $("run").disabled=Boolean(($("flairRefine").checked&&(!paired||(!sourceFor(paired)&&!paired.handles?.length)))||scanning||catalogBusy||!chosen?.selectable||state.active||state.interrupted||uploading||(!stored&&!chosen?.handles?.length)||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
-  for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||state.interrupted||uploading||scanning||catalogBusy);
+  const nativeOK=!!chosen?.selectable&&chosen.contrast==="T1"&&chosen.acquisition==="3D"&&Array.isArray(chosen.voxel_mm)&&chosen.voxel_mm.every(v=>Number.isFinite(v)&&v>0&&v<=1.5)&&(chosen.thickness_mm||0)<=1.5;
+  const batchOK=!batch||(validBatch&&chosen?.contrast==="T1"&&$("contrast").value==="T1"&&chosen.exam_date===$("exam").value&&catalog?.homogeneity!=="mixed"&&(!methods.includes("native")||nativeOK));
+  $("batchHint").textContent=batch?(!batchOK?"Для серии нужны разные методы, зарегистрированное T1 одной даты; Recon-all требует измеренное 3D T1 до 1,5 мм.":"Одна пара входных серий и общая настройка FLAIR; методы выполняются последовательно."):"Добавьте ещё метод для последовательного эксперимента.";
+  $("run").textContent=batch?"Запустить серию ("+methods.length+") · "+($("flairRefine").checked?"PACNI":"без PACNI"):$("flairRefine").checked?"Рассчитать DunedinPACNI":"Реконструкция и морфометрия (без PACNI)";
+  $("queueResume").hidden=!queued||!!state.active||!!state.interrupted;
+  $("queueResume").disabled=planLocked&&(!queued||!!state.active||!!state.interrupted||uploading||catalogBusy||scanning);
+  $("run").disabled=Boolean(!batchOK||queued||($("flairRefine").checked&&(!paired||(!sourceFor(paired)&&!paired.handles?.length)))||scanning||catalogBusy||!chosen?.selectable||state.active||state.interrupted||uploading||(!stored&&!chosen?.handles?.length)||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
+  for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||queued||state.interrupted||uploading||scanning||catalogBusy);
   const j=state.jobs.find(x=>x.id===$("jobs").value);
   $("discard").disabled=!j||j.state==="running"||uploading||catalogBusy||exporting;
   $("remove").disabled=!currentReport||state.active===currentReport.id||catalogBusy||exporting;
 }
 for(const id of ["exam","contrast","series","consent","method"])$(id).addEventListener("change",enabled);
-for(const id of ["flairRefine","flairSeries"])$(id).addEventListener("change",()=>{$("consent").checked=false;enabled();});
+for(const id of ["flairRefine","flairSeries","batchMethod2","batchMethod3"])$(id).addEventListener("change",()=>{$("consent").checked=false;enabled();});
+$("batchAdd").addEventListener("click",()=>{
+  if($("batchAdd").disabled)return;
+  const methods=[$("method").value,$("batchMethod2").value,$("batchMethod3").value];
+  const next=["native","synthsr","supersynth_isolated"].find(m=>!methods.includes(m));
+  if(!next)return;
+  $(!$("batchMethod2").value?"batchMethod2":"batchMethod3").value=next;
+  $("consent").checked=false;enabled();
+});
+for(const n of [2,3])$("batchRemove"+n).addEventListener("click",()=>{
+  if($("batchRemove"+n).disabled)return;
+  if(n===2)$("batchMethod2").value=$("batchMethod3").value;
+  $("batchMethod3").value="";$("consent").checked=false;enabled();
+});
+$("method").addEventListener("change",()=>{$("consent").checked=false;enabled();});
 async function privateDir(){if(!folder)throw Error("Подключите локальную папку.");return folder.getDirectoryHandle("DunedinPACNI",{create:true});}
 async function writeFile(dir,name,text){
   const h=await dir.getFileHandle(name,{create:true});
@@ -142,7 +173,8 @@ function selectSeries(){
   const c=$( "series").value===""?null:choices[Number($("series").value)];
   $("exam").value=c?.exam_date||catalogDate||"";
   $("contrast").value=c&&c.contrast!=="unknown"?c.contrast:"";
-  $("method").value=c?.recommendation||"supersynth";
+  $("method").value=c?.recommendation==="supersynth"?"supersynth_isolated":c?.recommendation||"supersynth_isolated";
+  $("batchMethod2").value="";$("batchMethod3").value="";
   $("selectionInfo").textContent=c?[
     inventoryReasons[c.reason],c.exam_date?"Дата из заголовка / sidecar":catalogDate?"Дата предложена по метаданным исследования; подтвердите": "Дата не определена; укажите по оригиналу",
     "Контраст: "+agentLabels[c.agent],c.synthetic?"Синтетическая серия: повторный расчёт как оригинала недоступен.":"Сигнал и дату подтвердите; метод можно изменить."
@@ -186,7 +218,7 @@ function artifactParent(r){
   const matches=choices.filter(c=>!c.synthetic&&c.series_id===source.series_id);
   return matches.length===1?matches[0]:null;
 }
-function artifactSignature(reports){return JSON.stringify(reports.map(r=>[r.id,r.reconstruction,r.reconstruction_geometry,r.source_series]));}
+function artifactSignature(reports){return JSON.stringify(reports.map(r=>[r.id,r.reconstruction,r.reconstruction_geometry,r.source_series,r.flair_status]));}
 function syncSeriesSelection(){
   const selected=$("series").value;
   for(const btn of $("inventory").querySelectorAll("[data-series-choice]")){
@@ -215,7 +247,6 @@ function renderInventory(){
     const a=node("td"),b=node("td"),g=node("td"),q=node("td");
     a.append(node("strong",c.label));
     const stored=sourceFor(c);
-    if(c.synthetic){const badge=node("span","Синтетические данные");badge.className="synthetic-tag";a.append(badge);}
     a.append(node("p",c.exam_date||"Дата неизвестна"),node("p",(c.handles?.length??c.count)+" файл(ов)"+(Number.isFinite(c.size??c.size_bytes)?" · "+((c.size??c.size_bytes)/1024**2).toFixed(1)+" МиБ":" · размер неизвестен")));
     a.append(node("p",stored?"На VDS · "+(stored.bytes/1024**2).toFixed(1)+" МиБ (оригинал)":"Оригинал на VDS не сохранён"));
     if(stored?.view)a.append(node("p","Том для просмотра · "+(stored.view.bytes/1024**2).toFixed(1)+" МиБ"));
@@ -234,6 +265,7 @@ function renderInventory(){
       const del=node("button","Удалить с VDS");del.type="button";del.className="danger";
       del.addEventListener("click",safe(()=>sourceAction(stored,"delete")));actions.append(del);
     }
+    if(c.synthetic){const tags=node("div");tags.className="series-tags";const badge=node("span","Синтетические данные");badge.className="synthetic-tag";tags.append(badge);q.append(tags);}
     row.append(a,b,g,q);tbody.append(row);
     for(const r of linked.get(c)||[])renderArtifact(r,c);
   });
@@ -244,7 +276,6 @@ function renderInventory(){
     if(parent)a.className="derived-branch";
     a.append(node("strong",methodNames[r.method]+" · "+r.id.slice(0,8)));
     a.append(node("p",parent?"Из исходной серии: "+parent.label:"Исходная серия не подтверждена в этом каталоге"));
-    const badge=node("span","Синтетические данные");badge.className="synthetic-tag";a.append(badge);
     a.append(node("p",r.exam_date),node("p","На VDS · "+(r.reconstruction.bytes/1024**2).toFixed(1)+" МиБ"));
     b.append(node("strong","T1 / синтез"),node("p","Контраст не применим"));
     const geo=r.reconstruction_geometry;
@@ -255,7 +286,9 @@ function renderInventory(){
       const btn=node("button",label);btn.type="button";if(action==="delete")btn.className="danger";
       btn.addEventListener("click",safe(()=>artifactAction(r.id,action)));actions.append(btn);
     }
-    q.append(actions);row.append(a,b,g,q);tbody.append(row);
+    const tags=node("div");tags.className="series-tags";const badge=node("span","Синтетические данные");badge.className="synthetic-tag";tags.append(badge);
+    if(r.flair_status==="applied"){const tag=node("span","3D FLAIR");tag.className="flair-tag";tag.title="FLAIR применён при уточнении поверхностей для отчёта, а не при синтезе этого тома";tags.append(tag);}
+    q.append(actions,tags);row.append(a,b,g,q);tbody.append(row);
   }
   renderedArtifacts=artifactSignature(artifacts);renderedSources=JSON.stringify((state.sources||[]).filter(s=>s.study_id===studyId));
   tableEl.append(tbody);$("inventory").append(tableEl);
@@ -307,7 +340,7 @@ function clearStudy(){
   clear("inventory");$("inventoryPanel").hidden=true;
   clear("series");$("series").add(new Option("Выберите папку или каталог",""));$("series").value="";
   for(const id of ["sourceInfo","catalogStatus","selectionInfo","uploadText","saved"])$(id).textContent="";
-  $("exam").value="";$("contrast").value="";$("method").value="supersynth";$("consent").checked=false;$("retain").checked=false;
+  $("exam").value="";$("contrast").value="";$("method").value="supersynth_isolated";$("batchMethod2").value="";$("batchMethod3").value="";$("consent").checked=false;$("retain").checked=false;
   $("upload").hidden=true;$("upload").value=0;
   $("localReports").textContent="Подключите папку.";
   hideReport();
@@ -316,6 +349,7 @@ function clearStudy(){
 }
 function showRegisteredCatalog(saved){
   if(!saved||!validId(saved.study_id)||!validId(saved.catalog_id)||!Array.isArray(saved.series))throw Error("Некорректный зарегистрированный каталог");
+  $("batchMethod2").value="";$("batchMethod3").value="";$("flairRefine").checked=false;$("flairSeries").value="";
   pendingFolder=null;folder=null;studyId=saved.study_id;$("upload").hidden=true;$("uploadText").textContent="";catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
   choices=saved.series.map((s,i)=>({...s,label:"Серия "+(i+1)+" · "+s.format.toUpperCase()+" · "+s.series_id.slice(0,8)}));
   $("folder").textContent=": зарегистрированный каталог · "+displayDate(catalogDate)+" · МРТ мозга"+(saved.patient_code?" · ID "+saved.patient_code.slice(0,12):"");
@@ -385,6 +419,7 @@ async function openFolder(expected=null,provided=null,reindex=false){
       if(identity.study_id!==expected.study_id)throw Error("Это другая папка. Выберите исходную папку зарегистрированного исследования.");
     }
   }catch(e){scanning=false;enabled();if(e.name==="AbortError")return;throw e;}
+  $("batchMethod2").value="";$("batchMethod3").value="";$("flairRefine").checked=false;$("flairSeries").value="";
   pendingFolder=null;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;$("upload").hidden=true;$("uploadText").textContent="";studyId=null;choices=[];clear("series");clear("inventory");
   if(!expected)$("catalogSelect").value="";
   $("inventoryPanel").hidden=true;$("catalogStatus").textContent="";$("selectionInfo").textContent="";$("exam").value="";$("contrast").value="";$("consent").checked=false;$("retain").checked=false;
@@ -565,7 +600,10 @@ function uploadFile(id,index,file,previous,total,role="primary"){
 $("run").addEventListener("click",safe(async()=>{
   if($("run").disabled)return;
   const c=$("series").value===""?null:choices[Number($("series").value)];if(!c?.selectable)throw Error("Серия не выбрана или не прошла проверку");
-  const request={study_id:studyId,exam_date:$("exam").value,method:$("method").value,contrast:$("contrast").value,format:c.format,extension:c.extension,confirm:true,retain_reconstruction:$("retain").checked};
+  const request={study_id:studyId,exam_date:$("exam").value,method:$("method").value,contrast:$("contrast").value,format:c.format,extension:c.extension,confirm:true,retain_reconstruction:$("method").value!=="native"&&$("retain").checked===true};
+  const methods=[$("method").value,$("batchMethod2").value,$("batchMethod3").value].filter(Boolean);
+  if(methods.length>1)request.batch_methods=methods.map(method=>({method,retain_reconstruction:method!=="native"&&$("retain").checked===true}));
+  const batchNotice=request.batch_methods?" Запланировано "+methods.length+" последовательных расчёта. Для каждого создаётся отдельная временная копия выбранных серий."+(request.batch_methods.some(m=>m.retain_reconstruction)?" Синтетические тома останутся до отдельного удаления.":""):"";
   if($("retainClinicalWork").checked===true)request.retain_clinical_work=true;
   const workNotice=request.retain_clinical_work?" При блокировке PACNI рабочие файлы Clinical (включая копии МРТ в реконструкции) останутся до удаления задачи.":"";
   if(catalogSaved){request.catalog_id=catalog.catalog_id;request.series_id=c.series_id;}
@@ -590,7 +628,7 @@ $("run").addEventListener("click",safe(async()=>{
       request.flair_refine=true;
       request.flair={series_id:paired.series_id,format:paired.format,extension:pairedStored?pairedStored.extension:paired.extension,
         count:pairedStored?pairedStored.count:b.length,bytes:pairedStored?pairedStored.bytes:bytes(b),reuse_source:!!pairedStored};
-      if(!confirm("Подтверждаете, что T1 и FLAIR принадлежат одному человеку и одному обследованию? Передать "+(a.length+b.length)+" файл(ов), "+(total/1024**2).toFixed(1)+" МиБ; сохранённые серии будут использованы без повторной передачи. FLAIR используется во временной рабочей копии."+(request.retain_source?" Основной оригинал останется на VDS.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS.":"")))return;
+      if(!confirm("Подтверждаете, что T1 и FLAIR принадлежат одному человеку и одному обследованию? Передать "+(a.length+b.length)+" файл(ов), "+(total/1024**2).toFixed(1)+" МиБ; сохранённые серии будут использованы без повторной передачи. FLAIR используется во временной рабочей копии."+(request.retain_source?" Основной оригинал останется на VDS.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS.":"")+batchNotice))return;
       const job=await api("/api/job",request);selectedJob=job.id;
       if(total){$("upload").hidden=false;$("upload").value=0;}
       let previous=0;
@@ -599,7 +637,7 @@ $("run").addEventListener("click",safe(async()=>{
       return;
     }
     if(stored){
-      if(!confirm("Использовать сохранённый оригинал на VDS без повторной передачи?"+(request.retain_reconstruction?" Синтетический том останется до отдельного удаления.":"")+workNotice))return;
+      if(!confirm("Использовать сохранённый оригинал на VDS без повторной передачи?"+(request.retain_reconstruction?" Синтетический том останется до отдельного удаления.":"")+workNotice+batchNotice))return;
       const job=await api("/api/job",{...request,count:stored.count,bytes:stored.bytes});
       selectedJob=job.id;await api("/api/start/"+job.id,{});
       $("upload").hidden=true;$("uploadText").textContent="Расчёт запущен из сохранённого оригинала без повторной загрузки.";
@@ -607,7 +645,7 @@ $("run").addEventListener("click",safe(async()=>{
     }
     const files=await Promise.all(c.handles.map(h=>h.getFile()));const total=files.reduce((n,f)=>n+f.size,0);
     if(files.some((f,i)=>f.size!==c.snapshots[i].size||f.lastModified!==c.snapshots[i].lastModified))throw Error("Файлы изменились после сканирования. Повторно выберите папку.");
-    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==(request.method==="supersynth_isolated"?"supersynth":request.method==="clinical_fs74"?"clinical":request.method)?" Метод отличается от рекомендации каталога.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS до отдельного удаления.":"")+(request.retain_source?" Оригинал останется на VDS до отдельного удаления.":"")+workNotice))return;
+    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==(request.method==="supersynth_isolated"?"supersynth":request.method==="clinical_fs74"?"clinical":request.method)?" Метод отличается от рекомендации каталога.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS до отдельного удаления.":"")+(request.retain_source?" Оригинал останется на VDS до отдельного удаления.":"")+workNotice+batchNotice))return;
     $("upload").hidden=false;$("upload").value=0;
     const job=await api("/api/job",{...request,count:files.length,bytes:total});
     selectedJob=job.id;let previous=0;
@@ -717,6 +755,7 @@ function showReport(r,server){
   }
   p.append(node("p","Дата обследования: "+r.exam_date+" | Начало расчёта: "+r.started_utc+" | Завершение: "+r.finished_utc));
   p.append(node("h2","DunedinPACNI: "+fmt(r.pacni)));
+  if(r.batch_id)p.append(node("p","Серия "+r.batch_id.slice(0,8)+" · эксперимент "+r.batch_index+" из "+r.batch_total));
   p.append(node("p",r.flair_refinement?.status==="applied"?"3D FLAIR: уточнение выполнено · "+(r.score_protocol==="flair_refined_synthetic_t1_experimental"?"синтетическое T1, экспериментальный протокол":"измеренное T1, исследовательский протокол"):r.flair_refinement?"3D FLAIR: уточнение не подтверждено; PACNI не рассчитывается.":"Исторический расчёт: уточнение 3D FLAIR не зарегистрировано; исследовательский результат."));
   p.append(node("p","Статус: "+r.status+" · Структурный QC: "+r.structural_qc+" · Без GWR · Визуальный QC: не выполнен"));
   if(r.source_inventory)p.append(node("p","Каталог серии: "+r.source_inventory.catalog_id+" · рекомендация: "+(methodNames[r.source_inventory.series.recommendation]||"ручная проверка")+" · локальная проверка заголовков, не QC изображения."));
@@ -740,7 +779,8 @@ function showReport(r,server){
   $("save").disabled=!folder||studyId!==r.study_id;enabled();
 }
 async function refresh(){
-  state=await api("/api/state");csrf=state.csrf;$("connection").textContent="VDS подключён";$("connectionMenu").dataset.connected="true";
+  const previousActive=state.active;
+  state=await api("/api/state");if(selectedJob===previousActive&&state.active)selectedJob=state.active;csrf=state.csrf;$("connection").textContent="VDS подключён";$("connectionMenu").dataset.connected="true";
   if(catalog&&!scanning&&!catalogBusy&&!uploading&&!exporting&&(renderedArtifacts!==artifactSignature(studyArtifacts(state.reports,studyId))||renderedSources!==JSON.stringify((state.sources||[]).filter(s=>s.study_id===studyId))))renderInventory();
   if(currentReport?.serverCopy&&!state.reports.some(r=>r.id===currentReport.id))hideReport();
   else if(comparisonReport&&!state.reports.some(r=>r.id===comparisonReport.id)){reportRequest++;comparisonReport=null;renderReportComparison();}
@@ -749,11 +789,32 @@ async function refresh(){
   for(const j of state.jobs)$("jobs").add(new Option((methodNames[j.method]||j.action||"Задача")+" · "+j.state+" · "+j.created_utc,j.id));
   $("jobs").value=state.jobs.some(x=>x.id===old)?old:(state.active||state.jobs[0]?.id||"");selectedJob=$("jobs").value;
   $("active").textContent=state.interrupted?"Есть прерванная задача. Проверьте контейнеры, затем удалите её.":state.active?"Активная задача: "+state.active:"Нет активной задачи";
-  enabled();await jobOutput();
+  renderBatchStatus();enabled();await jobOutput();
   const model=state.jobs.find(x=>x.kind==="model"&&x.action==="status"&&x.state!=="running");
   if(model&&model.id!==modelOutputId){$("modelOutput").textContent=(await api("/api/output/"+model.id)).output;modelOutputId=model.id;}
   if(!model){$("modelOutput").textContent="Нажмите «Проверить модели».";modelOutputId="";}
 }
+function renderBatchStatus(){
+  const panel=$("batchStatus");clear("batchStatus");
+  const recent=state.jobs.find(j=>j.id===state.active&&j.batch_id)||state.jobs.find(j=>j.state==="queued")||state.jobs.find(j=>j.batch_id);
+  panel.hidden=!recent;if(!recent)return;
+  const rows=state.jobs.filter(j=>j.batch_id===recent.batch_id).sort((a,b)=>a.batch_index-b.batch_index);
+  const labels={queued:"В очереди",running:"Выполняется",complete:"Готово",pacni_blocked:"Без PACNI",failed:"Ошибка",interrupted:"Прервано"};
+  panel.append(node("h3","Серия экспериментов · "+recent.batch_id.slice(0,8)));
+  const terminal=rows.filter(j=>["complete","pacni_blocked","failed"].includes(j.state)).length;
+  panel.append(node("p","Завершено задач: "+terminal+" из "+recent.batch_total+". Удалённые задачи не отображаются."));
+  for(const j of rows){
+    const row=node("div");row.className="batch-job";
+    const phase=j.pipeline_progress?.stage;
+    row.append(node("span",j.batch_index+". "+(methodNames[j.method]||j.method)+" · "+(labels[j.state]||j.state)+(j.state==="running"&&phase?" · "+(pipelineLabels[phase]||phase):"")));
+    const show=node("button","Статус");show.type="button";show.addEventListener("click",safe(async()=>{$("jobs").value=j.id;selectedJob=j.id;enabled();await jobOutput();}));row.append(show);panel.append(row);
+  }
+  if(!state.active&&rows.some(j=>j.state==="queued"))panel.append(node("p","Очередь приостановлена. Проверьте диагностику, ресурсы и отсутствие активных контейнеров перед возобновлением."));
+}
+$("queueResume").addEventListener("click",safe(async()=>{
+  if($("queueResume").disabled||$("queueResume").hidden||!confirm("Возобновить оставшиеся эксперименты на VDS?"))return;
+  const data=await api("/api/queue-resume",{confirm:true});if(data.job)selectedJob=data.job.id;await refresh();
+}));
 function modelProgress(output,job){
   if(!job||job.kind!=="model"||!["install-runtime","download-super"].includes(job.action))return null;
   const lines=output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").split(/[\r\n]+/);
@@ -828,7 +889,8 @@ function progressBars(output){
 
 const pipelineLabels={prepare:"Подготовка окружения",input:"Проверка и конвертация снимков",synthesis:"Нейросетевая реконструкция",morphometry:"Морфометрия FreeSurfer",qc:"Проверка морфометрии",score:"Расчёт DunedinPACNI",publish:"Сохранение результата"};
 function pipelineView(j){
-  if(!j||j.kind==="model"||!["running","complete","pacni_blocked","failed","interrupted"].includes(j.state))return null;
+  if(!j||j.kind==="model"||!["queued","running","complete","pacni_blocked","failed","interrupted"].includes(j.state))return null;
+  if(j.state==="queued")return {label:"В очереди",detail:"Исходные данные подготовлены; расчёт ещё не начат."};
   const phase=j.pipeline_progress,plan=phase?.stages;
   const index=Array.isArray(plan)?plan.indexOf(phase.stage):-1;
   const terminal=j.state!=="running";
@@ -992,6 +1054,11 @@ function bindInfoWidgets(doc){
   doc.addEventListener("keydown",e=>{if(e.key==="Escape")for(const control of controls)control.close();});
 }
 bindInfoWidgets(document);
+$("helpCopy").addEventListener("click",safe(async()=>{
+  const text="Инструкция Biodata Brain Cloud. Объясни пользователю работу приложения по этой справке, не делай медицинских выводов и не запрашивай персональные данные.\n\n"+$("helpContent").innerText;
+  try{await navigator.clipboard.writeText(text);$("helpCopyStatus").textContent="Справка скопирована; снимки, отчёты и личные данные не включены.";$("helpFallback").hidden=true;}
+  catch(_){$("helpFallback").hidden=false;$("helpFallback").value=text;$("helpFallback").focus();$("helpFallback").select();$("helpCopyStatus").textContent="Автоматическое копирование недоступно. Нажмите Ctrl+C или скопируйте выделенный текст вручную.";}
+}));
 if(!window.showDirectoryPicker){$("pick").disabled=true;$("compat").textContent="Доступ к локальному диску требует поддерживаемого Chromium и HTTPS/localhost.";$("compat").hidden=false;}
 (async function poll(){
   try{

@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import cloud_progress
-from cloud_sources import Sources
+from cloud_sources import Sources, digest
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,6 +28,7 @@ ID=re.compile(r"[0-9a-f]{32}\Z")
 METHODS={"native","synthsr","supersynth","supersynth_isolated","clinical","clinical_fs74"}
 CLINICAL_METHODS={"clinical","clinical_fs74"}
 RETAINABLE_METHODS=METHODS-{"native"}
+BATCH_METHODS={"native","synthsr","supersynth_isolated"}
 
 
 def report_type(r):
@@ -188,6 +189,20 @@ def clean_request(req):
         if ff=="dicom": fe=".dcm"
         clean["flair"]={"study_id":study,"catalog_id":clean["catalog_id"],"series_id":fid,
                         "format":ff,"extension":fe,"count":fc,"bytes":fb,"reuse_source":flair["reuse_source"]}
+    if "batch_methods" in req:
+        plan=req["batch_methods"]
+        if not isinstance(plan,list) or not 2<=len(plan)<=3 or "catalog_id" not in clean or contrast!="T1":
+            raise ValueError("A series of 2-3 methods requires registered measured T1")
+        methods=[]
+        for item in plan:
+            if (not isinstance(item,dict) or set(item)!={"method","retain_reconstruction"} or
+                not isinstance(item["method"],str) or item["method"] not in BATCH_METHODS or
+                type(item["retain_reconstruction"])!=bool or (item["method"]=="native" and item["retain_reconstruction"])):
+                raise ValueError("Invalid experiment method or retention")
+            methods.append(item["method"])
+        if len(set(methods))!=len(methods) or plan[0]!={"method":method,"retain_reconstruction":retain}:
+            raise ValueError("Experiment methods must be distinct and match first job")
+        clean["batch_methods"]=plan
     return clean
 
 
@@ -286,7 +301,7 @@ class Store:
                 if meta["state"]=="running":
                     meta["state"]="interrupted";write(p/"job.json",meta)
                 if meta["state"]=="interrupted": self.interrupted=True
-                if meta["state"]=="uploading":
+                if meta["state"] in {"uploading","batch_staging"}:
                     meta["state"]="abandoned_upload";write(p/"job.json",meta)
             except (OSError,ValueError,KeyError): self.interrupted=True
 
@@ -365,8 +380,84 @@ class Store:
         if path.is_symlink() or not (path/"job.json").is_file(): raise ValueError("Unknown job")
         return path
 
+    def queued(self):
+        rows=[]
+        for p in self.jobs.iterdir():
+            if ID.fullmatch(p.name) and not p.is_symlink() and (p/"job.json").is_file():
+                meta=read(p/"job.json")
+                if meta["state"]=="queued": rows.append(meta)
+        return sorted(rows,key=lambda x:(x["created_utc"],x["batch_index"]))
+
     def require_available(self):
-        if self.active or self.interrupted: raise ValueError("Active/interrupted job must be resolved first")
+        if self.active or self.interrupted or self.queued():
+            raise ValueError("Active/interrupted/queued jobs must be resolved first")
+
+    def launch_next(self):
+        # Caller holds the Store lock. No launch on startup or incomplete admission.
+        if self.active or self.interrupted: return None
+        queue=self.queued()
+        if not queue:return None
+        meta=queue[0];id=meta["id"]
+        parent=read(self.job(meta["batch_id"])/"job.json")
+        if parent.get("batch_ready") is not True or id not in parent.get("batch_children",[]):
+            raise ValueError("Incomplete batch admission; delete queued copies")
+        # A previous worker must have exited, including its Docker children.
+        r=subprocess.run(["docker","ps","-q","--filter","label=pacni.cloud.job"],
+                         capture_output=True,text=True,timeout=25)
+        if r.returncode or r.stdout.strip():raise ValueError("Resolve active cloud containers before resuming")
+        folder=self.job(id)
+        if shutil.disk_usage(self.root).free < 15*1024**3+(MAX_RECONSTRUCTION if meta["retain_reconstruction"] else 0):
+            raise ValueError("Insufficient disk to start queued experiment")
+        expected=meta.get("batch_input_hashes")
+        if not isinstance(expected,dict):raise ValueError("Missing queued input manifest")
+        actual={}
+        for relative,part in (("input",meta),("flair/input",meta.get("flair"))):
+            if part is None:continue
+            for i in range(1,part["count"]+1):
+                name=relative+"/"+f"{i:06d}"+part["extension"]
+                actual[name]=digest(folder/name)
+        if actual!=expected:raise ValueError("Queued input digest mismatch; delete and replan")
+        meta.update(state="running",started_utc=now());write(folder/"job.json",meta)
+        self.active=id;self.launch(folder,meta)
+        return meta
+
+    def resume_queue(self,confirm):
+        if confirm is not True:raise ValueError("Explicit queue resume required")
+        with self.lock:
+            if self.active or self.interrupted:raise ValueError("Resolve active/interrupted job first")
+            return self.launch_next()
+
+    def stage_batch(self,folder,meta):
+        plan=meta.get("batch_methods")
+        if not plan:return []
+        size=meta["bytes"]+meta.get("flair",{}).get("bytes",0)
+        if shutil.disk_usage(self.root).free < size*(len(plan)-1)+15*1024**3+MAX_RECONSTRUCTION*len(plan):
+            raise ValueError("Insufficient disk for independent queued input copies")
+        # All children are prepared before the parent's atomic ready marker.
+        # An interrupted staging operation never automatically launches a child.
+        children=[]
+        try:
+            for index,item in enumerate(plan[1:],2):
+                id=secrets.token_hex(16);dest=self.jobs/id;dest.mkdir(mode=0o700);children.append(id)
+                child=json.loads(json.dumps(meta))
+                for key in ("batch_methods","retain_source","reuse_source","retain_clinical_work"):
+                    child.pop(key,None)
+                child.update(item,id=id,state="batch_staging",batch_id=meta["id"],batch_index=index,batch_total=len(plan))
+                write(dest/"job.json",child)
+                hashes={}
+                for relative,part in (("input",meta),("flair/input",meta.get("flair"))):
+                    if part is None:continue
+                    target=dest/relative;target.mkdir(parents=True,mode=0o700)
+                    for i in range(1,part["count"]+1):
+                        name=f"{i:06d}"+part["extension"];src=folder/relative/name;dst=target/name
+                        expected=digest(src);shutil.copyfile(src,dst);dst.chmod(0o600)
+                        if digest(dst)!=expected:raise ValueError("Queued input copy failed verification")
+                        hashes[relative+"/"+name]=expected
+                child.update(state="queued",batch_input_hashes=hashes);write(dest/"job.json",child)
+            return children
+        except BaseException:
+            for id in children:shutil.rmtree(self.jobs/id)
+            raise
 
     def create(self,req):
         clean=clean_request(req)
@@ -380,6 +471,14 @@ class Store:
                 if len(rows)!=1 or not rows[0]["selectable"] or rows[0]["format"]!=clean["format"] or rows[0]["count"]!=clean["count"]:
                     raise ValueError("Selected series does not match the saved catalog")
                 clean["source_inventory"]={"catalog_id":inventory["catalog_id"],"series":rows[0],"source":inventory["source"]}
+                if clean.get("batch_methods"):
+                    row=rows[0]
+                    if (inventory["homogeneity"]=="mixed" or row["contrast"]!="T1" or row.get("synthetic") or
+                        row["exam_date"]!=clean["exam_date"] or row.get("size_bytes",clean["bytes"])!=clean["bytes"]):
+                        raise ValueError("Experiment batch requires the same measured T1 examination")
+                    if any(m["method"]=="native" for m in clean["batch_methods"]) and (
+                        row["acquisition"]!="3D" or not row["voxel_mm"] or max(*row["voxel_mm"],row["thickness_mm"] or 0)>1.5):
+                        raise ValueError("Recon-all requires measured high-resolution 3D T1; remove it from this batch")
                 if clean["flair_refine"]:
                     flair=clean["flair"]; primary=rows[0]
                     candidates=[r for r in inventory["series"] if r["series_id"]==flair["series_id"]]
@@ -395,7 +494,8 @@ class Store:
                 row=clean["source_inventory"]["series"]
                 if row.get("size_bytes",clean["bytes"])!=clean["bytes"]:
                     raise ValueError("Source size does not match registered series")
-            if shutil.disk_usage(self.root).free < clean["bytes"]*(2 if clean.get("retain_source") else 1)+clean.get("flair",{}).get("bytes",0)+15*1024**3+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0)+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0):
+            copies=len(clean.get("batch_methods",[None]))
+            if shutil.disk_usage(self.root).free < clean["bytes"]*(copies+(1 if clean.get("retain_source") else 0))+clean.get("flair",{}).get("bytes",0)*copies+15*1024**3+MAX_RECONSTRUCTION*(copies-1)+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0)+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0):
                 raise ValueError("Insufficient free data disk space")
             id=secrets.token_hex(16);folder=self.jobs/id
             folder.mkdir(mode=0o700);(folder/"input").mkdir(mode=0o700)
@@ -451,7 +551,14 @@ class Store:
                 part=meta["flair"]
                 if part["received"]!=part["bytes"] or part["files"]!=part["count"]: raise ValueError("FLAIR upload is incomplete")
             if meta.get("retain_source"): self.sources.retain(folder,meta)
-            meta.update(state="running",started_utc=now());write(folder/"job.json",meta)
+            children=self.stage_batch(folder,meta)
+            if children:
+                meta.update(batch_id=id,batch_index=1,batch_total=len(children)+1,batch_children=children,batch_ready=True)
+            meta.update(state="running",started_utc=now())
+            try:write(folder/"job.json",meta)
+            except BaseException:
+                for child in children:shutil.rmtree(self.jobs/child)
+                raise
             self.launch(folder,meta)
             return meta
 
@@ -510,6 +617,8 @@ class Store:
                         retain_failed=True
                 keep_work=meta.get("retain_clinical_work") is True and meta.get("method") in CLINICAL_METHODS and report["status"]=="pacni_blocked"
                 if keep_work: report["clinical_work_retained"]=True
+                if meta.get("batch_id"):
+                    report.update({k:meta[k] for k in ("batch_id","batch_index","batch_total")})
                 write(self.reports/(id+".json"),report)
                 meta["state"]=report["status"]
                 # Raw scans, reconstructed volumes, stats and logs are scratch;
@@ -535,6 +644,11 @@ class Store:
             with self.lock:
                 try: write(folder/"job.json",meta)
                 finally: self.active=None
+                if meta.get("batch_id") and meta["state"] in {"complete","pacni_blocked"} and meta.get("scratch_removed") is True:
+                    try:self.launch_next()
+                    except (OSError,ValueError,RuntimeError,KeyError,subprocess.SubprocessError):
+                        # Queue remains durable and paused; the operator can diagnose/resume.
+                        pass
 
     def retain_reconstruction(self,folder,meta):
         # The worker validates the synthetic NIfTI geometry before publication.
@@ -625,6 +739,8 @@ class Store:
                     summary={k:r.get(k) for k in ("id","study_id","exam_date","started_utc","finished_utc","method","pacni","status","structural_qc")}
                     summary["report_type"]=report_type(r)
                     if "score_protocol" in r: summary["score_protocol"]=r["score_protocol"]
+                    for key in ("batch_id","batch_index","batch_total"):
+                        if key in r:summary[key]=r[key]
                     if isinstance(r.get("flair_refinement"),dict): summary["flair_status"]=r["flair_refinement"].get("status")
                     info=r.get("reconstruction")
                     if isinstance(info,dict) and info.get("available") is True and r.get("method") in RETAINABLE_METHODS and r.get("id")==p.stem and self.active!=p.stem:
@@ -687,6 +803,7 @@ class Store:
                 r=subprocess.run(["docker","ps","-q"],capture_output=True,text=True,timeout=25)
                 if r.returncode or r.stdout.strip(): raise ValueError("Resolve active containers before deleting interrupted job")
             if meta["state"]=="running": raise ValueError("Cannot delete active computation")
+            if any(j.get("batch_id")==id for j in self.queued()):raise ValueError("Delete queued children before deleting their batch parent")
             if (folder/"subjects").exists(): no_active_job_container(id)
             (self.reports/(id+".json")).unlink(missing_ok=True)
             shutil.rmtree(folder)
@@ -789,6 +906,7 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
                 elif path.startswith("/api/catalog-delete/"):
                     store.delete_catalog(path.rsplit("/",1)[1],body.get("confirm") if isinstance(body,dict) else None);self.respond(200,{"deleted":True})
                 elif path=="/api/model": self.respond(202,store.model(body))
+                elif path=="/api/queue-resume": self.respond(202,{"job":store.resume_queue(body.get("confirm") if isinstance(body,dict) else None)})
                 elif path.startswith("/api/start/"): self.respond(202,store.start(path.rsplit("/",1)[1]))
                 elif path.startswith("/api/source-delete/"):
                     ids=path.split("/")[3:]
