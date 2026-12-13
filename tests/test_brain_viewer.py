@@ -65,6 +65,32 @@ for(const le of [true,false]){
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"brain_viewer.js")],check=True)
 
+    def test_signed_affines_render_same_anatomical_image(self):
+        js=r"""
+const assert=require("node:assert/strict"),viewer=require(process.argv[1]);
+function make(perm,signs,qform=false){
+ const shape=[2,3,4],dims=perm.map(w=>shape[w]),a=new Uint8Array(352+24),d=new DataView(a.buffer);
+ d.setInt32(0,348,true);[3,...dims,1,1,1,1].forEach((v,i)=>d.setInt16(40+2*i,v,true));
+ d.setInt16(70,2,true);d.setInt16(72,8,true);[1,1,1].forEach((v,i)=>d.setFloat32(80+i*4,v,true));d.setFloat32(108,352,true);a[123]=2;a.set([110,43,49,0],344);
+ if(qform){d.setInt16(252,1,true);d.setFloat32(76,-1,true);}
+ else {d.setInt16(254,1,true);perm.forEach((w,i)=>d.setFloat32(280+w*16+i*4,signs[i],true));}
+ for(let k=0;k<dims[2];k++)for(let j=0;j<dims[1];j++)for(let i=0;i<dims[0];i++){
+  const p=[i,j,k],w=[0,0,0];perm.forEach((axis,n)=>w[axis]=signs[n]>0?p[n]:dims[n]-1-p[n]);a[352+i+dims[0]*(j+dims[1]*k)]=w[0]+2*w[1]+6*w[2];
+ }
+ return viewer.parse(a);
+}
+const a=make([0,1,2],[1,1,1]),b=make([2,0,1],[-1,-1,1]),c=make([0,1,2],[1,1,-1],true);
+const edges=[{left:"A",right:"P",top:"S",bottom:"I"},{left:"R",right:"L",top:"S",bottom:"I"},{left:"R",right:"L",top:"A",bottom:"P"}];
+for(let w=0;w<3;w++){
+ const expected=viewer.slice(a,w,0,0,23);assert.deepEqual(expected.edges,edges[w]);
+ for(const v of [b,c]){
+  const axis=v.orientationAxes.findIndex(x=>x.world===w),index=v.orientationAxes[axis].sign>0?0:v.shape[axis]-1;
+  const got=viewer.slice(v,axis,index,0,23);assert.deepEqual(got,expected);
+ }
+}
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"brain_viewer.js")],check=True)
+
     def test_single_plane_switch_retains_slice_and_contrast(self):
         js=r"""
 const assert=require("node:assert/strict"),viewer=require(process.argv[1]);
@@ -82,6 +108,8 @@ buttons[0].events.click();assert.equal(slider.value,"1");
 buttons[2].events.click();assert.equal(slider.value,"5");
 assert.equal(buttons[2].attributes["aria-pressed"],"true");
 assert.equal(nodes.filter(x=>x.type==="number")[1].value,"20");
+const contrast=nodes.find(x=>x.className==="brain-contrast");assert.equal(contrast.tag,"details");assert.equal(contrast.children[0].textContent,"Настроить контраст");assert.equal(contrast.children[1].className,"brain-window");assert.equal(nodes.find(x=>x.className==="muted brain-contrast-value").textContent,"Контраст 0 : 20");
+assert.ok(nodes.filter(x=>x.className?.startsWith("brain-edge ")).every(x=>x.hidden));
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"brain_viewer.js")],check=True)
 
@@ -99,11 +127,12 @@ function node(tag,text){const n={tag,textContent:text,children:[],dataset:{},hid
 const elements=new Map(),$=id=>{if(!elements.has(id))elements.set(id,node(id));return elements.get(id)};
 const document={querySelectorAll:()=>all.filter(n=>n.dataset.tab&&!n.removed)};
 async function fetchReconstruction(){downloads++;return {};}
-const BrainViewer={async decodeGzip(){return {}},mount(){mounts++}};
+const BrainViewer={async decodeGzip(){return {}},geometryText(){return "2 × 3 × 4 вокс. · 1 × 1 × 1 мм"},mount(){mounts++}};
 `+code.slice(start,end)+String.raw`
 return (async()=>{
  const a={id:"a".repeat(32),method:"supersynth"},b={...a,id:"b".repeat(32)};
  await openViewer(a);assert.equal(activeTab,a.id);assert.equal($("local").hidden,true);
+ const heading=viewerTabs.get(a.id).panel.children[0];assert.match(heading.children[0].textContent,/2 × 3 × 4/);assert.equal(heading.children[1].className,"synthetic-tag");assert.equal(heading.children[2].tag,"details");
  assert.equal(viewerTabs.get(a.id).header.children[0].textContent,"aaaaaaaa");
  await openViewer(b);assert.equal(viewerTabs.get(a.id).panel.hidden,true);
  await openViewer(a);assert.equal(downloads,2);assert.equal(mounts,2);assert.equal(activeTab,a.id);
