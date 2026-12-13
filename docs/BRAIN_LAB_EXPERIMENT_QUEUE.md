@@ -15,3 +15,5 @@
 - Existing service restart semantics remain: running job becomes interrupted, incomplete uploads/staging become abandoned. Queued work persists but never auto-starts on restart. A crash during staging may leave private abandoned or uncommitted copies to delete; no silent resume. Do not deploy with active/queued/interrupted jobs.
 - Yellow synthetic tag moves right; blue 3D FLAIR tag appears only for a server derivative whose report records applied refinement. It describes the associated morphometry, not the voxel synthesis process. Historical missing status is unknown. Help is static, copy contains no runtime data.
 - Runtime verification pending on VDS: actual browser layout, single upload + sequential real calculations, FLAIR registration, resource usage and restart/resume behavior. CI fixtures are not real inference equivalence tests.
+
+After decommission-control deployment, use the guarded Model Center removal action and check its console for FS82_REMOVED and reclaimed bytes before admitting EXP3. Historical reports remain readable; FS8.2 controls are disabled by default on the cloud service.

@@ -74,5 +74,44 @@ class ModelCenterTests(unittest.TestCase):
             self.assertIn(weight,command[-1])
 
 
+    def test_remove_fs82_refuses_nonrootless(self):
+        with mock.patch.object(mc.sr,"capture",return_value=mock.Mock(returncode=0,stdout="[]")), mock.patch.object(mc.subprocess,"run") as run:
+            with self.assertRaisesRegex(RuntimeError,"rootless"):
+                mc.remove_fs82_image(self.root)
+            run.assert_not_called()
+
+    def test_remove_fs82_checks_replacements_and_removes_only_pinned_ref(self):
+        import sys
+        from types import SimpleNamespace
+        old="sha256:"+"a"*64
+        fs7="sha256:10b6468cbd9f"+"b"*52
+        r="sha256:"+"c"*64
+        mapping={"fs7":fs7,"r":r,mc.FS82:old,old:old}
+        def remove(command,**kwargs):
+            self.assertEqual(command,["docker","image","rm","--no-prune",mc.FS82])
+            mapping.pop(mc.FS82);mapping.pop(old)
+        def capture(command,*args):
+            if command[:3]==["docker","info","--format"]:
+                return mock.Mock(returncode=0,stdout=str(self.root) if "DockerRootDir" in command[-1] else "name=rootless")
+            if command[:3]==["docker","ps","-aq"]:
+                return mock.Mock(returncode=0,stdout="")
+            raise AssertionError(command)
+        info={old:{"Id":old,"RepoTags":[],"RepoDigests":[mc.FS82],"RootFS":{"Layers":["old"]}},
+              mc.ISOLATED_SUPER_ID:{"RootFS":{"Layers":["new"]}}}
+        keep=self.root/"report.json";keep.write_text("unchanged")
+        with mock.patch.dict(sys.modules,{"mri_pipeline":SimpleNamespace(FS_IMAGE="fs7",R_IMAGE="r")}), \
+             mock.patch.object(mc.sr,"capture",side_effect=capture), \
+             mock.patch.object(mc.sr,"local_image",side_effect=mapping.get), \
+             mock.patch.object(mc,"isolated_super_id",return_value=mc.ISOLATED_SUPER_ID), \
+             mock.patch.object(mc,"super_state",return_value=("DOWNLOADED","hash")), \
+             mock.patch.object(mc,"inspect_image",side_effect=info.get), \
+             mock.patch.object(mc,"require_idle"), mock.patch.object(mc,"check_offline") as smoke, \
+             mock.patch.object(mc.subprocess,"run",side_effect=remove) as run, mock.patch("builtins.input",return_value="DELETE FS82"):
+            mc.remove_fs82_image(self.root)
+            self.assertEqual(smoke.call_count,8)
+            run.assert_called_once()
+            self.assertEqual(keep.read_text(),"unchanged")
+
+
 if __name__ == "__main__":
     unittest.main()

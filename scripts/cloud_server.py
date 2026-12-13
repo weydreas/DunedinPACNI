@@ -43,7 +43,8 @@ MODEL_ACTIONS={"status":("print_status()",""),"download-super":("download_super(
                "prepare-synthsr":("sr.prepare()",""),
                "delete-synthsr":("remove_cache('synthsr')","DELETE synthsr\n"),
                "delete-super":("remove_cache('supersynth')","DELETE supersynth\n"),
-               "delete-synthsr-image":("remove_synthsr_image()","DELETE IMAGE\n")}
+               "delete-synthsr-image":("remove_synthsr_image()","DELETE IMAGE\n"),
+               "delete-fs82-image":("remove_fs82_image()","DELETE FS82\n")}
 MAX_UPLOAD=2*1024**3
 MAX_FILES=3000
 MAX_RECONSTRUCTION=256*1024**2
@@ -284,7 +285,8 @@ def clean_catalog(req):
 
 
 class Store:
-    def __init__(self,root):
+    def __init__(self,root,allow_legacy_fs82=True):
+        self.allow_legacy_fs82=allow_legacy_fs82
         self.root=root
         self.jobs=root/"jobs";self.reports=root/"reports";self.shared=root/"shared";self.catalogs=root/"catalogs"
         for p in (self.jobs,self.reports,self.shared,self.catalogs):
@@ -463,6 +465,8 @@ class Store:
         clean=clean_request(req)
         with self.lock:
             self.require_available()
+            if not self.allow_legacy_fs82 and clean["method"] in {"supersynth","clinical"}:
+                raise ValueError("FS8.2 controls are retired; select the independent replacement")
             if "catalog_id" in clean:
                 inventory=self.catalog(clean["study_id"])
                 if inventory["catalog_id"]!=clean["catalog_id"]:
@@ -564,10 +568,15 @@ class Store:
 
     def model(self,req):
         action=req.get("action") if isinstance(req,dict) else None
-        if action not in MODEL_ACTIONS or (action!="status" and req.get("confirm") is not True):
+        confirmed = req.get("confirm") if isinstance(req,dict) else None
+        if action not in MODEL_ACTIONS or (action=="delete-fs82-image" and confirmed!="DELETE FS82") or (action not in {"status","delete-fs82-image"} and confirmed is not True):
             raise ValueError("Unknown/unconfirmed model action")
         with self.lock:
             self.require_available()
+            if action=="install-runtime" and not self.allow_legacy_fs82:
+                raise ValueError("FS8.2 control installation is disabled")
+            if action=="delete-fs82-image" and self.allow_legacy_fs82:
+                raise ValueError("Disable legacy FS8.2 controls before decommissioning")
             id=secrets.token_hex(16);folder=self.jobs/id;folder.mkdir(mode=0o700)
             meta={"id":id,"kind":"model","action":action,"state":"running","started_utc":now(),"created_utc":now()}
             write(folder/"job.json",meta);self.active=id;self.launch(folder,meta)
@@ -762,7 +771,7 @@ class Store:
                             pass
                     reports.append(summary)
                 except (OSError,ValueError): pass
-            return {"active":self.active,"interrupted":self.interrupted,"sources":self.sources.list(),
+            return {"active":self.active,"interrupted":self.interrupted,"legacy_fs82_enabled":self.allow_legacy_fs82,"sources":self.sources.list(),
                     "jobs":sorted(jobs,key=lambda r:r.get("created_utc",""),reverse=True),
                     "reports":sorted(reports,key=lambda r:r.get("finished_utc") or "",reverse=True)}
 
@@ -1009,7 +1018,7 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     with download_lock(root/".server.lock"):
-        store=Store(root)
+        store=Store(root,allow_legacy_fs82=os.environ.get("PACNI_ENABLE_FS82_CONTROL")=="1")
         ctx=None
         if args.cert:
             ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ssl.TLSVersion.TLSv1_2

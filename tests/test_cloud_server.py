@@ -24,6 +24,25 @@ class CloudTests(unittest.TestCase):
         with mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
             return self.store.create(self.request)
 
+    def test_decommissioned_cloud_blocks_old_controls_not_reports(self):
+        store=server.Store(self.root,allow_legacy_fs82=False)
+        for method in ("clinical","supersynth"):
+            with self.assertRaisesRegex(ValueError,"retired"):
+                store.create(dict(self.request,method=method))
+        with self.assertRaisesRegex(ValueError,"disabled"):
+            store.model({"action":"install-runtime","confirm":True})
+        with self.assertRaisesRegex(ValueError,"Disable legacy"):
+            self.store.model({"action":"delete-fs82-image","confirm":"DELETE FS82"})
+        legacy={"id":"b"*32,"method":"clinical","status":"complete"}
+        server.write(store.reports/(legacy["id"]+".json"),legacy)
+        self.assertFalse(store.list()["legacy_fs82_enabled"])
+        self.assertEqual(store.report(legacy["id"])["method"],"clinical")
+        with self.assertRaisesRegex(ValueError,"unconfirmed"):
+            store.model({"action":"delete-fs82-image","confirm":True})
+        with mock.patch.object(store,"launch"):
+            job=store.model({"action":"delete-fs82-image","confirm":"DELETE FS82"})
+        self.assertEqual(job["action"],"delete-fs82-image")
+
     def test_isolated_super_dispatch_never_uses_fs82(self):
         image=worker.models.ISOLATED_SUPER_ID
         with mock.patch.object(worker.models.sr,"local_image",return_value=image), \

@@ -139,7 +139,7 @@ def print_status(root=ROOT):
             print("SuperSynth runtime:", "FILES PRESENT" if super_ok else "INCOMPLETE")
             print("Recon-all-clinical required weights:", "PRESENT in shared image" if clinical_ok else "INCOMPLETE")
         else:
-            print("Recon-all-clinical required weights: NOT AVAILABLE in selected runtime")
+            print("Historical FS8.2 clinical weights: NOT AVAILABLE (FS7.4.1 EXP2 is separate)")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print("Runtime inspection unavailable:", error)
     print("Presence does not certify successful inference. Docker disk may be on another drive.")
@@ -248,6 +248,101 @@ def remove_synthsr_image():
     require_idle()
     subprocess.run(["docker", "image", "rm", sr.DEFAULT_IMAGE], check=True)
     print("Image tag removed; shared layers may remain. No prune was performed.")
+
+
+
+def inspect_image(ref):
+    result = sr.capture(["docker", "image", "inspect", ref])
+    if result.returncode:
+        raise RuntimeError("Cannot inspect image: " + ref)
+    rows = json.loads(result.stdout)
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise RuntimeError("Unexpected image metadata")
+    return rows[0]
+
+
+def check_offline(image, entrypoint, *args):
+    result = sr.capture(sr.offline(image, entrypoint, *args), 120)
+    if result.returncode:
+        raise RuntimeError("Replacement smoke test failed: " + entrypoint)
+
+
+def remove_fs82_image(root=ROOT):
+    """Retire only the pinned full FS8.2 image; never remove containers, data or caches."""
+    import mri_pipeline as pipeline
+    security = sr.capture(["docker", "info", "--format", "{{json .SecurityOptions}}"])
+    if security.returncode or "name=rootless" not in security.stdout:
+        raise RuntimeError("FS8.2 removal requires the isolated rootless Docker engine")
+    require_idle()
+    old = runtime_id()
+    fs7 = sr.local_image(pipeline.FS_IMAGE)
+    standalone = isolated_super_id()
+    r_image = sr.local_image(pipeline.R_IMAGE)
+    if not fs7 or not fs7.startswith("sha256:10b6468cbd9f") or not standalone or not r_image:
+        raise RuntimeError("Accepted FS7.4.1, standalone SuperSynth and R images are required")
+    if len({fs7, standalone, r_image}) != 3 or old in {fs7, standalone, r_image}:
+        raise RuntimeError("Replacement image identity conflict")
+    if not super_state(root)[1]:
+        raise RuntimeError("Verified local SuperSynth weights required")
+    synthsr = sr.local_image(sr.image_name())
+    if synthsr:
+        if synthsr == old:
+            raise RuntimeError("SynthSR image unexpectedly aliases FS8.2")
+        sr.verify_runtime(synthsr)
+    else:
+        print("SynthSR runtime absent; prepare after disk release.")
+    def smoke():
+        check_offline(fs7, "bash", "-c", "set -e; command -v recon-all; command -v recon-all-clinical.sh; command -v mri_segstats; command -v mri_convert")
+        exp1 = sibling("experiment_fs82_isolation")
+        check_offline(standalone, exp1.PYTHON, "-c", "import torch, numpy, scipy, nibabel")
+        check_offline(standalone, exp1.PYTHON, exp1.SCRIPT, "--help")
+        check_offline(r_image, "Rscript", "--version")
+        if synthsr:
+            sr.verify_runtime(synthsr)
+    smoke()
+    if not old:
+        print("Pinned FS8.2 absent; replacement smoke tests passed. No deletion.")
+        return
+    info = inspect_image(old)
+    if info.get("Id") != old:
+        raise RuntimeError("FS8.2 image identity mismatch")
+    old_layers = set(info["RootFS"]["Layers"])
+    new_layers = set(inspect_image(standalone)["RootFS"]["Layers"])
+    if not old_layers or not new_layers or old_layers & new_layers:
+        raise RuntimeError("Standalone layer independence not established")
+    tags = info.get("RepoTags") or []
+    digests = info.get("RepoDigests") or []
+    if set(tags)-{"freesurfer/freesurfer:8.2.0"} or set(digests)-{FS82} or FS82 not in digests:
+        raise RuntimeError("Unexpected FS8.2 aliases; review manually, no deletion")
+    containers = sr.capture(["docker", "ps", "-aq", "--filter", "ancestor="+old])
+    if containers.returncode or containers.stdout.strip():
+        raise RuntimeError("FS8.2 has container references; no deletion")
+    if input("Type DELETE FS82 to remove only this pinned image: ").strip() != "DELETE FS82":
+        print("Cancelled.")
+        return
+    docker_root = sr.capture(["docker", "info", "--format", "{{.DockerRootDir}}"])
+    if docker_root.returncode or not Path(docker_root.stdout.strip()).is_absolute():
+        raise RuntimeError("Cannot identify Docker disk")
+    disk = Path(docker_root.stdout.strip())
+    before = shutil.disk_usage(disk).free
+    print("Recovery: docker pull "+FS82, "image ID:", old, "tags:", tags, flush=True)
+    print("Before: Docker free bytes:", before, flush=True)
+    require_idle()
+    if runtime_id() != old or any(sr.local_image(t) != old for t in tags) or inspect_image(old)!=info:
+        raise RuntimeError("FS8.2 reference changed; no deletion")
+    # Explicit approved aliases only, no force and no global prune.
+    # A tag removal can also remove its digest; recheck before each call.
+    for ref in [*tags, FS82]:
+        if sr.local_image(ref) == old:
+            subprocess.run(["docker", "image", "rm", "--no-prune", ref], check=True)
+    if sr.local_image(old) is not None:
+        raise RuntimeError("FS8.2 image still exists; inspect references, do not force removal")
+    if sr.local_image(pipeline.FS_IMAGE)!=fs7 or isolated_super_id()!=standalone or sr.local_image(pipeline.R_IMAGE)!=r_image or (synthsr and sr.local_image(sr.image_name())!=synthsr):
+        raise RuntimeError("Replacement image identity changed")
+    smoke()
+    after = shutil.disk_usage(disk).free
+    print("After: Docker free bytes:", after, "reclaimed bytes:", after-before)
+    print("FS82_REMOVED; replacement smoke passed. Reports, MRI and caches untouched.")
 
 
 def menu():
