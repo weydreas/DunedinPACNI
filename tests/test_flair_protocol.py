@@ -103,6 +103,51 @@ class FlairProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.create(req)
         self.assertIsNone(self.store.active)
 
+    def test_saved_low_resolution_synthetic_admission_and_stats_only_score(self):
+        import gzip
+        inventory=self.store.catalog(STUDY)
+        origin=inventory["series"][0]
+        origin.update(acquisition="2D",voxel_mm=[.5,.5,6.5],thickness_mm=6.5,quality="restoration_candidate",recommendation="supersynth",reason="resolution_or_contrast")
+        server.write(self.store.catalogs/(STUDY+".json"),inventory)
+        pid="e"*32;folder=self.store.jobs/pid;folder.mkdir()
+        data=gzip.compress(b"synthetic fixture")
+        path=folder/"reconstruction.nii.gz";path.write_bytes(data)
+        parent={"id":pid,"method":"clinical_fs74","study_id":STUDY,"exam_date":DATE,"status":"pacni_blocked",
+                "source_inventory":{"catalog_id":CATALOG,"series":origin,"source":inventory["source"]},
+                "reconstruction":{"available":True,"bytes":len(data),"sha256":server.digest(path)}}
+        server.write(folder/"job.json",{"id":pid,"state":"pacni_blocked"})
+        server.write(self.store.reports/(pid+".json"),parent)
+        req=dict(REQUEST["flair"],confirm=True)
+        with mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
+            j=self.store.create_saved_refinement(pid,req)
+        self.assertEqual(j["method"],"clinical_fs74")
+        self.assertEqual(j["operation"],"flair_refine")
+        self.assertTrue(j["defer_score"])
+        self.assertEqual((self.store.job(j["id"])/"input/000001.nii.gz").read_bytes(),data)
+        self.store.upload(j["id"],1,5,io.BytesIO(b"FLAIR"),role="flair")
+        with mock.patch.object(self.store,"launch"):self.store.start(j["id"])
+        self.store.active=None
+        fid=j["id"];ff=self.store.job(fid);stats=ff/"fixture-stats";stats.mkdir()
+        for name in server.followup.STATS:(stats/name).write_bytes(name.encode())
+        manifest=server.followup.save_stats(stats,ff/"score-stats")
+        report={"id":fid,"method":"clinical_fs74","study_id":STUDY,"exam_date":DATE,"operation":"flair_refine","structural_qc":"pass",
+                "flair_refinement":{"status":"applied"},"score_stats":manifest,"status":"pacni_blocked","reconstruction_parent_id":pid}
+        server.write(self.store.reports/(fid+".json"),report)
+        with mock.patch.object(self.store,"launch"):score=self.store.create_saved_score(fid,True)
+        self.assertEqual(score["operation"],"pacni_score")
+        self.assertFalse((self.store.job(score["id"])/"input").exists())
+        self.assertEqual(path.read_bytes(),data)
+        self.store.active=None
+        (ff/"score-stats"/"aseg.stats").write_bytes(b"tampered")
+        with self.assertRaises(ValueError):self.store.create_saved_score(fid,True)
+
+    def test_clinical_in_reconstruction_batch_but_not_combined_flair(self):
+        req=dict(REQUEST,method="synthsr",retain_reconstruction=True,batch_methods=[
+            {"method":"synthsr","retain_reconstruction":True},{"method":"clinical_fs74","retain_reconstruction":True}])
+        with self.assertRaisesRegex(ValueError,"separate FLAIR"):server.clean_request(req)
+        req.pop("flair");req["flair_refine"]=False
+        self.assertEqual(server.clean_request(req)["batch_methods"][1]["method"],"clinical_fs74")
+
     @staticmethod
     def output_fixture(folder,verified):
         files=["scripts/recon-all.done"]
