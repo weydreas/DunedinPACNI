@@ -9,7 +9,7 @@ Goal: remove the full 41.21 GB FS8.2 image from the steady-state VDS only after 
 - [x] Synthetic archive tests, Linux and Windows, initial PR head a706bc5 (CI #166). Integration changes require a fresh CI.
 - [x] VDS build and offline import/CLI smoke; independent image layers. Operator log: IMPORTS_OK, BUILD_OK, VERIFY_OK; image ID sha256:4087c0b0ea76e61dac9326605f822a929d5d346eab5846540bd484e00ae01e3e; one new layer, 5.788 GB unique in Docker system df, 23.67 GiB free after build. Full FS8.2 retained.
 - [x] Add explicit experimental backend to Brain Cloud, provenance in report and no silent fallback to FS8.2.
-- [ ] Integration CI and merge/post-merge CI before deployment.
+- [ ] Successful integration CI before merge, merged-commit readback before deployment.
 
 ## Phase 2: SuperSynth A/B
 - [ ] Record original source identity, converted input hash, weight hash, threads, flipping and control image ID. Use same inputs and settings.
@@ -22,7 +22,7 @@ Goal: remove the full 41.21 GB FS8.2 image from the steady-state VDS only after 
 - [ ] Review differences and choose accepted backend. Native recon-all unaffected.
 
 ## Phase 4: decommission
-- [ ] Prove all accepted backend jobs use no FS8.2 image/layers; test installation/restart and exact merge commit CI.
+- [ ] Prove all accepted backend jobs use no FS8.2 image/layers; test installation/restart and verify the installed commit against the accepted integration.
 - [ ] Preserve pinned recovery digest and confirm explicit removal of only old image, never prune other workloads or data. Measure actual disk reclaimed.
 - [ ] Smoke test after removal. Keep local patient files and all reports intact.
 
