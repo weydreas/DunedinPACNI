@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,20 +73,35 @@ def segstats_args(home, sid):
             "--ctab", str(home / "ASegStatsLUT.txt"), "--subject", sid]
 
 
+def preflight(home):
+    script = home / "bin/recon-all-clinical.sh"
+    if digest(script) != SCRIPT_SHA:
+        raise RuntimeError("Unreviewed FS7.4.1 clinical script; no fallback")
+    require_files(home, ["ASegStatsLUT.txt", "average/colortable_BA.txt",
+                         "average/colortable_vpnl.txt", "python/scripts/mri_synth_surf.py",
+                         "python/scripts/norm_synthSR.py", "python/scripts/refine_synthSR.py"] + ["models/" + n for n in WEIGHTS])
+    patched = adapt_script(script.read_text(encoding="utf-8"))
+    commands = set(re.findall(r'(?m)^set cmd="([a-zA-Z0-9_]+) ', patched))
+    commands.update(("tcsh", "mri_segstats", "mri_convert", "getfullpath"))
+    missing = sorted(n for n in commands if shutil.which(n) is None)
+    if missing:
+        raise RuntimeError("EXP2 missing executables: " + ", ".join(missing))
+    return patched
+
+
 def main():
+    home = Path(os.environ["FREESURFER_HOME"])
+    if sys.argv[1:] == ["--probe"]:
+        preflight(home)
+        print("EXP2_PREFLIGHT_OK (no inference)")
+        return
     src, sid, threads, subjects = sys.argv[1:]
     if src not in ("/source.nii", "/source.nii.gz") or not re.fullmatch(r"pacni_[a-f0-9]{32}", sid):
         raise RuntimeError("Unexpected EXP2 input")
     if subjects != "/subjects" or not threads.isdigit() or not 1 <= int(threads) <= 8:
         raise RuntimeError("Unexpected EXP2 parameters")
-    home = Path(os.environ["FREESURFER_HOME"])
-    script = home / "bin/recon-all-clinical.sh"
-    if digest(script) != SCRIPT_SHA:
-        raise RuntimeError("Unreviewed FS7.4.1 clinical script; no fallback")
-    require_files(home, ["ASegStatsLUT.txt", "average/colortable_BA.txt",
-                         "average/colortable_vpnl.txt"] + ["models/" + n for n in WEIGHTS])
+    patched = preflight(home)
     weight_hashes = {n: digest(home / "models" / n) for n in WEIGHTS}
-    patched = adapt_script(script.read_text(encoding="utf-8"))
     folder = Path(subjects) / sid
     if folder.exists():
         raise RuntimeError("EXP2 requires a fresh subject")
