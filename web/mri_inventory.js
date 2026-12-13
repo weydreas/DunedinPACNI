@@ -142,7 +142,9 @@ function classify(m){
 }
 function syntheticEvidence(...values){
   // Derived/secondary alone is not evidence of neural synthesis.
-  return /(?:^|[^a-z0-9])(?:super[ _-]?synth|synth[ _-]?sr|synth[ _-]?t1|synthetic)(?:$|[^a-z0-9])/i.test(values.flat().filter(x=>typeof x==="string").join(" "));
+  const strings=values.flat().filter(x=>typeof x==="string");
+  return strings.some(x=>/(?:^|[/\\])clinical(?:_fs74)?-[0-9a-f]{32}\.nii(?:\.gz)?$/i.test(x))||
+    /(?:^|[^a-z0-9])(?:super[ _-]?synth|synth[ _-]?sr|synth[ _-]?t1|synthetic)(?:$|[^a-z0-9])/i.test(strings.join(" "));
 }
 function analyzeDicom(headers){
   const m=base(),first=headers[0];if(!first)return m;
