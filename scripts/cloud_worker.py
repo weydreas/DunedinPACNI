@@ -215,9 +215,35 @@ def export_clinical_volume(folder,generated,image,execute,mount,license_mount):
     return g
 
 
+def flair_evidence(folder):
+    """FS 7.4.1's actual multimodal outputs, not just presence of a CLI flag."""
+    files=["mri/orig/FLAIRraw.mgz","mri/FLAIR.mgz","mri/transforms/FLAIRraw.lta"]
+    for hemi in ("lh","rh"):
+        files.extend((f"surf/{hemi}.pial.T1",f"surf/{hemi}.pial.FLAIR",
+                      f"surf/{hemi}.thickness",f"stats/{hemi}.aparc.stats"))
+    if any(not (folder/name).is_file() or (folder/name).stat().st_size==0 for name in files):
+        return False
+    if not (folder/"scripts/recon-all.done").is_file() or any((folder/"scripts").glob("IsRunning*")):
+        return False
+    for hemi in ("lh","rh"):
+        # In this version final pial is a symlink to the multimodal surface.
+        pial=folder/"surf"/f"{hemi}.pial"
+        if not pial.is_file() or not pial.samefile(folder/"surf"/f"{hemi}.pial.FLAIR"):
+            return False
+    return True
+
+
+def flair_args(path):
+    if path is None: return []
+    return ["-FLAIR","/flair"+(".nii.gz" if path.name.endswith(".nii.gz") else ".nii"),"-FLAIRpial"]
+
+
 def run(job, meta, shared):
     method=meta["method"]
     if method not in METHODS: raise ValueError("Unknown method")
+    refine=meta.get("flair_refine") is True
+    if refine and (method in CLINICAL_METHODS or meta["contrast"]!="T1" or not meta.get("flair")):
+        raise ValueError("FLAIR refinement requires paired T1 and standard recon-all")
     def stage(name): cloud_progress.mark(job,method,name)
     stage("prepare")
     license_file=shared/"license.txt"
@@ -228,7 +254,7 @@ def run(job, meta, shared):
         raise RuntimeError("Cloud pilot requires isolated rootless Docker")
     fs7=models.sr.local_image(pipeline.FS_IMAGE)
     r_image=models.sr.local_image(pipeline.R_IMAGE)
-    if not r_image or (method!="clinical" and not fs7):
+    if (refine and not r_image) or (method!="clinical" and not fs7):
         raise RuntimeError("Prepare local FreeSurfer 7.4.1 and PACNI R images first")
     available=int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:")))*1024
     budget=min(int(available/1024**3)-4,int(models.docker_memory_gib())-2)
@@ -250,13 +276,22 @@ def run(job, meta, shared):
         for m in mounts: cmd.extend(m)
         if entry: cmd.extend(["--entrypoint",entry])
         console.run_logged(cmd+[image,*args],job/"logs",label)
-    def convert(output_dir):
+    def convert(output_dir,input_dir=None):
         image=models.sr.local_image("dunedinpacni-dicom:local")
         if not image: raise RuntimeError("Prepare local DICOM converter image first (see deployment guide)")
         execute(image,["-z","y","-b","n","-ba","y","-f","series_%s","-o","/converted","/dicom"],
-                [mount(job/"input","/dicom"),mount(output_dir,"/converted",False)],"DICOM-conversion")
+                [mount(input_dir or job/"input","/dicom"),mount(output_dir,"/converted",False)],"DICOM-conversion")
     stage("input")
     path,geom=input_image(job,meta,convert)
+    flair_path=None;flair_info={"status":"not_requested"}
+    if refine:
+        part=meta["flair"]
+        flair_path,fg=input_image(job/"flair",dict(part,method="flair",contrast="FLAIR"),
+                                   lambda out:convert(out,job/"flair"/"input"))
+        if max(fg["voxel_mm"])>1.5 or sha(flair_path)==sha(path):
+            raise RuntimeError("Distinct high-resolution 3D FLAIR required")
+        flair_info={"status":"requested","series_id":part["series_id"],"catalog_id":part["catalog_id"],
+                    "source_sha256":sha(flair_path),"source_geometry":fg,"paired_by":"registered_catalog_and_operator_confirmation"}
     if meta.get("retain_source") or meta.get("reuse_source"):
         # A format-only preview of the measured input, never a synthetic T1.
         import gzip
@@ -331,10 +366,15 @@ def run(job, meta, shared):
             if not g or g["volumes"]!=1 or any(not .9<=v<=1.1 for v in g["voxel_mm"]): raise RuntimeError("Invalid synthetic 1 mm image")
         ext=".nii.gz" if t1.name.endswith(".nii.gz") else ".nii"
         stage("morphometry")
+        extra=flair_args(flair_path)
+        mounts=[mount(t1,"/t1"+ext),*common]
+        if extra: mounts.append(mount(flair_path,extra[1]))
         with progress.track(folder,subjects,history=shared/"progress-history"):
-            execute(fs7,["recon-all","-sd","/subjects","-s",sid,"-i","/t1"+ext,"-all","-parallel","-openmp",threads],
-                    [mount(t1,"/t1"+ext),*common],"FreeSurfer")
+            execute(fs7,["recon-all","-sd","/subjects","-s",sid,"-i","/t1"+ext,*extra,"-all","-parallel","-openmp",threads],
+                    mounts,"FreeSurfer")
         if not (folder/"scripts"/"recon-all.done").is_file(): raise RuntimeError("Missing FreeSurfer completion marker")
+        if refine:
+            flair_info["status"]="applied" if flair_evidence(folder) else "unverified"
     stage("qc")
     morphology=metrics(folder/"stats")
     report={"schema":1,"report_type":"brain_age","id":meta["id"],"study_id":meta["study_id"],"exam_date":meta["exam_date"],
@@ -343,6 +383,7 @@ def run(job, meta, shared):
             "source_sha256":sha(path),"freesurfer_image_id":used_image,"runtime_image_id":runtime_image,
             "weight_sha256":model_hash,"r_image_id":r_image,"gwr_used":False,"visual_qc":"not_performed",
             "morphometry":morphology,"pacni":None,"features":None,
+            "flair_refinement":flair_info,"score_protocol":"flair_refined_"+("measured_t1" if method=="native" else "synthetic_t1_experimental") if flair_info["status"]=="applied" else "morphometry_only",
             "status":"pacni_blocked","structural_qc":"fail",
             "note":"Research only. PACNI is a pace score, not age in years. Synthetic/clinical inputs are not validated for longitudinal clinical use."}
     if method in CLINICAL_METHODS:
@@ -365,6 +406,9 @@ def run(job, meta, shared):
         report["reason"]="Missing/incomplete standard FreeSurfer statistics"
         return report
     report["structural_qc"]="pass"
+    if flair_info["status"]!="applied":
+        report["reason"]="PACNI requires verified 3D FLAIR pial refinement under Brain Cloud policy"
+        return report
     stage("score")
     (output/"sublist.csv").write_text("ID\n"+sid+"\n",encoding="ascii")
     try:

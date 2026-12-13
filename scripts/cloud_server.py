@@ -166,6 +166,28 @@ def clean_request(req):
         if value: clean[flag]=True
     if clean.get("retain_source") and clean.get("reuse_source"):
         raise ValueError("Choose upload or reuse")
+    refine=req.get("flair_refine",False)
+    if type(refine)!=bool or ("flair" in req and not refine):
+        raise ValueError("Invalid FLAIR refinement request")
+    clean["flair_refine"]=refine
+    if refine:
+        if method in CLINICAL_METHODS or contrast!="T1" or "catalog_id" not in clean:
+            raise ValueError("FLAIR refinement requires registered T1 and standard recon-all")
+        flair=req.get("flair")
+        required={"series_id","format","extension","count","bytes","reuse_source"}
+        if not isinstance(flair,dict) or set(flair)!=required:
+            raise ValueError("Select measured 3D FLAIR from the same examination")
+        fid=checked_id(flair["series_id"])
+        ff,fe,fc,fb=flair["format"],flair["extension"],flair["count"],flair["bytes"]
+        if fid==clean["series_id"] or ff not in ("dicom","nifti") or type(flair["reuse_source"])!=bool:
+            raise ValueError("Invalid distinct FLAIR source")
+        if type(fc)!=int or not 1<=fc<=MAX_FILES-count or type(fb)!=int or not 0<fb<=MAX_UPLOAD-total:
+            raise ValueError("Combined T1/FLAIR exceeds pilot upload limits")
+        if ff=="nifti" and (fc!=1 or fe not in (".nii",".nii.gz")):
+            raise ValueError("One FLAIR NIfTI required")
+        if ff=="dicom": fe=".dcm"
+        clean["flair"]={"study_id":study,"catalog_id":clean["catalog_id"],"series_id":fid,
+                        "format":ff,"extension":fe,"count":fc,"bytes":fb,"reuse_source":flair["reuse_source"]}
     return clean
 
 
@@ -358,11 +380,22 @@ class Store:
                 if len(rows)!=1 or not rows[0]["selectable"] or rows[0]["format"]!=clean["format"] or rows[0]["count"]!=clean["count"]:
                     raise ValueError("Selected series does not match the saved catalog")
                 clean["source_inventory"]={"catalog_id":inventory["catalog_id"],"series":rows[0],"source":inventory["source"]}
+                if clean["flair_refine"]:
+                    flair=clean["flair"]; primary=rows[0]
+                    candidates=[r for r in inventory["series"] if r["series_id"]==flair["series_id"]]
+                    if len(candidates)!=1 or inventory["homogeneity"]=="mixed" or primary["contrast"]!="T1" or primary.get("synthetic") or primary["exam_date"]!=clean["exam_date"] or primary.get("size_bytes",clean["bytes"])!=clean["bytes"]:
+                        raise ValueError("T1 and FLAIR must be from the same registered examination")
+                    row=candidates[0]
+                    if (not row["selectable"] or row.get("synthetic") or row["contrast"]!="FLAIR" or row["acquisition"]!="3D" or
+                        row["exam_date"]!=clean["exam_date"] or row["format"]!=flair["format"] or row["count"]!=flair["count"] or
+                        row.get("size_bytes",flair["bytes"])!=flair["bytes"] or not row["voxel_mm"] or max(*row["voxel_mm"],row["thickness_mm"] or 0)>1.5):
+                        raise ValueError("Measured high-resolution 3D FLAIR required (max 1.5 mm)")
+                    flair["inventory"]=row
             if clean.get("retain_source") or clean.get("reuse_source"):
                 row=clean["source_inventory"]["series"]
                 if row.get("size_bytes",clean["bytes"])!=clean["bytes"]:
                     raise ValueError("Source size does not match registered series")
-            if shutil.disk_usage(self.root).free < clean["bytes"]*(2 if clean.get("retain_source") else 1)+15*1024**3+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0)+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0):
+            if shutil.disk_usage(self.root).free < clean["bytes"]*(2 if clean.get("retain_source") else 1)+clean.get("flair",{}).get("bytes",0)+15*1024**3+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0)+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0):
                 raise ValueError("Insufficient free data disk space")
             id=secrets.token_hex(16);folder=self.jobs/id
             folder.mkdir(mode=0o700);(folder/"input").mkdir(mode=0o700)
@@ -371,6 +404,13 @@ class Store:
                 if clean.get("reuse_source"):
                     self.sources.reuse(folder,meta)
                     meta.update(received=meta["bytes"],files=meta["count"])
+                if clean["flair_refine"]:
+                    part=meta["flair"];part.update(received=0,files=0)
+                    (folder/"flair"/"input").mkdir(parents=True,mode=0o700)
+                    (folder/"flair").chmod(0o700)
+                    if part["reuse_source"]:
+                        self.sources.reuse(folder/"flair",part)
+                        part.update(received=part["bytes"],files=part["count"])
                 write(folder/"job.json",meta)
             except BaseException:
                 shutil.rmtree(folder)
@@ -378,13 +418,16 @@ class Store:
             self.active=id
             return meta
 
-    def upload(self,id,index,size,stream):
+    def upload(self,id,index,size,stream,role="primary"):
         with self.lock:
             folder=self.job(id);meta=read(folder/"job.json")
             if self.active!=id or meta["state"]!="uploading": raise ValueError("Job not accepting upload")
-            if index!=meta["files"]+1 or index>meta["count"] or not 0<size<=meta["bytes"]-meta["received"]:
+            if role=="primary": part=meta;input_dir=folder/"input"
+            elif role=="flair" and meta.get("flair_refine") is True: part=meta["flair"];input_dir=folder/"flair"/"input"
+            else: raise ValueError("Unexpected input role")
+            if index!=part["files"]+1 or index>part["count"] or not 0<size<=part["bytes"]-part["received"]:
                 raise ValueError("Unexpected upload index or length")
-            target=folder/"input"/(f"{index:06d}"+meta["extension"]);tmp=target.with_suffix(".part")
+            target=input_dir/(f"{index:06d}"+part["extension"]);tmp=target.with_suffix(".part")
             if target.exists(): raise ValueError("File already uploaded")
             try:
                 with tmp.open("xb") as out:
@@ -394,7 +437,7 @@ class Store:
                         if not chunk: raise ValueError("Incomplete upload")
                         out.write(chunk);remaining-=len(chunk)
                 os.replace(tmp,target)
-                meta["files"]+=1;meta["received"]+=size
+                part["files"]+=1;part["received"]+=size
                 write(folder/"job.json",meta)
             finally: tmp.unlink(missing_ok=True)
             return meta
@@ -404,6 +447,9 @@ class Store:
             folder=self.job(id);meta=read(folder/"job.json")
             if self.active!=id or meta["state"]!="uploading" or meta["received"]!=meta["bytes"] or meta["files"]!=meta["count"]:
                 raise ValueError("Upload is incomplete")
+            if meta.get("flair_refine") is True:
+                part=meta["flair"]
+                if part["received"]!=part["bytes"] or part["files"]!=part["count"]: raise ValueError("FLAIR upload is incomplete")
             if meta.get("retain_source"): self.sources.retain(folder,meta)
             meta.update(state="running",started_utc=now());write(folder/"job.json",meta)
             self.launch(folder,meta)
@@ -471,7 +517,7 @@ class Store:
                 try:
                     if retain_failed: raise ValueError("Reconstruction retention failed; scratch preserved")
                     no_active_job_container(id)
-                    for name in ("input","converted","subjects","generated","scoring","logs","progress-history","report.json","console.log","source-view.nii.gz"):
+                    for name in ("input","converted","flair","subjects","generated","scoring","logs","progress-history","report.json","console.log","source-view.nii.gz"):
                         if keep_work and name in ("subjects","scoring","logs","console.log"): continue
                         path=folder/name
                         if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
@@ -578,6 +624,8 @@ class Store:
                     r=read(p)
                     summary={k:r.get(k) for k in ("id","study_id","exam_date","started_utc","finished_utc","method","pacni","status","structural_qc")}
                     summary["report_type"]=report_type(r)
+                    if "score_protocol" in r: summary["score_protocol"]=r["score_protocol"]
+                    if isinstance(r.get("flair_refinement"),dict): summary["flair_status"]=r["flair_refinement"].get("status")
                     info=r.get("reconstruction")
                     if isinstance(info,dict) and info.get("available") is True and r.get("method") in RETAINABLE_METHODS and r.get("id")==p.stem and self.active!=p.stem:
                         try:
@@ -757,9 +805,9 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
             self.connection.settimeout(120)
             if not self.allowed(True): return
             try:
-                match=re.fullmatch(r"/api/upload/([0-9a-f]{32})/(\d{1,4})",urlsplit(self.path).path)
+                match=re.fullmatch(r"/api/(upload|upload-flair)/([0-9a-f]{32})/(\d{1,4})",urlsplit(self.path).path)
                 if not match or self.headers.get("Transfer-Encoding") or self.headers.get("Content-Type")!="application/octet-stream": raise ValueError("Invalid upload request")
-                self.respond(200,store.upload(match[1],int(match[2]),int(self.headers.get("Content-Length","0")),self.rfile))
+                self.respond(200,store.upload(match[2],int(match[3]),int(self.headers.get("Content-Length","0")),self.rfile,role="flair" if match[1]=="upload-flair" else "primary"))
             except (ValueError,OSError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError) as e: self.error(e)
     return Handler
 

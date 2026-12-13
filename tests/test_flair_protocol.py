@@ -1,0 +1,177 @@
+"""Synthetic-only tests of the mandatory paired FLAIR scoring gate."""
+import io
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
+import cloud_server as server
+import cloud_worker as worker
+
+STUDY="a"*32
+CATALOG="b"*32
+PRIMARY="c"*32
+FLAIR="d"*32
+DATE="2020-01-01"
+T1_ROW={"series_id":PRIMARY,"format":"nifti","count":1,"exam_date":DATE,
+        "contrast":"T1","agent":"unknown","acquisition":"3D","shape":[160,160,160],
+        "voxel_mm":[1,1,1],"thickness_mm":1,"quality":"native_candidate",
+        "recommendation":"native","reason":"high_resolution","selectable":True,"size_bytes":4}
+FLAIR_ROW=dict(T1_ROW,series_id=FLAIR,contrast="FLAIR",voxel_mm=[1,1,1.2],
+               thickness_mm=1.2,quality="restoration_candidate",recommendation="supersynth",
+               reason="resolution_or_contrast",size_bytes=5)
+REQUEST={"study_id":STUDY,"catalog_id":CATALOG,"series_id":PRIMARY,"exam_date":DATE,
+         "method":"native","contrast":"T1","format":"nifti","extension":".nii.gz",
+         "count":1,"bytes":4,"confirm":True,"flair_refine":True,
+         "flair":{"series_id":FLAIR,"format":"nifti","extension":".nii.gz",
+                  "count":1,"bytes":5,"reuse_source":False}}
+
+
+class FlairProtocolTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.store=server.Store(self.root)
+        self.store.save_catalog({"schema":1,"study_id":STUDY,"catalog_id":CATALOG,
+            "homogeneity":"single_study","series":[T1_ROW,FLAIR_ROW],"confirm":True})
+
+    def create(self,request=REQUEST):
+        with mock.patch.object(server.shutil,"disk_usage",return_value=mock.Mock(free=100*1024**3)):
+            return self.store.create(request)
+
+    def test_explicit_gate_and_catalog_identity(self):
+        no_flair=dict(REQUEST);no_flair.pop("flair");no_flair.pop("flair_refine")
+        self.assertIs(server.clean_request(no_flair)["flair_refine"],False)
+        for changes in ({"flair_refine":False},{"flair_refine":"true"},{"method":"clinical"},
+                        {"method":"clinical_fs74"},{"method":"supersynth","contrast":"FLAIR"},
+                        {"flair":dict(REQUEST["flair"],series_id=PRIMARY)},
+                        {"flair":dict(REQUEST["flair"],bytes=server.MAX_UPLOAD)},
+                        {"flair":dict(REQUEST["flair"],count=server.MAX_FILES)}):
+            with self.assertRaises(ValueError):
+                server.clean_request(dict(REQUEST,**changes))
+        for changes in ({"acquisition":"2D"},{"contrast":"T2"},{"synthetic":True},
+                        {"exam_date":"2020-01-02"},{"voxel_mm":[1,1,5]},
+                        {"selectable":False},{"size_bytes":6}):
+            inventory=self.store.catalog(STUDY)
+            inventory["series"][1].update(changes)
+            with mock.patch.object(self.store,"catalog",return_value=inventory):
+                with self.assertRaises(ValueError):self.create()
+            self.assertIsNone(self.store.active)
+        with self.assertRaises(ValueError):self.create(dict(REQUEST,series_id="e"*32))
+
+    def test_independent_uploads_and_cleanup(self):
+        j=self.create();id=j["id"];folder=self.store.job(id)
+        self.store.upload(id,1,4,io.BytesIO(b"T1!!"))
+        with self.assertRaises(ValueError):self.store.start(id)
+        with self.assertRaises(ValueError):self.store.upload(id,2,5,io.BytesIO(b"FLAIR"),role="flair")
+        with self.assertRaises(ValueError):self.store.upload(id,1,4,io.BytesIO(b"bad"),role="flair")
+        self.store.upload(id,1,5,io.BytesIO(b"FLAIR"),role="flair")
+        self.assertEqual((folder/"input/000001.nii.gz").read_bytes(),b"T1!!")
+        self.assertEqual((folder/"flair/input/000001.nii.gz").read_bytes(),b"FLAIR")
+        with self.assertRaises(ValueError):self.store.upload(id,1,5,io.BytesIO(b"FLAIR"),role="flair")
+        with mock.patch.object(self.store,"launch"): meta=self.store.start(id)
+        def complete(*args,**kwargs):
+            server.write(folder/"report.json",{"id":id,"status":"pacni_blocked","method":"native",
+                "study_id":STUDY,"exam_date":DATE,"finished_utc":server.now(),
+                "score_protocol":"morphometry_only","flair_refinement":{"status":"unverified"}})
+            return mock.Mock(returncode=0)
+        with mock.patch.object(server.subprocess,"run",side_effect=complete),mock.patch.object(server,"no_active_job_container"):
+            self.store.worker(folder,meta)
+        self.assertFalse((folder/"flair").exists())
+        self.assertFalse((folder/"input").exists())
+        summary=self.store.list()["reports"][0]
+        self.assertEqual(summary["score_protocol"],"morphometry_only")
+        self.assertEqual(summary["flair_status"],"unverified")
+
+    def test_reuse_verified_secondary_source(self):
+        staging=self.root/"fixture";(staging/"input").mkdir(parents=True)
+        (staging/"input/000001.nii.gz").write_bytes(b"FLAIR")
+        part=server.clean_request(REQUEST)["flair"]
+        self.store.sources.retain(staging,part)
+        req=dict(REQUEST,flair=dict(REQUEST["flair"],reuse_source=True))
+        j=self.create(req);id=j["id"]
+        self.assertEqual(j["flair"]["received"],5)
+        self.assertEqual(j["flair"]["files"],1)
+        self.assertEqual((self.store.job(id)/"flair/input/000001.nii.gz").read_bytes(),b"FLAIR")
+        self.store.delete(id,"DELETE")
+        (self.store.sources.path(STUDY,CATALOG,FLAIR)/"000001.nii.gz").write_bytes(b"WRONG")
+        with self.assertRaises(ValueError):self.create(req)
+        self.assertIsNone(self.store.active)
+
+    @staticmethod
+    def output_fixture(folder,verified):
+        files=["scripts/recon-all.done"]
+        if verified:
+            files.extend(["mri/orig/FLAIRraw.mgz","mri/FLAIR.mgz","mri/transforms/FLAIRraw.lta"])
+            for h in ("lh","rh"):
+                files.extend([f"surf/{h}.pial.T1",f"surf/{h}.pial.FLAIR",f"surf/{h}.thickness",f"stats/{h}.aparc.stats"])
+        for name in files:
+            p=folder/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(b"fixture")
+        if verified:
+            for h in ("lh","rh"):
+                # Portable same-file fixture, equivalent to vendor's relative link.
+                os.link(folder/"surf"/f"{h}.pial.FLAIR",folder/"surf"/f"{h}.pial")
+
+    def test_actual_worker_refuses_scoring_without_confirmed_refinement(self):
+        for refine,verified in ((False,False),(True,False),(True,True)):
+            with self.subTest(refine=refine,verified=verified),tempfile.TemporaryDirectory() as tmp:
+                job=Path(tmp)/"job";job.mkdir()
+                shared=Path(tmp)/"shared";shared.mkdir();(shared/"license.txt").write_text("fixture")
+                primary=job/"source.nii.gz";primary.write_bytes(b"primary")
+                secondary=job/"flair.nii.gz";secondary.write_bytes(b"secondary")
+                meta=dict(REQUEST,id="e"*32,started_utc=server.now(),flair_refine=refine)
+                if refine:meta["flair"]=server.clean_request(REQUEST)["flair"]
+                else:meta.pop("flair",None)
+                geom={"shape":[160,160,160],"voxel_mm":[1,1,1],"volumes":1}
+                folder=job/"subjects"/("pacni_"+meta["id"]);calls=[]
+                original_read=Path.read_text
+                def read(p,*a,**kw):
+                    if str(p).replace("\\","/")=="/proc/meminfo":return "MemAvailable: 33554432 kB\n"
+                    return original_read(p,*a,**kw)
+                def command(cmd,logs,label):
+                    calls.append((label,cmd))
+                    if label=="FreeSurfer":self.output_fixture(folder,verified)
+                    elif label=="DunedinPACNI":
+                        (job/"scoring/result_df_pacni.csv").write_text("fixture")
+                        (job/"scoring/features.csv").write_text("feature,group,unit,native,weight\nx,g,mm,2,1\n")
+                with ExitStack() as stack:
+                    for obj,name,kwargs in [
+                        (Path,"read_text",{"autospec":True,"side_effect":read}),
+                        (worker.models.sr,"engine",{"return_value":"RUNNING"}),
+                        (worker.models.sr,"capture",{"return_value":mock.Mock(returncode=0,stdout="name=rootless")}),
+                        (worker.models.sr,"local_image",{"return_value":"image"}),
+                        (worker.models,"docker_memory_gib",{"return_value":32}),
+                        (worker.shutil,"disk_usage",{"return_value":mock.Mock(free=100*1024**3)}),
+                        (worker,"input_image",{"side_effect":lambda p,*a: (secondary if p.name=="flair" else primary,geom)}),
+                        (worker.progress,"track",{"return_value":nullcontext()}),
+                        (worker.cloud_progress,"mark",{}),
+                        (worker.console,"run_logged",{"side_effect":command}),
+                        (worker,"metrics",{"return_value":{"stats_rows":{"aseg":40,"lh":34,"rh":34}}}),
+                        (worker.pipeline,"read_score",{"return_value":1.05})]:
+                        stack.enter_context(mock.patch.object(obj,name,**kwargs))
+                    report=worker.run(job,meta,shared)
+                fs=calls[0][1]
+                self.assertEqual("-FLAIRpial" in fs,refine)
+                if refine:
+                    self.assertEqual(fs[fs.index("-FLAIR"):fs.index("-FLAIR")+3],["-FLAIR","/flair.nii.gz","-FLAIRpial"])
+                    self.assertTrue(any("target=/flair.nii.gz,readonly" in x for x in fs))
+                self.assertEqual(any(label=="DunedinPACNI" for label,_ in calls),verified)
+                self.assertEqual(report["structural_qc"],"pass")
+                self.assertEqual(report["pacni"],1.05 if verified else None)
+                self.assertEqual(report["flair_refinement"]["status"],"applied" if verified else "unverified" if refine else "not_requested")
+                if verified:
+                    self.assertEqual(report["score_protocol"],"flair_refined_measured_t1")
+                    self.assertTrue(worker.flair_evidence(folder))
+                    (folder/"surf/lh.pial").unlink()
+                    (folder/"surf/lh.pial").write_bytes(b"unrefined")
+                    self.assertFalse(worker.flair_evidence(folder))
+                else:self.assertEqual(report["score_protocol"],"morphometry_only")
+
+
+if __name__=="__main__":
+    unittest.main()

@@ -94,13 +94,29 @@ function enabled(){
   const chosen=$("series").value===""?null:choices[Number($("series").value)],stored=sourceFor(chosen);
   $("retainSource").disabled=!catalogSaved||!folder||!!stored||scanning||uploading||catalogBusy;
   if($("retainSource").disabled)$("retainSource").checked=false;
-  $("run").disabled=Boolean(scanning||catalogBusy||!chosen?.selectable||state.active||state.interrupted||uploading||(!stored&&!chosen?.handles?.length)||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
+  const eligible=flairCandidates(chosen),oldFlair=$("flairSeries").value;
+  const options=[new Option("Выбрать 3D FLAIR",""),...eligible.map(c=>{const o=new Option(c.label+" · "+c.voxel_mm.join(" × ")+" мм",c.series_id);o.disabled=!sourceFor(c)&&!c.handles?.length;return o;})];
+  const optionKey=o=>JSON.stringify([o.value,o.label,!!o.disabled]);
+  if(Array.from($("flairSeries").options).map(optionKey).join("|")!==options.map(optionKey).join("|")){
+    clear("flairSeries");for(const o of options)$("flairSeries").add(o);
+    $("flairSeries").value=eligible.some(c=>c.series_id===oldFlair)?oldFlair:"";
+  }
+  const paired=eligible.find(c=>c.series_id===$("flairSeries").value);
+  const supported=!!chosen?.selectable&&chosen.contrast==="T1"&&$("contrast").value==="T1"&&catalogSaved&&!clinical&&catalog?.homogeneity!=="mixed";
+  $("flairRefine").disabled=!supported||scanning||uploading||catalogBusy;
+  if(!supported){if($("flairRefine").checked)$("consent").checked=false;$("flairRefine").checked=false;$("flairSeries").value="";}
+  $("flairSeriesLabel").hidden=!$("flairRefine").checked;
+  $("flairSeries").disabled=!$("flairRefine").checked||scanning||uploading||catalogBusy;
+  $("flairStatus").textContent=clinical?"Clinical: уточнение 3D FLAIR пока не поддерживается; доступна морфометрия без PACNI.":!supported?"Для PACNI зарегистрируйте каталог и выберите измеренное T1.":!eligible.length?"Подходящий измеренный 3D FLAIR той же даты (до 1,5 мм) не найден.":$("flairRefine").checked?"Подтвердите, что T1 и FLAIR относятся к одному человеку и одному обследованию.":"Без уточнения доступна только морфометрия.";
+  $("run").textContent=$("flairRefine").checked?"Рассчитать DunedinPACNI":"Реконструкция и морфометрия (без PACNI)";
+  $("run").disabled=Boolean(($("flairRefine").checked&&(!paired||(!sourceFor(paired)&&!paired.handles?.length)))||scanning||catalogBusy||!chosen?.selectable||state.active||state.interrupted||uploading||(!stored&&!chosen?.handles?.length)||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
   for(const b of document.querySelectorAll("[data-model]"))b.disabled=Boolean(state.active||state.interrupted||uploading||scanning||catalogBusy);
   const j=state.jobs.find(x=>x.id===$("jobs").value);
   $("discard").disabled=!j||j.state==="running"||uploading||catalogBusy||exporting;
   $("remove").disabled=!currentReport||state.active===currentReport.id||catalogBusy||exporting;
 }
 for(const id of ["exam","contrast","series","consent","method"])$(id).addEventListener("change",enabled);
+for(const id of ["flairRefine","flairSeries"])$(id).addEventListener("change",()=>{$("consent").checked=false;enabled();});
 async function privateDir(){if(!folder)throw Error("Подключите локальную папку.");return folder.getDirectoryHandle("DunedinPACNI",{create:true});}
 async function writeFile(dir,name,text){
   const h=await dir.getFileHandle(name,{create:true});
@@ -131,12 +147,19 @@ function selectSeries(){
     inventoryReasons[c.reason],c.exam_date?"Дата из заголовка / sidecar":catalogDate?"Дата предложена по метаданным исследования; подтвердите": "Дата не определена; укажите по оригиналу",
     "Контраст: "+agentLabels[c.agent],c.synthetic?"Синтетическая серия: повторный расчёт как оригинала недоступен.":"Сигнал и дату подтвердите; метод можно изменить."
   ].join(" · "):"";
-  $("consent").checked=false;$("retain").checked=false;$("retainSource").checked=false;$("retainClinicalWork").checked=false;syncSeriesSelection();enabled();
+  $("consent").checked=false;$("retain").checked=false;$("retainSource").checked=false;$("retainClinicalWork").checked=false;$("flairRefine").checked=false;$("flairSeries").value="";syncSeriesSelection();enabled();
 }
 $("series").addEventListener("change",selectSeries);
 function sourceFor(c){
   if(!c||!catalog||c.synthetic)return null;
   return (state.sources||[]).find(s=>s.study_id===studyId&&s.catalog_id===catalog.catalog_id&&s.series_id===c.series_id)||null;
+}
+function flairCandidates(primary){
+  if(!catalogSaved||!catalog||catalog.homogeneity==="mixed"||!primary?.selectable||primary.synthetic||primary.contrast!=="T1"||
+     !primary.exam_date||primary.exam_date!==$("exam").value||$("contrast").value!=="T1")return [];
+  return choices.filter(c=>c.series_id!==primary.series_id&&validId(c.series_id)&&c.selectable&&!c.synthetic&&
+    c.contrast==="FLAIR"&&c.acquisition==="3D"&&c.exam_date===primary.exam_date&&Array.isArray(c.voxel_mm)&&
+    c.voxel_mm.length===3&&c.voxel_mm.every(v=>Number.isFinite(v)&&v>0&&v<=1.5)&&(c.thickness_mm||0)<=1.5);
 }
 function sourcePath(s){return [s.study_id,s.catalog_id,s.series_id].join("/");}
 async function fetchSourceView(s,signal){
@@ -531,9 +554,9 @@ $("catalogDelete").addEventListener("click",safe(async()=>{
   try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;if(!folder){$("inventoryTitle").textContent="Каталог серий · удалён с VDS";$("folder").textContent=": каталог удалён с VDS · "+displayDate(catalogDate)+" · МРТ мозга";}$("catalogStatus").textContent="Серверный каталог удалён. Локальные файлы не изменены.";syncCatalogSelection();catalogListReady=false;await loadCatalogList();}
   finally{catalogBusy=false;enabled();}
 }));
-function uploadFile(id,index,file,previous,total){
+function uploadFile(id,index,file,previous,total,role="primary"){
   return new Promise((resolve,reject)=>{
-    const x=new XMLHttpRequest();x.open("PUT","/api/upload/"+id+"/"+index);x.setRequestHeader("Content-Type","application/octet-stream");x.setRequestHeader("X-CSRF-Token",csrf);
+    const x=new XMLHttpRequest();x.open("PUT","/api/"+(role==="flair"?"upload-flair":"upload")+"/"+id+"/"+index);x.setRequestHeader("Content-Type","application/octet-stream");x.setRequestHeader("X-CSRF-Token",csrf);
     x.upload.onprogress=e=>{if(e.lengthComputable){$("upload").value=100*(previous+e.loaded)/total;$("uploadText").textContent="Передача: "+$("upload").value.toFixed(1)+"%";}};
     x.onload=()=>{if(x.status>=200&&x.status<300)resolve();else{let msg="Ошибка загрузки";try{msg=JSON.parse(x.responseText).error||msg;}catch(_){}reject(Error(msg));}};
     x.onerror=()=>reject(Error("Соединение прервано. Неполную задачу можно удалить."));x.send(file);
@@ -548,8 +571,33 @@ $("run").addEventListener("click",safe(async()=>{
   if(catalogSaved){request.catalog_id=catalog.catalog_id;request.series_id=c.series_id;}
   const stored=sourceFor(c);if(stored){request.reuse_source=true;request.extension=stored.extension;}
   else if($("retainSource").checked)request.retain_source=true;
+  const wantsFlair=$("flairRefine").checked===true;
+  const paired=wantsFlair?flairCandidates(c).find(x=>x.series_id===$("flairSeries").value):null;
+  if(wantsFlair&&(!paired||["clinical","clinical_fs74"].includes(request.method)))throw Error("Выберите отдельный измеренный 3D FLAIR для стандартного recon-all");
+  const pairedStored=paired?sourceFor(paired):null;
   uploading=true;enabled();
   try{
+    if(wantsFlair){
+      const readFiles=async series=>{
+        if(!series.handles?.length)throw Error("Подключите исходную папку обеих серий");
+        const files=await Promise.all(series.handles.map(h=>h.getFile()));
+        if(files.some((f,i)=>f.size!==series.snapshots[i].size||f.lastModified!==series.snapshots[i].lastModified))throw Error("Файлы изменились после сканирования. Повторно выберите папку.");
+        return files;
+      };
+      const a=stored?[]:await readFiles(c),b=pairedStored?[]:await readFiles(paired);
+      const bytes=files=>files.reduce((n,f)=>n+f.size,0),total=bytes(a)+bytes(b);
+      request.count=stored?stored.count:a.length;request.bytes=stored?stored.bytes:bytes(a);
+      request.flair_refine=true;
+      request.flair={series_id:paired.series_id,format:paired.format,extension:pairedStored?pairedStored.extension:paired.extension,
+        count:pairedStored?pairedStored.count:b.length,bytes:pairedStored?pairedStored.bytes:bytes(b),reuse_source:!!pairedStored};
+      if(!confirm("Подтверждаете, что T1 и FLAIR принадлежат одному человеку и одному обследованию? Передать "+(a.length+b.length)+" файл(ов), "+(total/1024**2).toFixed(1)+" МиБ; сохранённые серии будут использованы без повторной передачи. FLAIR используется во временной рабочей копии."+(request.retain_source?" Основной оригинал останется на VDS.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS.":"")))return;
+      const job=await api("/api/job",request);selectedJob=job.id;
+      if(total){$("upload").hidden=false;$("upload").value=0;}
+      let previous=0;
+      for(const [role,files] of [["primary",a],["flair",b]])for(let i=0;i<files.length;i++){await uploadFile(job.id,i+1,files[i],previous,total,role);previous+=files[i].size;}
+      await api("/api/start/"+job.id,{});$("upload").value=100;$("upload").hidden=true;$("uploadText").textContent="T1 и FLAIR подготовлены. Расчёт запущен на сервере.";
+      return;
+    }
     if(stored){
       if(!confirm("Использовать сохранённый оригинал на VDS без повторной передачи?"+(request.retain_reconstruction?" Синтетический том останется до отдельного удаления.":"")+workNotice))return;
       const job=await api("/api/job",{...request,count:stored.count,bytes:stored.bytes});
@@ -577,7 +625,7 @@ function reportType(r){
   if(Object.prototype.hasOwnProperty.call(r,"report_type"))return typeof r.report_type==="string"&&r.report_type?r.report_type:"unknown";
   return Object.prototype.hasOwnProperty.call(methodNames,r.method)?"brain_age":"unknown";
 }
-function reportTypeName(r){const type=reportType(r);return type==="brain_age"?"Биовозраст мозга":type==="unknown"?"Неизвестный тип":type;}
+function reportTypeName(r){const type=reportType(r);return type==="brain_age"?(r.score_protocol==="morphometry_only"?"Морфометрия мозга":"Биовозраст мозга"):type==="unknown"?"Неизвестный тип":type;}
 function sameReportType(a,b){return !!a&&!!b&&a.id!==b.id&&reportType(a)==="brain_age"&&reportType(a)===reportType(b);}
 function reportAction(r){
   if(currentReport?.serverCopy&&currentReport.id===r.id)return "hide";
@@ -647,6 +695,8 @@ function renderReportComparison(){
   p.append(node("p","Структурный QC: A — "+(a.structural_qc||"—")+", B — "+(b.structural_qc||"—")+". Визуальный QC: A — "+(a.visual_qc||"—")+", B — "+(b.visual_qc||"—")+"."));
   const identity=(x,y)=>x&&y?(x===y?"совпадает":"различается"):"не подтверждено";
   p.append(node("p","Исходные данные: "+identity(a.source_sha256,b.source_sha256)+" · Веса: "+identity(a.weight_sha256,b.weight_sha256)+" · FreeSurfer морфометрия: "+identity(a.freesurfer_image_id,b.freesurfer_image_id)+" · R: "+identity(a.r_image_id,b.r_image_id)+"."));
+  const fs=r=>r.flair_refinement?.status||"исторический, не зарегистрировано";
+  p.append(node("p","3D FLAIR: A — "+fs(a)+"; B — "+fs(b)+". Источник FLAIR: "+identity(a.flair_refinement?.source_sha256,b.flair_refinement?.source_sha256)+". Протоколы без FLAIR не эквивалентны уточнённым."));
   const note=node("p",(a.study_id!==b.study_id||a.exam_date!==b.exam_date?"Разные исследования или даты. ":"")+"Δ = B − A; % = Δ / |A| × 100. Пропущенные значения и деление на ноль показаны как «—». PACNI — темп старения, не возраст в годах. Сравнение не доказывает клиническую эквивалентность.");
   note.className="muted";p.append(note);
   const rows=reportComparisonRows(a,b),headers=["Метрика","A","B","Δ","Δ, %"],render=(where,data)=>table(where,headers,data.map(([name,...nums])=>[name,...nums.map(fmt)]));
@@ -667,6 +717,7 @@ function showReport(r,server){
   }
   p.append(node("p","Дата обследования: "+r.exam_date+" | Начало расчёта: "+r.started_utc+" | Завершение: "+r.finished_utc));
   p.append(node("h2","DunedinPACNI: "+fmt(r.pacni)));
+  p.append(node("p",r.flair_refinement?.status==="applied"?"3D FLAIR: уточнение выполнено · "+(r.score_protocol==="flair_refined_synthetic_t1_experimental"?"синтетическое T1, экспериментальный протокол":"измеренное T1, исследовательский протокол"):r.flair_refinement?"3D FLAIR: уточнение не подтверждено; PACNI не рассчитывается.":"Исторический расчёт: уточнение 3D FLAIR не зарегистрировано; исследовательский результат."));
   p.append(node("p","Статус: "+r.status+" · Структурный QC: "+r.structural_qc+" · Без GWR · Визуальный QC: не выполнен"));
   if(r.source_inventory)p.append(node("p","Каталог серии: "+r.source_inventory.catalog_id+" · рекомендация: "+(methodNames[r.source_inventory.series.recommendation]||"ручная проверка")+" · локальная проверка заголовков, не QC изображения."));
   if(r.reason)p.append(node("p",r.reason));
