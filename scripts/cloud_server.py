@@ -383,7 +383,7 @@ class Store:
                 if clean["flair_refine"]:
                     flair=clean["flair"]; primary=rows[0]
                     candidates=[r for r in inventory["series"] if r["series_id"]==flair["series_id"]]
-                    if len(candidates)!=1 or inventory["homogeneity"]=="mixed" or primary["contrast"]!="T1" or primary.get("synthetic") or primary["exam_date"]!=clean["exam_date"]:
+                    if len(candidates)!=1 or inventory["homogeneity"]=="mixed" or primary["contrast"]!="T1" or primary.get("synthetic") or primary["exam_date"]!=clean["exam_date"] or primary.get("size_bytes",clean["bytes"])!=clean["bytes"]:
                         raise ValueError("T1 and FLAIR must be from the same registered examination")
                     row=candidates[0]
                     if (not row["selectable"] or row.get("synthetic") or row["contrast"]!="FLAIR" or row["acquisition"]!="3D" or
@@ -624,6 +624,8 @@ class Store:
                     r=read(p)
                     summary={k:r.get(k) for k in ("id","study_id","exam_date","started_utc","finished_utc","method","pacni","status","structural_qc")}
                     summary["report_type"]=report_type(r)
+                    if "score_protocol" in r: summary["score_protocol"]=r["score_protocol"]
+                    if isinstance(r.get("flair_refinement"),dict): summary["flair_status"]=r["flair_refinement"].get("status")
                     info=r.get("reconstruction")
                     if isinstance(info,dict) and info.get("available") is True and r.get("method") in RETAINABLE_METHODS and r.get("id")==p.stem and self.active!=p.stem:
                         try:
