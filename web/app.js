@@ -4,7 +4,7 @@ let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],curre
 let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",renderedSources="",pendingFolder=null,processingJob="";
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
-const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",clinical:"Recon-all-clinical"};
+const methodNames={native:"Native FreeSurfer",synthsr:"SynthSR v2",supersynth:"SuperSynth",supersynth_isolated:"SuperSynth Standalone · EXP1",clinical:"Recon-all-clinical"};
 const metricNames={mean_cortical_thickness_mm:"Средняя толщина коры, мм",cortical_area_mm2:"Площадь коры, мм²",cortical_gray_mm3:"Корковое серое вещество, мм³",cerebral_white_mm3:"Белое вещество, мм³",subcortical_gray_mm3:"Подкорковое серое вещество, мм³",total_gray_mm3:"Серое вещество, мм³",etiv_mm3:"eTIV, мм³",surface_holes:"Дефекты поверхности",mask_mm3:"Объём маски, мм³",mask_to_etiv:"MaskVol / eTIV",hippocampi_mm3:"Гиппокампы, мм³",lateral_ventricles_mm3:"Боковые желудочки, мм³",caudate_mm3:"Хвостатые ядра, мм³",putamen_mm3:"Скорлупа, мм³"};
 const fmt=v=>typeof v==="number"&&Number.isFinite(v)?v.toLocaleString("ru-RU",{maximumFractionDigits:6}):"—";
 function node(tag,text){const n=document.createElement(tag);if(text!==undefined)n.textContent=String(text);return n;}
@@ -66,7 +66,7 @@ function enabled(){
   $("series").disabled=scanning||uploading||catalogBusy;
   for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
   $("save").disabled=scanning||uploading||catalogBusy||exporting||!currentReport||!folder||studyId!==currentReport.study_id;
-  const retainable=["supersynth","synthsr"].includes($("method").value);
+  const retainable=["supersynth","supersynth_isolated","synthsr"].includes($("method").value);
   $("retain").disabled=!retainable||scanning||uploading||catalogBusy;
   if(!retainable)$("retain").checked=false;
   const artifact=currentReport?.serverCopy&&currentReport.reconstruction?.available===true;
@@ -142,7 +142,7 @@ async function sourceAction(s,action){
   try{await api("/api/source-delete/"+sourcePath(s),{confirm:"DELETE"});closeViewer("source-"+s.series_id);}
   finally{catalogBusy=false;await refresh();enabled();}
 }
-function studyArtifacts(reports,id){return (reports||[]).filter(r=>r.study_id===id&&validId(r.id)&&["supersynth","synthsr"].includes(r.method)&&r.reconstruction?.available===true);}
+function studyArtifacts(reports,id){return (reports||[]).filter(r=>r.study_id===id&&validId(r.id)&&["supersynth","supersynth_isolated","synthsr"].includes(r.method)&&r.reconstruction?.available===true);}
 function artifactParent(r){
   const source=r.source_series;
   if(!catalog||!validId(source?.catalog_id)||!validId(source?.series_id)||catalog.catalog_id!==source.catalog_id)return null;
@@ -532,7 +532,7 @@ $("run").addEventListener("click",safe(async()=>{
     }
     const files=await Promise.all(c.handles.map(h=>h.getFile()));const total=files.reduce((n,f)=>n+f.size,0);
     if(files.some((f,i)=>f.size!==c.snapshots[i].size||f.lastModified!==c.snapshots[i].lastModified))throw Error("Файлы изменились после сканирования. Повторно выберите папку.");
-    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==request.method?" Метод отличается от рекомендации каталога.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS до отдельного удаления.":"")+(request.retain_source?" Оригинал останется на VDS до отдельного удаления.":"")))return;
+    if(!confirm("Передать "+files.length+" файл(ов), "+(total/1024**2).toFixed(1)+" MiB, на VDS?"+(c.recommendation&&c.recommendation!==(request.method==="supersynth_isolated"?"supersynth":request.method)?" Метод отличается от рекомендации каталога.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS до отдельного удаления.":"")+(request.retain_source?" Оригинал останется на VDS до отдельного удаления.":"")))return;
     $("upload").hidden=false;$("upload").value=0;
     const job=await api("/api/job",{...request,count:files.length,bytes:total});
     selectedJob=job.id;processingJob=job.id;let previous=0;
@@ -730,7 +730,7 @@ async function saveVerifiedReconstruction(dir,filename,blob,info){
 }
 async function fetchReconstruction(r,signal){
   const info=r.reconstruction;
-  if(!validId(r.id)||!["supersynth","synthsr"].includes(r.method)||!info||info.available!==true||info.filename!==r.method+"-"+r.id+".nii.gz"||
+  if(!validId(r.id)||!["supersynth","supersynth_isolated","synthsr"].includes(r.method)||!info||info.available!==true||info.filename!==r.method+"-"+r.id+".nii.gz"||
      !Number.isSafeInteger(info.bytes)||info.bytes<1||info.bytes>256*1024**2||!/^[a-f0-9]{64}$/.test(info.sha256))throw Error("Некорректное описание синтетического файла.");
   const response=await fetch("/api/reconstruction/"+r.id,{cache:"no-store",signal});
   if(!response.ok||Number(response.headers.get("Content-Length"))!==info.bytes)throw Error("Синтетическое МРТ недоступно или размер изменился.");

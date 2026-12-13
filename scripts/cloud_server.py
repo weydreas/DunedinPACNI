@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 CODE=Path(__file__).resolve().parents[1]
 ID=re.compile(r"[0-9a-f]{32}\Z")
-METHODS={"native","synthsr","supersynth","clinical"}
+METHODS={"native","synthsr","supersynth","supersynth_isolated","clinical"}
 MODEL_ACTIONS={"status":("print_status()",""),"download-super":("download_super()",""),
                "install-runtime":("install_runtime()","DOWNLOAD 8.2\n"),
                "prepare-synthsr":("sr.prepare()",""),
@@ -139,7 +139,7 @@ def clean_request(req):
     clean={"study_id":study,"exam_date":exam,"method":method,"contrast":contrast,
            "format":fmt,"extension":ext,"count":count,"bytes":total}
     retain=req.get("retain_reconstruction",False)
-    if type(retain)!=bool or (retain and method not in {"supersynth","synthsr"}):
+    if type(retain)!=bool or (retain and method not in {"supersynth","supersynth_isolated","synthsr"}):
         raise ValueError("Invalid reconstruction retention request")
     clean["retain_reconstruction"]=retain
     if "catalog_id" in req or "series_id" in req:
@@ -474,7 +474,7 @@ class Store:
     def retain_reconstruction(self,folder,meta):
         # The worker has validated the synthetic 1 mm NIfTI before morphometry.
         # Publish only a requested, completed reconstruction, never the input.
-        if meta["method"] not in {"supersynth","synthsr"}:
+        if meta["method"] not in {"supersynth","supersynth_isolated","synthsr"}:
             raise ValueError("Not a synthetic reconstruction")
         no_active_job_container(meta["id"])
         generated=folder/"generated"
@@ -559,7 +559,7 @@ class Store:
                     r=read(p)
                     summary={k:r.get(k) for k in ("id","study_id","exam_date","started_utc","finished_utc","method","pacni","status","structural_qc")}
                     info=r.get("reconstruction")
-                    if isinstance(info,dict) and info.get("available") is True and r.get("method") in {"supersynth","synthsr"} and r.get("id")==p.stem and self.active!=p.stem:
+                    if isinstance(info,dict) and info.get("available") is True and r.get("method") in {"supersynth","supersynth_isolated","synthsr"} and r.get("id")==p.stem and self.active!=p.stem:
                         try:
                             f,descriptor=self.open_reconstruction(p.stem)
                             f.close()
