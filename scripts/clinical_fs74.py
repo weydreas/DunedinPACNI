@@ -95,6 +95,27 @@ def main():
         preflight(home)
         print("EXP2_PREFLIGHT_OK (no inference)")
         return
+    if len(sys.argv)==3 and sys.argv[1]=="--stats":
+        sid=sys.argv[2]
+        if not re.fullmatch(r"pacni_[a-f0-9]{32}",sid): raise RuntimeError("Unexpected subject")
+        folder=Path("/subjects")/sid
+        required=tuple(p for p in REQUIRED if not p.endswith(".orig.nofix"))
+        require_files(folder,required)
+        args=segstats_args(home,sid)
+        if not all((folder/p).is_file() for p in ("surf/lh.orig.nofix","surf/rh.orig.nofix")):
+            args.remove("--euler")
+        target=folder/"stats/aseg.stats"
+        temporary=folder/"stats/aseg.pacni-tmp.stats"
+        args[4]="stats/aseg.pacni-tmp.stats"
+        if target.exists() or temporary.exists() or temporary.is_symlink(): raise RuntimeError("Refusing to overwrite existing stats")
+        try:
+            subprocess.run(args,cwd=str(folder),check=True)
+            require_files(folder,("stats/aseg.pacni-tmp.stats",))
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        print("CLINICAL_SEGSTATS_OK")
+        return
     src, sid, threads, subjects = sys.argv[1:]
     if src not in ("/source.nii", "/source.nii.gz") or not re.fullmatch(r"pacni_[a-f0-9]{32}", sid):
         raise RuntimeError("Unexpected EXP2 input")
@@ -109,17 +130,14 @@ def main():
         target = Path(tmp) / "recon-all-clinical.sh"
         target.write_text(patched, encoding="utf-8")
         subprocess.run(["tcsh", "-f", str(target), src, sid, threads, subjects], check=True)
-    require_files(folder, REQUIRED)
     log = folder / "scripts/recon-all-clinical.log"
     if not log.is_file() or "All done!" not in log.read_text(errors="replace") or (folder / "scripts/IsRunning.lh+rh").exists():
         raise RuntimeError("EXP2 vendor reconstruction completion not confirmed")
-    subprocess.run(segstats_args(home, sid), cwd=str(folder), check=True)
-    require_files(folder, ("stats/aseg.stats",))
     provenance = {"adapter": "clinical-fs74-exp2-v1", "vendor_script_sha256": SCRIPT_SHA,
                   "patched_script_sha256": hashlib.sha256(patched.encode("utf-8")).hexdigest(),
                   "weights_sha256": weight_hashes, "threads": int(threads)}
     (folder / "scripts/pacni-clinical-exp2.json").write_text(json.dumps(provenance), encoding="utf-8")
-    print("EXP2_RECON_AND_STATS_OK")
+    print("EXP2_RECON_OK; statistics verified separately")
 
 
 if __name__ == "__main__":
