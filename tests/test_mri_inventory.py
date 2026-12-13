@@ -551,6 +551,33 @@ return (async()=>{
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
 
+    def test_help_copy_is_static_and_fallback_works(self):
+        html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
+        self.assertIn('data-tab="help">Справка',html)
+        self.assertIn('id="helpCopy">Скопировать для нейросети',html)
+        self.assertIn('id="helpContent"',html)
+        self.assertIn('Возобновить очередь',html)
+        js=r"""
+const assert=require("node:assert/strict"),fs=require("node:fs");
+const code=fs.readFileSync(process.argv[1],"utf8");
+const start=code.indexOf('$("helpCopy").addEventListener'),end=code.indexOf("if(!window.showDirectoryPicker)",start);
+assert.ok(start>=0&&end>start);
+const run=new Function("assert",String.raw`
+let handler,copied="",blocked=false;
+const els=new Map(),$=id=>{if(!els.has(id))els.set(id,{innerText:"",addEventListener(e,fn){handler=fn;},focus(){this.focused=true},select(){this.selected=true}});return els.get(id);};
+$("helpContent").innerText="STATIC HELP ONLY";$("metrics").innerText="PRIVATE REPORT";$("output").innerText="PRIVATE LOG";
+const safe=fn=>fn,navigator={clipboard:{async writeText(text){if(blocked)throw Error("denied");copied=text;}}};
+`+code.slice(start,end)+String.raw`
+return (async()=>{
+ await handler();assert.match(copied,/STATIC HELP ONLY/);assert.ok(!copied.includes("PRIVATE"));
+ assert.equal($("helpFallback").hidden,true);
+ blocked=true;await handler();assert.equal($("helpFallback").value,copied);
+ assert.equal($("helpFallback").hidden,false);assert.equal($("helpFallback").selected,true);
+})();
+`);run(assert).catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
+
     def test_typed_report_selection_and_keyed_comparison(self):
         html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
         self.assertIn('id="reportComparison" hidden',html)
