@@ -36,6 +36,13 @@
       dominant.push(k);signs.push(Math.sign(v[k]));
     }
     if(new Set(dominant).size!==3)return unknown;
+    if(s>0&&q>0){
+      const qfac=dv.getFloat32(76,le),n=[256,260,264].reduce((sum,p)=>sum+dv.getFloat32(p,le)**2,0);
+      if(!Number.isFinite(qfac)||!Number.isFinite(n)||n>1.00001)return unknown;
+      let handedness=signs.reduce((p,x)=>p*x,1);
+      for(let i=0;i<3;i++)for(let j=i+1;j<3;j++)if(dominant[i]>dominant[j])handedness*=-1;
+      if(handedness!==(qfac<0?-1:1))return unknown;
+    }
     const names=["Сагиттальная","Корональная","Аксиальная"];
     return {names:dominant.map(k=>names[k]),axes:dominant.map((world,i)=>({world,sign:signs[i]}))};
   }
