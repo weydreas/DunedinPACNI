@@ -493,6 +493,51 @@ test(assert).catch(error=>{console.error(error);process.exitCode=1;});
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
 
 
+    def test_paired_flair_form_and_upload(self):
+        js=r"""
+const assert=require("node:assert/strict"),fs=require("node:fs");
+const code=fs.readFileSync(process.argv[1],"utf8");
+const en=code.indexOf("function enabled()"),enEnd=code.indexOf('for(const id of ["exam","contrast","series","consent","method"])',en);
+const src=code.indexOf("function sourceFor("),srcEnd=code.indexOf("function sourcePath(",src);
+const start=code.indexOf('$("run").addEventListener("click"'),end=code.indexOf("function table(",start);
+assert.ok(en>=0&&enEnd>en&&src>=0&&srcEnd>src&&start>=0&&end>start);
+const run=new Function("assert",String.raw`
+let handler,uploading=false,scanning=false,catalogBusy=false,exporting=false,catalogSaved=true,pendingFolder=null,currentReport=null,selectedJob="";
+const studyId="a".repeat(32),catalogId="b".repeat(32),pId="c".repeat(32),fId="d".repeat(32),date="2020-01-01",folder={name:"fixture"};
+const file={size:5,lastModified:1};
+const primary={series_id:pId,selectable:true,contrast:"T1",exam_date:date,format:"nifti",extension:".nii.gz"};
+const flair={series_id:fId,label:"FLAIR",selectable:true,contrast:"FLAIR",acquisition:"3D",exam_date:date,format:"nifti",extension:".nii.gz",voxel_mm:[1,1,1.2],thickness_mm:1.2,handles:[{getFile:async()=>file}],snapshots:[file]};
+const choices=[primary,flair,{...flair,series_id:"e".repeat(32),acquisition:"2D"},{...flair,series_id:"f".repeat(32),synthetic:true},{...flair,series_id:"1".repeat(32),exam_date:"2020-02-01"}];
+const catalog={catalog_id:catalogId,homogeneity:"single_study",series:choices};
+const state={jobs:[],reports:[],sources:[{study_id:studyId,catalog_id:catalogId,series_id:pId,extension:".nii.gz",bytes:4,count:1}]};
+const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
+const els=new Map(),$=id=>{if(!els.has(id))els.set(id,{value:"",checked:false,disabled:false,options:[],add(o){this.options.push(o)},addEventListener(e,fn){if(id==="run")handler=fn;}});return els.get(id)};
+const clear=id=>$(id).options=[];
+function Option(label,value){this.label=label;this.value=value;}
+const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
+let calls=[],confirmation="";
+const safe=fn=>fn,confirm=text=>{confirmation=text;return true};
+async function api(path,body){calls.push([path,body]);return path==="/api/job"?{id:"job"}:{};}
+async function uploadFile(id,index,file,previous,total,role){calls.push(["upload",role,index,total]);}
+async function refresh(){}
+`+code.slice(src,srcEnd)+code.slice(en,enEnd)+code.slice(start,end)+String.raw`
+return (async()=>{
+ $("series").value="0";$("method").value="native";$("contrast").value="T1";$("exam").value=date;$("consent").checked=true;
+ enabled();assert.equal($("run").disabled,false);assert.match($("run").textContent,/без PACNI/);
+ assert.deepEqual(flairCandidates(primary).map(c=>c.series_id),[fId]);
+ $("flairRefine").checked=true;enabled();assert.equal($("run").disabled,true);
+ $("flairSeries").value=fId;enabled();assert.equal($("run").disabled,false);assert.match($("run").textContent,/DunedinPACNI/);
+ await handler();const req=calls[0][1];assert.equal(req.reuse_source,true);assert.equal(req.flair_refine,true);
+ assert.deepEqual(req.flair,{series_id:fId,format:"nifti",extension:".nii.gz",count:1,bytes:5,reuse_source:false});
+ assert.deepEqual(calls[1],["upload","flair",1,5]);assert.equal(calls[2][0],"/api/start/job");assert.match(confirmation,/одному человеку/);
+ state.sources.push({study_id:studyId,catalog_id:catalogId,series_id:fId,extension:".nii.gz",bytes:5,count:1});
+ calls=[];await handler();assert.equal(calls[0][1].flair.reuse_source,true);assert.equal(calls.length,2);
+ $("method").value="clinical_fs74";enabled();assert.equal($("flairRefine").disabled,true);assert.equal($("flairRefine").checked,false);assert.equal($("consent").checked,false);assert.match($("run").textContent,/без PACNI/);
+})();
+`);run(assert).catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
+
     def test_typed_report_selection_and_keyed_comparison(self):
         html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
         self.assertIn('id="reportComparison" hidden',html)
