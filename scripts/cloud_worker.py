@@ -18,7 +18,9 @@ import console_output as console
 import cloud_progress
 
 CODE = Path(__file__).resolve().parents[1]
-METHODS = ("native", "synthsr", "supersynth", "clinical")
+SUPER_METHODS = ("supersynth", "supersynth_isolated")
+SYNTHETIC_METHODS = (*SUPER_METHODS, "synthsr")
+METHODS = ("native", *SYNTHETIC_METHODS, "clinical")
 STATS = ("aseg.stats", "lh.aparc.stats", "rh.aparc.stats")
 
 
@@ -172,6 +174,21 @@ def input_image(job, meta, convert):
     return path,geometry
 
 
+def super_invocation(method,src,threads):
+    common=["--i",src,"--o","/output","--mode","invivo","--threads",threads,"--device","cpu"]
+    if method=="supersynth_isolated":
+        image=models.isolated_super_id()
+        if not image: raise RuntimeError("Prepare the exact SuperSynth Standalone EXP1 image first")
+        # Use the verified immutable image ID and its tested Python entrypoint.
+        return image,common+["--model_file","/pacni-model.pth","--test_time_flipping"],None
+    if method!="supersynth": raise ValueError("Not a SuperSynth method")
+    image=models.runtime_id()
+    if not image or not models.probe_runtime(image)[0]:
+        raise RuntimeError("Prepare shared FreeSurfer 8.2 runtime first")
+    script='exec fspython "$FREESURFER_HOME/python/packages/SuperSynth/scripts/inference.py" "$@" --model_file /pacni-model.pth --test_time_flipping'
+    return image,["-c",script,"supersynth",*common],"bash"
+
+
 def run(job, meta, shared):
     method=meta["method"]
     if method not in METHODS: raise ValueError("Unknown method")
@@ -189,7 +206,7 @@ def run(job, meta, shared):
         raise RuntimeError("Prepare local FreeSurfer 7.4.1 and PACNI R images first")
     available=int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:")))*1024
     budget=min(int(available/1024**3)-4,int(models.docker_memory_gib())-2)
-    if budget < (24 if method=="supersynth" else 8):
+    if budget < (24 if method in SUPER_METHODS else 8):
         raise RuntimeError("Insufficient currently available RAM with server reserve")
     if shutil.disk_usage(job).free < 15*1024**3: raise RuntimeError("Need at least 15 GiB free scratch space")
     sid="pacni_"+meta["id"]
@@ -237,7 +254,7 @@ def run(job, meta, shared):
     license_mount=mount(license_file,"/pacni-license.txt")
     common=[mount(subjects,"/subjects",False),license_mount]
     used_image=fs7; model_hash=None; runtime_image=None
-    if method in ("supersynth","synthsr"): stage("synthesis")
+    if method in SYNTHETIC_METHODS: stage("synthesis")
     elif method=="clinical": stage("morphometry")
     if method=="synthsr":
         image=models.sr.local_image(models.sr.image_name())
@@ -245,25 +262,24 @@ def run(job, meta, shared):
         models.sr.verify_runtime(image);model_hash=models.sr.MODEL_SHA;runtime_image=image
         execute(image,["--model","/pacni-model.h5","--i",src,"--o","/output/T1.nii.gz","--cpu","--threads",threads],
                 [mount(path,src),mount(models.sr.model_path(CODE),"/pacni-model.h5"),mount(generated,"/output",False)],"SynthSR")
-    elif method in ("supersynth","clinical"):
-        image=models.runtime_id();super_ok,clinical_ok=models.probe_runtime(image)
-        if not image or not (super_ok if method=="supersynth" else clinical_ok): raise RuntimeError("Prepare shared FreeSurfer 8.2 runtime first")
+    elif method in SUPER_METHODS:
+        image,args,entry=super_invocation(method,src,threads)
         runtime_image=image
-        if method=="supersynth":
-            state,model_hash=models.super_state(CODE)
-            if not model_hash: raise RuntimeError("SuperSynth weights not verified locally: "+state)
-            script='exec fspython "$FREESURFER_HOME/python/packages/SuperSynth/scripts/inference.py" "$@" --model_file /pacni-model.pth --test_time_flipping'
-            execute(image,["-c",script,"supersynth","--i",src,"--o","/output","--mode","invivo","--threads",threads,"--device","cpu"],
-                    [mount(path,src),mount(models.cache_paths(CODE)[0],"/pacni-model.pth"),mount(generated,"/output",False),license_mount],"SuperSynth","bash")
-            execute(fs7,["mri_convert","/output/SynthT1.mgz","/output/T1.nii.gz"],
-                    [mount(generated,"/output",False),license_mount],"Convert-SuperSynth")
-        else:
-            used_image=image
-            execute(image,["recon-all-clinical.sh","-i",src,"-subjid",sid,"-threads",threads,"-sdir","/subjects"],
-                    [mount(path,src),*common],"Recon-all-clinical")
-            log=folder/"scripts"/"recon-all-clinical.log"
-            if not log.is_file() or "All done!" not in log.read_text(errors="replace") or (folder/"scripts"/"IsRunning.lh+rh").exists():
-                raise RuntimeError("Clinical reconstruction completion not confirmed")
+        state,model_hash=models.super_state(CODE)
+        if not model_hash: raise RuntimeError("SuperSynth weights not verified locally: "+state)
+        execute(image,args,[mount(path,src),mount(models.cache_paths(CODE)[0],"/pacni-model.pth"),
+                mount(generated,"/output",False),license_mount],"SuperSynth",entry)
+        execute(fs7,["mri_convert","/output/SynthT1.mgz","/output/T1.nii.gz"],
+                [mount(generated,"/output",False),license_mount],"Convert-SuperSynth")
+    elif method=="clinical":
+        image=models.runtime_id();super_ok,clinical_ok=models.probe_runtime(image)
+        if not image or not clinical_ok: raise RuntimeError("Prepare shared FreeSurfer 8.2 runtime first")
+        runtime_image=used_image=image
+        execute(image,["recon-all-clinical.sh","-i",src,"-subjid",sid,"-threads",threads,"-sdir","/subjects"],
+                [mount(path,src),*common],"Recon-all-clinical")
+        log=folder/"scripts"/"recon-all-clinical.log"
+        if not log.is_file() or "All done!" not in log.read_text(errors="replace") or (folder/"scripts"/"IsRunning.lh+rh").exists():
+            raise RuntimeError("Clinical reconstruction completion not confirmed")
     if method!="clinical":
         t1=path if method=="native" else generated/"T1.nii.gz"
         if method!="native":
@@ -285,8 +301,10 @@ def run(job, meta, shared):
             "morphometry":morphology,"pacni":None,"features":None,
             "status":"pacni_blocked","structural_qc":"fail",
             "note":"Research only. PACNI is a pace score, not age in years. Synthetic/clinical inputs are not validated for longitudinal clinical use."}
-    if method in {"supersynth","synthsr"}:
+    if method in SYNTHETIC_METHODS:
         report["reconstruction_geometry"]=g
+    if method in SUPER_METHODS:
+        report["super_parameters"]={"mode":"invivo","device":"cpu","threads":int(threads),"test_time_flipping":True,"sharpen":False}
     if meta.get("source_inventory") is not None:
         report["source_inventory"]=meta["source_inventory"]
     counts=morphology["stats_rows"]
