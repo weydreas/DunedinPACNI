@@ -103,6 +103,19 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(j["batch_index"],2)
         self.assertEqual(restarted.active,j["id"])
 
+    def test_changed_queued_input_blocks_launch(self):
+        parent=self.prepare()
+        child=self.store.queued()[0]
+        self.assertIsNone(self.finish(parent,failed=True))
+        (self.store.job(child["id"])/"flair/input/000001.nii.gz").write_bytes(b"WRONG")
+        with mock.patch.object(server.subprocess,"run",return_value=mock.Mock(returncode=0,stdout="")), \
+             mock.patch.object(self.store,"launch") as launch:
+            with self.assertRaisesRegex(ValueError,"digest mismatch"):
+                self.store.resume_queue(True)
+            launch.assert_not_called()
+        self.assertEqual(len(self.store.queued()),2)
+        self.assertIsNone(self.store.active)
+
     def test_incomplete_admission_cannot_run(self):
         parent=self.prepare()
         # Simulate crash before the durable admission marker.
