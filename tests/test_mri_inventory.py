@@ -356,6 +356,7 @@ function clear(id){$(id).children=[];$(id).options=[];$(id).value=""}
 function Option(label,value){this.label=label;this.value=value}
 `+code.slice(start,end)+String.raw`
 assert.deepEqual(studyArtifacts(state.reports,studyId),[report]);
+for(const method of ["clinical","clinical_fs74"]){const clinical={...report,method,status:"pacni_blocked"};assert.deepEqual(studyArtifacts([clinical],studyId),[clinical]);}
 $("series").value="0";renderInventory();
 assert.equal($("series").value,"0");
 const rows=$("inventory").children[0].children[1].children;
