@@ -26,6 +26,15 @@ from urllib.parse import urlsplit
 CODE=Path(__file__).resolve().parents[1]
 ID=re.compile(r"[0-9a-f]{32}\Z")
 METHODS={"native","synthsr","supersynth","supersynth_isolated","clinical"}
+
+
+def report_type(r):
+    """Read-time compatibility for legacy brain-age reports; never rewrite them."""
+    if "report_type" in r:
+        value=r["report_type"]
+        return value if isinstance(value,str) and value else "unknown"
+    return "brain_age" if r.get("method") in METHODS else "unknown"
+
 MODEL_ACTIONS={"status":("print_status()",""),"download-super":("download_super()",""),
                "install-runtime":("install_runtime()","DOWNLOAD 8.2\n"),
                "prepare-synthsr":("sr.prepare()",""),
@@ -558,6 +567,7 @@ class Store:
                 try:
                     r=read(p)
                     summary={k:r.get(k) for k in ("id","study_id","exam_date","started_utc","finished_utc","method","pacni","status","structural_qc")}
+                    summary["report_type"]=report_type(r)
                     info=r.get("reconstruction")
                     if isinstance(info,dict) and info.get("available") is True and r.get("method") in {"supersynth","supersynth_isolated","synthsr"} and r.get("id")==p.stem and self.active!=p.stem:
                         try:
@@ -586,13 +596,14 @@ class Store:
         from cloud_worker import compare
         with self.lock:
             r=read(self.reports/(checked_id(id)+".json"))
+            r["report_type"]=report_type(r)
             # Recompute comparisons on retrieval; no copied reference report is persisted.
-            if r["method"]!="native":
+            if r["report_type"]=="brain_age" and r.get("method")!="native":
                 refs=[]
                 for p in self.reports.glob("*.json"):
                     if not ID.fullmatch(p.stem) or p.is_symlink(): continue
                     a=read(p)
-                    if a.get("method")=="native" and a.get("status")=="complete" and a.get("study_id")==r["study_id"] and a.get("exam_date")==r["exam_date"]:
+                    if report_type(a)=="brain_age" and a.get("method")=="native" and a.get("status")=="complete" and a.get("study_id")==r["study_id"] and a.get("exam_date")==r["exam_date"]:
                         refs.append(a)
                 if refs:
                     reference=max(refs,key=lambda a:a["finished_utc"])
