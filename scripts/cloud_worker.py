@@ -228,7 +228,7 @@ def flair_evidence(folder):
     for hemi in ("lh","rh"):
         # In this version final pial is a symlink to the multimodal surface.
         pial=folder/"surf"/f"{hemi}.pial"
-        if not pial.is_file() or pial.resolve()!=(folder/"surf"/f"{hemi}.pial.FLAIR").resolve():
+        if not pial.is_file() or not pial.samefile(folder/"surf"/f"{hemi}.pial.FLAIR"):
             return False
     return True
 
