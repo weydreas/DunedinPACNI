@@ -55,11 +55,13 @@ for(const le of [true,false]){
  d.setInt16(254,1,le);
  function mat(m){m.forEach((row,r)=>row.forEach((v,i)=>d.setFloat32(280+r*16+i*4,v,le)));}
  mat([[0,-2,0],[0,0,3],[1,0,0]]);
+ assert.deepEqual(viewer.parse(a).planeNames,unknown); // conflicting qform/sform handedness
+ d.setInt16(252,0,le);
  assert.deepEqual(viewer.parse(a).planeNames,["Аксиальная","Сагиттальная","Корональная"]);
  mat([[1,0,0],[0,.8,-.6],[0,.6,.8]]);assert.deepEqual(viewer.parse(a).planeNames,unknown);
  mat([[1,1,0],[0,0,0],[0,0,1]]);assert.deepEqual(viewer.parse(a).planeNames,unknown);
  mat([[1,0,0],[0,1,0],[0,0,NaN]]);assert.deepEqual(viewer.parse(a).planeNames,unknown);
- d.setInt16(254,0,le);d.setFloat32(264,Math.sqrt(.5),le);
+ d.setInt16(254,0,le);d.setInt16(252,1,le);d.setFloat32(264,Math.sqrt(.5),le);
  assert.deepEqual(viewer.parse(a).planeNames,["Корональная","Сагиттальная","Аксиальная"]);
 }
 """
