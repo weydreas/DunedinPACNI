@@ -587,7 +587,9 @@ class Store:
             if parent.get("id")!=parent_id or parent.get("method") not in METHODS or parent.get("operation")!="flair_refine" or parent.get("structural_qc")!="pass" or parent.get("flair_refinement",{}).get("status")!="applied":
                 raise ValueError("Verified FLAIR refinement required before PACNI")
             manifest=parent.get("score_stats")
-            src=self.job(parent_id)/"score-stats"
+            parent_folder=self.job(parent_id)
+            if read(parent_folder/"job.json").get("state") not in {"pacni_blocked","complete"}:raise ValueError("Refinement job not finished")
+            src=parent_folder/"score-stats"
             followup.verify_stats(src,manifest)
             id=secrets.token_hex(16);folder=self.jobs/id;folder.mkdir(mode=0o700)
             try:
@@ -840,7 +842,9 @@ class Store:
                         except ValueError:pass
                     for key in ("batch_id","batch_index","batch_total"):
                         if key in r:summary[key]=r[key]
-                    if isinstance(r.get("flair_refinement"),dict): summary["flair_status"]=r["flair_refinement"].get("status")
+                    if isinstance(r.get("flair_refinement"),dict):
+                        summary["flair_status"]=r["flair_refinement"].get("status")
+                        if r["flair_refinement"].get("series_id"):summary["flair_series_id"]=r["flair_refinement"]["series_id"]
                     info=r.get("reconstruction")
                     if isinstance(info,dict) and info.get("available") is True and r.get("method") in RETAINABLE_METHODS and r.get("id")==p.stem and self.active!=p.stem:
                         try:

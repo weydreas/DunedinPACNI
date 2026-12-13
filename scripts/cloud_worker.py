@@ -251,13 +251,13 @@ def run(job, meta, shared):
     def stage(name): cloud_progress.mark(job,method,name,operation)
     stage("prepare")
     license_file=shared/"license.txt"
-    if not license_file.is_file(): raise RuntimeError("Server FreeSurfer license missing")
+    if not score_only and not license_file.is_file(): raise RuntimeError("Server FreeSurfer license missing")
     if not models.sr.engine().startswith("RUNNING"): raise RuntimeError("Docker Linux engine unavailable")
     security=models.sr.capture(["docker","info","--format","{{json .SecurityOptions}}"])
     if security.returncode or "name=rootless" not in security.stdout:
         raise RuntimeError("Cloud pilot requires isolated rootless Docker")
-    fs7=models.sr.local_image(pipeline.FS_IMAGE)
-    r_image=models.sr.local_image(pipeline.R_IMAGE)
+    fs7=None if score_only else models.sr.local_image(pipeline.FS_IMAGE)
+    r_image=models.sr.local_image(pipeline.R_IMAGE) if score_only or not meta.get("defer_score") else None
     if ((score_only or (refine and not meta.get("defer_score"))) and not r_image) or (not score_only and (method!="clinical" or reused) and not fs7):
         raise RuntimeError("Prepare local FreeSurfer 7.4.1 and PACNI R images first")
     available=int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:")))*1024
@@ -282,7 +282,7 @@ def run(job, meta, shared):
         console.run_logged(cmd+[image,*args],job/"logs",label)
     if score_only:
         parent=json.loads((job/"parent-report.json").read_text(encoding="utf-8"))
-        if parent.get("id")!=meta["refinement_parent_id"] or parent.get("structural_qc")!="pass" or parent.get("flair_refinement",{}).get("status")!="applied":
+        if parent.get("id")!=meta["refinement_parent_id"] or parent.get("operation")!="flair_refine" or parent.get("method")!=method or parent.get("structural_qc")!="pass" or parent.get("flair_refinement",{}).get("status")!="applied":
             raise ValueError("Invalid PACNI refinement provenance")
         folder.mkdir()
         followup.copy_stats(job/"score-input",folder/"stats",parent.get("score_stats"))
