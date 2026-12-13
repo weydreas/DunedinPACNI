@@ -139,7 +139,7 @@ def print_status(root=ROOT):
             print("SuperSynth runtime:", "FILES PRESENT" if super_ok else "INCOMPLETE")
             print("Recon-all-clinical required weights:", "PRESENT in shared image" if clinical_ok else "INCOMPLETE")
         else:
-            print("Recon-all-clinical required weights: NOT AVAILABLE in selected runtime")
+            print("Historical FS8.2 clinical weights: NOT AVAILABLE (FS7.4.1 EXP2 is separate)")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print("Runtime inspection unavailable:", error)
     print("Presence does not certify successful inference. Docker disk may be on another drive.")
@@ -293,7 +293,9 @@ def remove_fs82_image(root=ROOT):
         print("SynthSR runtime absent; prepare after disk release.")
     def smoke():
         check_offline(fs7, "bash", "-c", "set -e; command -v recon-all; command -v recon-all-clinical.sh; command -v mri_segstats; command -v mri_convert")
-        check_offline(standalone, "python", "-c", "import torch, numpy, scipy, nibabel")
+        exp1 = sibling("experiment_fs82_isolation")
+        check_offline(standalone, exp1.PYTHON, "-c", "import torch, numpy, scipy, nibabel")
+        check_offline(standalone, exp1.PYTHON, exp1.SCRIPT, "--help")
         check_offline(r_image, "Rscript", "--version")
         if synthsr:
             sr.verify_runtime(synthsr)
@@ -326,7 +328,7 @@ def remove_fs82_image(root=ROOT):
     print("Recovery: docker pull "+FS82, "image ID:", old, "tags:", tags, flush=True)
     print("Before: Docker free bytes:", before, flush=True)
     require_idle()
-    if runtime_id() != old or any(sr.local_image(t) != old for t in tags):
+    if runtime_id() != old or any(sr.local_image(t) != old for t in tags) or inspect_image(old)!=info:
         raise RuntimeError("FS8.2 reference changed; no deletion")
     # Explicit approved aliases only, no force and no global prune.
     # A tag removal can also remove its digest; recheck before each call.
@@ -335,7 +337,7 @@ def remove_fs82_image(root=ROOT):
             subprocess.run(["docker", "image", "rm", "--no-prune", ref], check=True)
     if sr.local_image(old) is not None:
         raise RuntimeError("FS8.2 image still exists; inspect references, do not force removal")
-    if sr.local_image(pipeline.FS_IMAGE)!=fs7 or isolated_super_id()!=standalone or sr.local_image(pipeline.R_IMAGE)!=r_image:
+    if sr.local_image(pipeline.FS_IMAGE)!=fs7 or isolated_super_id()!=standalone or sr.local_image(pipeline.R_IMAGE)!=r_image or (synthsr and sr.local_image(sr.image_name())!=synthsr):
         raise RuntimeError("Replacement image identity changed")
     smoke()
     after = shutil.disk_usage(disk).free

@@ -32,13 +32,15 @@ class CloudTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"disabled"):
             store.model({"action":"install-runtime","confirm":True})
         with self.assertRaisesRegex(ValueError,"Disable legacy"):
-            self.store.model({"action":"delete-fs82-image","confirm":True})
+            self.store.model({"action":"delete-fs82-image","confirm":"DELETE FS82"})
         legacy={"id":"b"*32,"method":"clinical","status":"complete"}
         server.write(store.reports/(legacy["id"]+".json"),legacy)
         self.assertFalse(store.list()["legacy_fs82_enabled"])
         self.assertEqual(store.report(legacy["id"])["method"],"clinical")
+        with self.assertRaisesRegex(ValueError,"unconfirmed"):
+            store.model({"action":"delete-fs82-image","confirm":True})
         with mock.patch.object(store,"launch"):
-            job=store.model({"action":"delete-fs82-image","confirm":True})
+            job=store.model({"action":"delete-fs82-image","confirm":"DELETE FS82"})
         self.assertEqual(job["action"],"delete-fs82-image")
 
     def test_isolated_super_dispatch_never_uses_fs82(self):

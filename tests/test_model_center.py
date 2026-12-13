@@ -108,7 +108,7 @@ class ModelCenterTests(unittest.TestCase):
              mock.patch.object(mc,"require_idle"), mock.patch.object(mc,"check_offline") as smoke, \
              mock.patch.object(mc.subprocess,"run",side_effect=remove) as run, mock.patch("builtins.input",return_value="DELETE FS82"):
             mc.remove_fs82_image(self.root)
-            self.assertEqual(smoke.call_count,6)
+            self.assertEqual(smoke.call_count,8)
             run.assert_called_once()
             self.assertEqual(keep.read_text(),"unchanged")
 

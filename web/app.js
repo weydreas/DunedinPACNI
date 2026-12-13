@@ -1035,7 +1035,7 @@ for(const b of document.querySelectorAll("[data-model]"))b.addEventListener("cli
   if(action==="delete-fs82-image"){if(prompt("Удалить только полный образ FreeSurfer 8.2 после проверок? Отчёты, МРТ, FS7.4.1 и веса сохраняются. Введите DELETE FS82")!=="DELETE FS82")return;}
   else if(action.startsWith("delete-")){if(prompt("Удалить только выбранные веса/образ? Введите DELETE")!=="DELETE")return;}
   else if(action!=="status"&&!confirm("Запустить "+action+" на VDS? Убедитесь в наличии диска и RAM."))return;
-  const j=await api("/api/model",{action,confirm:true});selectedJob=j.id;await refresh();
+  const j=await api("/api/model",{action,confirm:action==="delete-fs82-image"?"DELETE FS82":true});selectedJob=j.id;await refresh();
 }));
 // Shared information control: pointer hover, keyboard focus, tap/click, Escape.
 function bindInfoWidgets(doc){

@@ -568,7 +568,8 @@ class Store:
 
     def model(self,req):
         action=req.get("action") if isinstance(req,dict) else None
-        if action not in MODEL_ACTIONS or (action!="status" and req.get("confirm") is not True):
+        confirmed = req.get("confirm") if isinstance(req,dict) else None
+        if action not in MODEL_ACTIONS or (action=="delete-fs82-image" and confirmed!="DELETE FS82") or (action not in {"status","delete-fs82-image"} and confirmed is not True):
             raise ValueError("Unknown/unconfirmed model action")
         with self.lock:
             self.require_available()
