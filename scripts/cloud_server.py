@@ -301,7 +301,7 @@ class Store:
                 if meta["state"]=="running":
                     meta["state"]="interrupted";write(p/"job.json",meta)
                 if meta["state"]=="interrupted": self.interrupted=True
-                if meta["state"]=="uploading":
+                if meta["state"] in {"uploading","batch_staging"}:
                     meta["state"]="abandoned_upload";write(p/"job.json",meta)
             except (OSError,ValueError,KeyError): self.interrupted=True
 
@@ -431,7 +431,8 @@ class Store:
                 child=json.loads(json.dumps(meta))
                 for key in ("batch_methods","retain_source","reuse_source","retain_clinical_work"):
                     child.pop(key,None)
-                child.update(item,id=id,state="queued",batch_id=meta["id"],batch_index=index,batch_total=len(plan))
+                child.update(item,id=id,state="batch_staging",batch_id=meta["id"],batch_index=index,batch_total=len(plan))
+                write(dest/"job.json",child)
                 for relative,part in (("input",meta),("flair/input",meta.get("flair"))):
                     if part is None:continue
                     target=dest/relative;target.mkdir(parents=True,mode=0o700)
@@ -439,7 +440,7 @@ class Store:
                         name=f"{i:06d}"+part["extension"];src=folder/relative/name;dst=target/name
                         expected=digest(src);shutil.copyfile(src,dst);dst.chmod(0o600)
                         if digest(dst)!=expected:raise ValueError("Queued input copy failed verification")
-                write(dest/"job.json",child)
+                child["state"]="queued";write(dest/"job.json",child)
             return children
         except BaseException:
             for id in children:shutil.rmtree(self.jobs/id)
@@ -632,7 +633,7 @@ class Store:
                 finally: self.active=None
                 if meta.get("batch_id") and meta["state"] in {"complete","pacni_blocked"} and meta.get("scratch_removed") is True:
                     try:self.launch_next()
-                    except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+                    except (OSError,ValueError,RuntimeError,KeyError,subprocess.SubprocessError):
                         # Queue remains durable and paused; the operator can diagnose/resume.
                         pass
 
