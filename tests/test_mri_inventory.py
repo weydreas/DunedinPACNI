@@ -84,6 +84,8 @@ assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"T1",MRAcquisitionType:"
 assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"SynthSR T1",MRAcquisitionType:"3D"}).selectable,false);
 assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"SynthSR T1",MRAcquisitionType:"3D"}).synthetic,true);
 assert.equal(I.analyzeNifti(geometry,{},"SuperSynth-012345.nii.gz").synthetic,true);
+for(const method of ["clinical","clinical_fs74"]){const m=I.analyzeNifti(geometry,{},method+"-"+"a".repeat(32)+".nii.gz");assert.equal(m.synthetic,true);assert.equal(m.selectable,false);}
+assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"T1",MRAcquisitionType:"3D"},"clinical-scan.nii.gz").synthetic,undefined);
 assert.equal(I.analyzeNifti(geometry,{Synthetic:true}).synthetic,true);
 assert.equal(I.analyzeNifti(geometry,{DunedinPACNI:{synthetic:true}}).synthetic,true);
 assert.equal(I.analyzeNifti(geometry,{ImageType:["DERIVED","SECONDARY"]}).synthetic,undefined);
