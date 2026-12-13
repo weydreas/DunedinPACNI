@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import cloud_progress
+import cloud_followup as followup
 from cloud_sources import Sources, digest
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,7 +29,7 @@ ID=re.compile(r"[0-9a-f]{32}\Z")
 METHODS={"native","synthsr","supersynth","supersynth_isolated","clinical","clinical_fs74"}
 CLINICAL_METHODS={"clinical","clinical_fs74"}
 RETAINABLE_METHODS=METHODS-{"native"}
-BATCH_METHODS={"native","synthsr","supersynth_isolated"}
+BATCH_METHODS={"native","synthsr","supersynth_isolated","clinical_fs74"}
 
 
 def report_type(r):
@@ -175,6 +176,10 @@ def clean_request(req):
     if type(refine)!=bool or ("flair" in req and not refine):
         raise ValueError("Invalid FLAIR refinement request")
     clean["flair_refine"]=refine
+    defer=req.get("defer_score",False)
+    if type(defer)!=bool or (defer and (not refine or method!="native" or "batch_methods" in req)):
+        raise ValueError("Separate measured refinement requires one native T1")
+    if defer: clean.update(defer_score=True,operation="flair_refine")
     if refine:
         if method in CLINICAL_METHODS or contrast!="T1" or "catalog_id" not in clean:
             raise ValueError("FLAIR refinement requires registered T1 and standard recon-all")
@@ -204,6 +209,7 @@ def clean_request(req):
                 type(item["retain_reconstruction"])!=bool or (item["method"]=="native" and item["retain_reconstruction"])):
                 raise ValueError("Invalid experiment method or retention")
             methods.append(item["method"])
+        if refine and any(m in CLINICAL_METHODS for m in methods):raise ValueError("Clinical requires separate FLAIR refinement of its saved T1")
         if len(set(methods))!=len(methods) or plan[0]!={"method":method,"retain_reconstruction":retain}:
             raise ValueError("Experiment methods must be distinct and match first job")
         clean["batch_methods"]=plan
@@ -525,6 +531,75 @@ class Store:
             self.active=id
             return meta
 
+    def create_saved_refinement(self,parent_id,req):
+        """Use a retained synthetic T1 exactly as saved; never invoke its network again."""
+        with self.lock:
+            self.require_available()
+            parent_id=checked_id(parent_id)
+            parent=read(self.reports/(parent_id+".json"))
+            if parent.get("id")!=parent_id or parent.get("method") not in RETAINABLE_METHODS:
+                raise ValueError("Not a saved synthetic reconstruction")
+            inventory=self.catalog(parent["study_id"])
+            origin=parent.get("source_inventory")
+            candidates=followup.eligible_flairs(inventory,origin,parent["exam_date"])
+            if not isinstance(req,dict) or req.get("confirm") is not True:
+                raise ValueError("Explicit paired-source confirmation required")
+            fid=checked_id(req.get("series_id"))
+            matches=[r for r in candidates if r["series_id"]==fid]
+            if len(matches)!=1:raise ValueError("No matching measured 3D FLAIR in registered examination")
+            row=matches[0]
+            handle,info=self.open_reconstruction(parent_id)
+            with handle:
+                part={k:req.get(k) for k in ("series_id","format","extension","count","bytes","reuse_source")}
+                clean=clean_request({"study_id":parent["study_id"],"exam_date":parent["exam_date"],
+                    "method":"synthsr","contrast":"T1","format":"nifti","extension":".nii.gz","count":1,
+                    "bytes":info["bytes"],"confirm":True,"catalog_id":origin["catalog_id"],
+                    "series_id":origin["series"]["series_id"],"flair_refine":True,"flair":part})
+                flair=clean["flair"]
+                if row["format"]!=flair["format"] or row["count"]!=flair["count"] or row.get("size_bytes",flair["bytes"])!=flair["bytes"]:
+                    raise ValueError("FLAIR does not match registered metadata")
+                flair["inventory"]=row
+                if shutil.disk_usage(self.root).free < clean["bytes"]+flair["bytes"]+15*1024**3:
+                    raise ValueError("Insufficient free data disk space")
+                id=secrets.token_hex(16);folder=self.jobs/id;folder.mkdir(mode=0o700)
+                try:
+                    (folder/"input").mkdir(mode=0o700);(folder/"flair"/"input").mkdir(parents=True,mode=0o700)
+                    dst=folder/"input"/"000001.nii.gz"
+                    with dst.open("xb") as out:shutil.copyfileobj(handle,out,1024**2)
+                    dst.chmod(0o600)
+                    if digest(dst)!=info["sha256"]:raise ValueError("Saved reconstruction digest mismatch")
+                    meta=dict(clean,id=id,method=parent["method"],state="uploading",received=clean["bytes"],files=1,created_utc=now(),
+                              operation="flair_refine",defer_score=True,reconstruction_parent_id=parent_id,
+                              reconstruction_sha256=info["sha256"],source_inventory=origin)
+                    flair.update(received=0,files=0)
+                    if flair["reuse_source"]:
+                        self.sources.reuse(folder/"flair",flair);flair.update(received=flair["bytes"],files=flair["count"])
+                    write(folder/"parent-report.json",parent);write(folder/"job.json",meta)
+                except BaseException:
+                    shutil.rmtree(folder);raise
+            self.active=id;return meta
+
+    def create_saved_score(self,parent_id,confirm):
+        with self.lock:
+            self.require_available()
+            if confirm is not True:raise ValueError("Explicit PACNI confirmation required")
+            parent_id=checked_id(parent_id);parent=read(self.reports/(parent_id+".json"))
+            if parent.get("id")!=parent_id or parent.get("method") not in METHODS or parent.get("operation")!="flair_refine" or parent.get("structural_qc")!="pass" or parent.get("flair_refinement",{}).get("status")!="applied":
+                raise ValueError("Verified FLAIR refinement required before PACNI")
+            manifest=parent.get("score_stats")
+            src=self.job(parent_id)/"score-stats"
+            followup.verify_stats(src,manifest)
+            id=secrets.token_hex(16);folder=self.jobs/id;folder.mkdir(mode=0o700)
+            try:
+                followup.copy_stats(src,folder/"score-input",manifest)
+                write(folder/"parent-report.json",parent)
+                meta={"id":id,"method":parent["method"],"study_id":parent["study_id"],"exam_date":parent["exam_date"],
+                      "operation":"pacni_score","refinement_parent_id":parent_id,"state":"running","created_utc":now(),"started_utc":now(),"retain_reconstruction":False}
+                write(folder/"job.json",meta)
+            except BaseException:
+                shutil.rmtree(folder);raise
+            self.active=id;self.launch(folder,meta);return meta
+
     def upload(self,id,index,size,stream,role="primary"):
         with self.lock:
             folder=self.job(id);meta=read(folder/"job.json")
@@ -619,7 +694,7 @@ class Store:
                 report=read(folder/"report.json")
                 if report["id"]!=id or report["status"] not in {"complete","pacni_blocked"}:
                     raise ValueError("Invalid worker report")
-                cloud_progress.mark(folder,meta["method"],"publish")
+                cloud_progress.mark(folder,meta["method"],"publish",meta.get("operation"))
                 retain_failed=False
                 if meta.get("retain_reconstruction"):
                     try:
@@ -638,7 +713,7 @@ class Store:
                 try:
                     if retain_failed: raise ValueError("Reconstruction retention failed; scratch preserved")
                     no_active_job_container(id)
-                    for name in ("input","converted","flair","subjects","generated","scoring","logs","progress-history","report.json","console.log","source-view.nii.gz"):
+                    for name in ("input","converted","flair","subjects","generated","scoring","logs","progress-history","report.json","console.log","source-view.nii.gz","parent-report.json","score-input"):
                         if keep_work and name in ("subjects","scoring","logs","console.log"): continue
                         path=folder/name
                         if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
@@ -751,6 +826,18 @@ class Store:
                     summary={k:r.get(k) for k in ("id","study_id","exam_date","started_utc","finished_utc","method","pacni","status","structural_qc")}
                     summary["report_type"]=report_type(r)
                     if "score_protocol" in r: summary["score_protocol"]=r["score_protocol"]
+                    for key in ("operation","reconstruction_parent_id","refinement_parent_id"):
+                        if key in r:summary[key]=r[key]
+                    if r.get("operation")=="flair_refine" and r.get("structural_qc")=="pass" and r.get("flair_refinement",{}).get("status")=="applied":
+                        try:
+                            followup.verify_stats(self.job(p.stem)/"score-stats",r.get("score_stats"))
+                            summary["score_ready"]=True
+                        except (OSError,ValueError,TypeError,KeyError):pass
+                    source=r.get("source_inventory")
+                    series=source.get("series") if isinstance(source,dict) else None
+                    if isinstance(series,dict):
+                        try:summary["source_series"]={"catalog_id":checked_id(source.get("catalog_id")),"series_id":checked_id(series.get("series_id"))}
+                        except ValueError:pass
                     for key in ("batch_id","batch_index","batch_total"):
                         if key in r:summary[key]=r[key]
                     if isinstance(r.get("flair_refinement"),dict): summary["flair_status"]=r["flair_refinement"].get("status")
@@ -914,6 +1001,8 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
             try:
                 path=urlsplit(self.path).path;body=self.json_body(256*1024 if path=="/api/catalog" else 8192)
                 if path=="/api/job": self.respond(201,store.create(body))
+                elif path.startswith("/api/refine/"): self.respond(201,store.create_saved_refinement(path.rsplit("/",1)[1],body))
+                elif path.startswith("/api/score/"): self.respond(202,store.create_saved_score(path.rsplit("/",1)[1],body.get("confirm") if isinstance(body,dict) else None))
                 elif path=="/api/catalog": self.respond(201,store.save_catalog(body))
                 elif path.startswith("/api/catalog-delete/"):
                     store.delete_catalog(path.rsplit("/",1)[1],body.get("confirm") if isinstance(body,dict) else None);self.respond(200,{"deleted":True})
