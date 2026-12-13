@@ -38,7 +38,10 @@ def report_type(r):
         return value if isinstance(value,str) and value else "unknown"
     return "brain_age" if r.get("method") in METHODS else "unknown"
 
-MODEL_ACTIONS={"status":("print_status()",""),"download-super":("download_super()",""),
+MODEL_ACTIONS={"status":("print_cloud_snapshot()",""),"download-super":("download_super()",""),
+               "install-synthsr-image":("sr.prepare_image()",""),
+               "download-synthsr-weights":("sr.download_model()",""),
+               "restore-fs82-image":("restore_fs82_image()","DOWNLOAD 8.2\n"),
                "install-runtime":("install_runtime()","DOWNLOAD 8.2\n"),
                "prepare-synthsr":("sr.prepare()",""),
                "delete-synthsr":("remove_cache('synthsr')","DELETE synthsr\n"),
@@ -569,7 +572,7 @@ class Store:
     def model(self,req):
         action=req.get("action") if isinstance(req,dict) else None
         confirmed = req.get("confirm") if isinstance(req,dict) else None
-        if action not in MODEL_ACTIONS or (action=="delete-fs82-image" and confirmed!="DELETE FS82") or (action not in {"status","delete-fs82-image"} and confirmed is not True):
+        if action not in MODEL_ACTIONS or (action=="delete-fs82-image" and confirmed!="DELETE FS82") or (action=="restore-fs82-image" and confirmed!="RESTORE FS82") or (action not in {"status","delete-fs82-image","restore-fs82-image"} and confirmed is not True):
             raise ValueError("Unknown/unconfirmed model action")
         with self.lock:
             self.require_available()
@@ -595,7 +598,7 @@ class Store:
             if meta.get("kind")=="model":
                 if meta["action"]!="status": rootless_available()
                 expr,stdin=MODEL_ACTIONS[meta["action"]]
-                command=[sys.executable,"-c","import model_center as m; m."+expr]
+                command=[sys.executable,"-c","import model_center as m; m."+expr+("; m.print_cloud_snapshot()" if meta["action"]!="status" else "")]
             else:
                 command=[sys.executable,str(CODE/"scripts"/"cloud_server.py"),"--worker",str(folder),str(self.shared)]
                 stdin=""

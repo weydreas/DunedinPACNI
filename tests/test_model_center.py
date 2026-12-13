@@ -16,6 +16,19 @@ class ModelCenterTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_snapshot_is_read_only_and_sizes_are_measured(self):
+        w,meta,_=mc.cache_paths(self.root)
+        w.parent.mkdir(parents=True)
+        w.write_bytes(b"test")
+        meta.write_text(mc.json.dumps({"source":mc.URL,"bytes":4,"sha256":mc.sr.digest(w)}))
+        with mock.patch.object(mc.sr,"engine",return_value="RUNNING"), mock.patch.object(mc.sr,"local_image",side_effect=lambda ref: mc.ISOLATED_SUPER_ID if ref==mc.ISOLATED_SUPER_TAG else None), mock.patch.object(mc,"inspect_image",return_value={"Size":5788000000}), mock.patch.object(mc.subprocess,"run") as run:
+            data=mc.cloud_snapshot(self.root)
+        self.assertEqual(data["rows"]["super_image"],{"state":"present","bytes":5788000000})
+        self.assertEqual(data["rows"]["super_weights"],{"state":"present","bytes":4})
+        self.assertEqual(data["rows"]["fs82_image"]["state"],"missing")
+        self.assertEqual(data["rows"]["synth_weights"]["state"],"missing")
+        run.assert_not_called()
+
     def test_missing_and_partial_are_not_ready(self):
         self.assertEqual(mc.super_state(self.root)[0], "MISSING")
         w, meta, part = mc.cache_paths(self.root)

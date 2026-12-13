@@ -261,7 +261,9 @@ def download_model(root=ROOT):
             return
         if state != "MISSING":
             raise RuntimeErrorLocal("Local SynthSR weights changed; preserve for review")
+        print("MODEL_STAGE download", flush=True)
         fetch_archive(part)
+        print("MODEL_STAGE weights-verify", flush=True)
         fd, name = tempfile.mkstemp(prefix=".download-", suffix=".tmp", dir=p.parent)
         os.close(fd)
         tmp = Path(name)
@@ -291,6 +293,25 @@ def download_model(root=ROOT):
     print("Downloaded SynthSR weights verified (SHA-256).", flush=True)
 
 
+def prepare_image(root=ROOT, tag=None):
+    """Explicit image-only setup; never download, adopt or modify model weights."""
+    tag = tag or image_name()
+    if not engine().startswith("RUNNING"):
+        raise RuntimeErrorLocal("Docker Linux Engine unavailable")
+    image = local_image(tag)
+    if image is None:
+        print("MODEL_STAGE build", flush=True)
+        subprocess.run(["docker", "build", "--build-arg", "INCLUDE_MODEL=0",
+                        "-t", tag, "-f", str(root / "docker" / "Dockerfile.synthsr"),
+                        str(root)], check=True)
+        image = local_image(tag)
+        if image is None:
+            raise RuntimeErrorLocal("SynthSR image not found after build")
+    print("MODEL_STAGE runtime-verify", flush=True)
+    verify_runtime(image)
+    return image
+
+
 def prepare(root=ROOT, tag=None):
     """Only explicit inference/setup may build/download; reuse local weights."""
     tag = tag or image_name()
@@ -311,6 +332,7 @@ def prepare(root=ROOT, tag=None):
         raise RuntimeErrorLocal("SynthSR weight verification failed before runtime setup")
     if image is None:
         print("Building SynthSR runtime using verified local weights.", flush=True)
+        print("MODEL_STAGE build", flush=True)
         subprocess.run(["docker", "build", "--build-arg", "INCLUDE_MODEL=0",
                         "-t", tag, "-f", str(root / "docker" / "Dockerfile.synthsr"),
                         str(root)], check=True)
@@ -320,6 +342,7 @@ def prepare(root=ROOT, tag=None):
         verify_runtime(image)
     if cache_state(root) != "VERIFIED":
         raise RuntimeErrorLocal("SynthSR weight verification failed")
+    print("MODEL_STAGE runtime-verify", flush=True)
     print("Using verified local SynthSR weights; inference is offline.", flush=True)
     return image, model_path(root).resolve()
 
