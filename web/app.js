@@ -482,7 +482,7 @@ function renderLibraryOverview(groups,dirs,ignored){
     const date=group.dates.length?group.dates.map(displayDate).join(" / "):"Дата неизвестна";
     const kind=group.modalities.map(x=>libraryModalities[x]).join(" + ");
     const known=group.regions.filter(x=>x!=="unknown");
-    const summary=node("summary",date+" · "+kind+(known.length===1?" · "+libraryRegions[known[0]]:"")+" · "+group.series.length+" сер."+(group.unverified?" · не подтверждена принадлежность":group.conflict?" · неоднородные метаданные":""));
+    const summary=node("summary",date+" · "+kind+(known.length===1?" · "+libraryRegions[known[0]]:"")+" · "+group.series.length+" сер."+(group.flair3dCount?" · 3D FLAIR: "+group.flair3dCount+" кандид.":group.flairCount?" · FLAIR: "+group.flairCount+" кандид.":"")+(group.unverified?" · не подтверждена принадлежность":group.conflict?" · неоднородные метаданные":""));
     details.append(summary);
     const handle=MRIInventory.libraryFolder(group,groups,dirs);
     if(handle){
