@@ -348,21 +348,27 @@ function libraryGroups(rows){
       unverified:series.some(r=>r.libraryUnverified)};
   }).sort((a,b)=>(b.dates[0]||"").localeCompare(a.dates[0]||""));
 }
-function libraryFolder(group,all,dirs){
+function libraryFolder(group,all,dirs,marked=new Set()){
   if(group.conflict||group.unverified||group.modalities.some(x=>x!=="MR")||
     group.regions.some(x=>!["brain","unknown"].includes(x)))return null;
   const paths=group.series.flatMap(r=>r.paths);
   if(!paths.length)return null;
-  // Shallowest exclusive subtree: preserves the original study directory
-  // (and its existing study.json) rather than inventing a new study identity.
+  const foreignAt=prefix=>all.filter(g=>g!==group&&g.series.some(r=>r.paths.some(x=>x.startsWith(prefix))));
+  // A pre-existing study marker takes precedence over a convenient parent.
+  // Never pick a replacement directory when existing identity is ambiguous.
+  const intersecting=[...marked].filter(prefix=>prefix&&paths.some(x=>x.startsWith(prefix)));
+  const candidates=intersecting.filter(prefix=>paths.every(x=>x.startsWith(prefix))&&dirs.has(prefix)&&
+    !foreignAt(prefix).some(g=>!g.unverified)&&
+    ![...marked].some(other=>other!==prefix&&other.startsWith(prefix)));
+  if(intersecting.length)return candidates.length===1?dirs.get(candidates[0]):null;
   const parts=paths[0].split("/").slice(0,-1);
   for(let i=1;i<=parts.length;i++){
     const prefix=parts.slice(0,i).join("/")+"/";
     if(!paths.every(x=>x.startsWith(prefix)))continue;
-    const foreign=all.filter(g=>g!==group&&g.series.some(r=>r.paths.some(x=>x.startsWith(prefix))));
-    if(!foreign.length&&dirs.has(prefix))return dirs.get(prefix);
+    const foreign=foreignAt(prefix);
+    if(!foreign.length&&dirs.has(prefix)&&![...marked].some(other=>other.startsWith(prefix)))return dirs.get(prefix);
     // Standalone NIfTI/unreadable content is not proven to be part of this
-    // examination. Never descend past it to invent a replacement study root.
+    // examination. Without an existing marker, never guess its study root.
     if(foreign.some(g=>g.unverified))return null;
   }
   return null;

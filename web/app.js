@@ -473,7 +473,7 @@ async function changeCatalog(id){
 $("catalogSelect").addEventListener("change",safe(()=>changeCatalog($("catalogSelect").value)));
 const libraryModalities={MR:"МРТ",CT:"КТ",PT:"ПЭТ",NM:"Ядерная медицина",US:"УЗИ",CR:"Рентген",DX:"Рентген",MG:"Маммография",XA:"Ангиография",RF:"Рентгеноскопия",SC:"Вторичное изображение",unknown:"Тип не определён"};
 const libraryRegions={brain:"Голова / головной мозг",neck:"Шея",spine:"Позвоночник",chest:"Грудная клетка",abdomen:"Брюшная полость",pelvis:"Малый таз",limb:"Конечности / суставы",wholebody:"Всё тело",multiple:"Несколько областей в серии",unknown:"Область не определена"};
-function renderLibraryOverview(groups,dirs,ignored){
+function renderLibraryOverview(groups,dirs,ignored,marked=new Set()){
   clear("libraryTree");
   $("libraryPanel").hidden=false;
   $("librarySummary").textContent=groups.length+" групп · "+groups.reduce((n,g)=>n+g.series.length,0)+" серий · прочие файлы: "+ignored+". Заголовки читаются локально. Ничего не загружено и не зарегистрировано.";
@@ -484,7 +484,7 @@ function renderLibraryOverview(groups,dirs,ignored){
     const known=group.regions.filter(x=>x!=="unknown");
     const summary=node("summary",date+" · "+kind+(known.length===1?" · "+libraryRegions[known[0]]:"")+" · "+group.series.length+" сер."+(group.flair3dCount?" · 3D FLAIR: "+group.flair3dCount+" кандид.":group.flairCount?" · FLAIR: "+group.flairCount+" кандид.":"")+(group.unverified?" · не подтверждена принадлежность":group.conflict?" · неоднородные метаданные":""));
     details.append(summary);
-    const handle=MRIInventory.libraryFolder(group,groups,dirs);
+    const handle=MRIInventory.libraryFolder(group,groups,dirs,marked);
     if(handle){
       const open=node("button","Открыть обследование");open.type="button";
       open.addEventListener("click",safe(async()=>{if(scanning||uploading||catalogBusy||exporting)return;await openFolder(null,handle);}));
@@ -536,7 +536,7 @@ async function openFolder(expected=null,provided=null,reindex=false){
     // Scan before creating any local catalog marker. A library root is not
     // an examination and must not be assigned a study ID or registered.
     let visited=0,ignored=0;
-    const dirs=new Map([["",selected]]);
+    const dirs=new Map([["",selected]]),marked=new Set();
     const groups=new Map(),unreadableDirs=new Set(),studies=new Set(),dates=new Set();
     function add(format,entries,meta,label,extension){
       const size=entries.reduce((sum,x)=>sum+(x.size||0),0);
@@ -548,7 +548,13 @@ async function openFolder(expected=null,provided=null,reindex=false){
         if(++visited>30000)throw Error("Более 30 000 элементов. Выберите часть библиотеки.");
         if(visited%10===0)$("sourceInfo").textContent="Локальная проверка: "+visited+" элементов…";
         if(h.kind==="directory"){
-          if(name==="DunedinPACNI")continue;
+          if(name==="DunedinPACNI"){
+            // Do not read or expose the marker during library browsing.
+            // Treat inaccessible or malformed existing metadata conservatively.
+            try{await h.getFileHandle("study.json");marked.add(prefix);}
+            catch(e){if(e.name!=="NotFoundError")marked.add(prefix);}
+            continue;
+          }
           if(depth>=8)throw Error("Слишком глубокое дерево папок. Выберите более узкую папку исследования.");
           dirs.set(prefix+name+"/",h);await walk(h,prefix+name+"/",depth+1);continue;
         }
@@ -618,7 +624,7 @@ async function openFolder(expected=null,provided=null,reindex=false){
     const libraryOnly=mixed||nonBrain||(!studies.size&&overview.length>1);
     if(libraryOnly){
       if(expected&&(reindex||expected.homogeneity!=="mixed"))throw Error("Зарегистрированная папка содержит смешанные исследования или другие анатомические области. Каталог не изменён.");
-      renderLibraryOverview(overview,dirs,ignored);
+      renderLibraryOverview(overview,dirs,ignored,marked);
       folder=null;studyId=null;catalog=null;catalogSaved=false;choices=[];catalogDate=null;
       $("folder").textContent=": обзор библиотеки";$("sourceInfo").textContent="Раскройте обследование, затем серии. Вычисления и регистрация общего набора заблокированы.";
       $("inventoryPanel").hidden=true;
