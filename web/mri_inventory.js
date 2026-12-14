@@ -242,8 +242,7 @@ function patientIdentity(headers){
   if(mixed||ids.size!==1||headers.some(h=>!h.patientId))return {identity:null,mixed};
   return {identity:JSON.parse([...ids][0]),mixed:false};
 }
-async function patientCode(identity,studyId,storage,webCrypto){
-  if(!identity)return null;
+async function localMac(message,storage,webCrypto){
   try{
     // Installation-local secret: never send PatientID, issuer, or key to VDS.
     const name="pacni.patient-key.v1";
@@ -254,11 +253,18 @@ async function patientCode(identity,studyId,storage,webCrypto){
     }
     const raw=Uint8Array.from(hex.match(/../g),x=>parseInt(x,16));
     const key=await webCrypto.subtle.importKey("raw",raw,{name:"HMAC",hash:"SHA-256"},false,["sign"]);
-    // Without an issuing authority, do not assert cross-study patient linkage.
-    const message=JSON.stringify(["pacni-v1",identity[0],identity[1]||"",identity[1]?"":studyId]);
     const mac=await webCrypto.subtle.sign("HMAC",key,new TextEncoder().encode(message));
     return Array.from(new Uint8Array(mac).slice(0,16),x=>x.toString(16).padStart(2,"0")).join("");
   }catch(_){return null;}
+}
+async function patientCode(identity,studyId,storage,webCrypto){
+  if(!identity)return null;
+  // Without an issuing authority, do not assert cross-study patient linkage.
+  return localMac(JSON.stringify(["pacni-v1",identity[0],identity[1]||"",identity[1]?"":studyId]),storage,webCrypto);
+}
+async function studyCode(uid,storage,webCrypto){
+  if(typeof uid!=="string"||!UID.test(uid)||uid.length>64)return null;
+  return localMac(JSON.stringify(["pacni-study-v1",uid]),storage,webCrypto);
 }
 function matchCatalog(saved,mapping,scanned,additive=false){
   // The local mapping is never used to open paths. Compare it to a fresh scan.
@@ -382,7 +388,8 @@ function reconcileLibrary(groups,registered,evidence,complete=true){
   const intersects=(group,prefix)=>group.series.some(r=>r.paths.some(path=>path.startsWith(prefix)));
   for(const group of groups){
     const hits=evidence.filter(e=>e.verified&&within(group,e.prefix));
-    const ids=[...new Set(hits.map(e=>e.study_id))];
+    const codeHits=group.study_code?registered.filter(r=>r.study_code===group.study_code):[];
+    const ids=[...new Set([...hits.map(e=>e.study_id),...codeHits.map(r=>r.study_id)])];
     if(ids.length===1&&!group.conflict&&!evidence.some(e=>e.study_id!==ids[0]&&intersects(group,e.prefix))){
       if(!matched.has(ids[0]))matched.set(ids[0],[]);
       matched.get(ids[0]).push(group);continue;
@@ -393,6 +400,6 @@ function reconcileLibrary(groups,registered,evidence,complete=true){
   }
   return {matched,fresh,uncertain};
 }
-return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence,libraryModality,libraryRegion,libraryHeader,libraryGroups,libraryFolder,reconcileLibrary};
+return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence,libraryModality,libraryRegion,libraryHeader,libraryGroups,libraryFolder,reconcileLibrary,studyCode};
 })();
 if(typeof module!=="undefined")module.exports=MRIInventory;

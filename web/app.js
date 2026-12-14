@@ -4,7 +4,7 @@ let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],curre
 let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",renderedSources="",pendingFolder=null;
 let comparisonReport=null,reportRequest=0;
 let modelInventory=null;
-let libraryRoot=null,libraryScan=null,activeNewGroup=null;
+let libraryRoot=null,libraryScan=null,activeNewGroup=null,libraryBatchBusy=false;
 const linkedFolders=new Map(),registeredNodes=new Map(),newGroupNodes=new Map();
 const uuid=()=>crypto.randomUUID().replaceAll("-","");
 const validId=s=>typeof s==="string"&&/^[0-9a-f]{32}$/.test(s);
@@ -68,11 +68,11 @@ async function openViewer(r){
 }
 for(const b of document.querySelectorAll("[data-tab]")) b.addEventListener("click",()=>tab(b.dataset.tab));
 function enabled(){
-  $("pick").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy||exporting;
+  $("pick").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy||exporting||libraryBatchBusy;
   $("localizeData").disabled=$("pick").disabled;
-  $("catalogSelect").disabled=scanning||uploading||catalogBusy;
+  $("catalogSelect").disabled=scanning||uploading||catalogBusy||libraryBatchBusy;
   $("catalogReconnect").hidden=Boolean(folder)||!catalog||!catalogSaved;
-  $("catalogReconnect").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy;
+  $("catalogReconnect").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy||libraryBatchBusy;
   $("reconnectNearRun").hidden=$("catalogReconnect").hidden;
   $("reconnectNearRun").disabled=$("catalogReconnect").disabled;
   for(const id of ["catalogReconnect","reconnectNearRun"])$(id).textContent=pendingFolder?"Разрешить доступ к оригиналам":"Найти исходные файлы";
@@ -89,7 +89,7 @@ function enabled(){
   const queued=state.jobs.some(j=>j.state==="queued");
   const batch=methods.length>1;
   const validBatch=!batch||(methods.every(m=>batchable.includes(m))&&new Set(methods).size===methods.length&&catalogSaved&&(!methods.includes("clinical_fs74")||!$("flairRefine").checked));
-  const planLocked=scanning||uploading||catalogBusy||!!state.active||queued||state.interrupted;
+  const planLocked=scanning||uploading||catalogBusy||libraryBatchBusy||!!state.active||queued||state.interrupted;
   for(const n of [2,3]){
     $("batchRow"+n).hidden=!$("batchMethod"+n).value;
     $("batchMethod"+n).disabled=planLocked;$("batchRemove"+n).disabled=planLocked;
@@ -108,9 +108,9 @@ function enabled(){
   $("saveReconstruction").disabled=!artifact||!folder||studyId!==currentReport?.study_id||scanning||uploading||catalogBusy||exporting;
   $("deleteReconstruction").hidden=!artifact;
   $("deleteReconstruction").disabled=!artifact||scanning||uploading||catalogBusy||exporting;
-  $("catalogSave").disabled=!folder||!catalog||scanning||uploading||catalogBusy||!catalog.series.length;
+  $("catalogSave").disabled=!folder||!catalog||scanning||uploading||catalogBusy||libraryBatchBusy||catalogSaved||!catalog.series.length;
   $("catalogReindex").disabled=$("pick").disabled;
-  $("catalogDelete").disabled=!catalog||(!folder&&!catalogSaved)||scanning||uploading||catalogBusy;
+  $("catalogDelete").disabled=!catalog||!catalogSaved||scanning||uploading||catalogBusy||libraryBatchBusy;
   const chosen=$("series").value===""?null:choices[Number($("series").value)],stored=sourceFor(chosen);
   $("retainSource").disabled=!catalogSaved||!folder||!!stored||scanning||uploading||catalogBusy;
   if($("retainSource").disabled)$("retainSource").checked=false;
@@ -134,7 +134,7 @@ function enabled(){
   $("run").textContent=batch?"Запустить серию ("+methods.length+") · "+($("flairRefine").checked?"PACNI":"без PACNI"):$("flairRefine").checked?"Рассчитать DunedinPACNI":"Реконструкция и морфометрия (без PACNI)";
   $("queueResume").hidden=!queued||!!state.active||!!state.interrupted;
   $("queueResume").disabled=planLocked&&(!queued||!!state.active||!!state.interrupted||uploading||catalogBusy||scanning);
-  $("run").disabled=Boolean(!batchOK||queued||($("flairRefine").checked&&(!paired||(!sourceFor(paired)&&!paired.handles?.length)))||scanning||catalogBusy||!chosen?.selectable||state.active||state.interrupted||uploading||(!stored&&!chosen?.handles?.length)||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
+  $("run").disabled=Boolean(!batchOK||queued||($("flairRefine").checked&&(!paired||(!sourceFor(paired)&&!paired.handles?.length)))||scanning||catalogBusy||libraryBatchBusy||!chosen?.selectable||state.active||state.interrupted||uploading||(!stored&&!chosen?.handles?.length)||!studyId||!$("exam").value||!$("contrast").value||!$("series").value||!$("consent").checked);
   for(const b of document.querySelectorAll("[data-model]")){
     const action=b.dataset?.model;
     const component=b.dataset?.component;
@@ -450,10 +450,11 @@ function renderRegisteredTree(rows,labels,counts){
   parkInventory();clear("registeredTree");registeredNodes.clear();
   for(const [i,row] of rows.entries()){
     const details=node("details");details.className="library-study";
-    const summary=node("summary",labels[i]+(counts.get(labels[i])>1?" · "+row.study_id.slice(0,8):"")+" · "+row.series_count+" сер.");
+    const found=libraryScan?.matched.has(row.study_id);
+    const summary=node("summary",labels[i]+(counts.get(labels[i])>1?" · "+row.study_id.slice(0,8):"")+" · "+row.series_count+" сер."+(found?(linkedFolders.has(row.study_id)?" · найдено на диске":" · найдена копия; привязка требует проверки"):""));
     summary.addEventListener("click",safe(async e=>{
       e.preventDefault();
-      if(scanning||uploading||catalogBusy||exporting)return;
+      if(scanning||uploading||catalogBusy||exporting||libraryBatchBusy)return;
       if(studyId===row.study_id&&catalogSaved&&details.open){clearStudy();return;}
       activeNewGroup=null;
       await changeCatalog(row.study_id);
@@ -521,11 +522,11 @@ function renderLibraryOverview(groups,dirs,ignored,marked=new Set(),uncertain=ne
     if(uncertain.has(group))summary.textContent+=" · требуется сопоставление";
     details.append(summary);
     const preview=node("div");newGroupNodes.set(group,{details,preview});
-    const soleRoot=all.length===1&&!marked.size&&!group.conflict&&!group.unverified&&group.modalities.every(x=>x==="MR")&&group.regions.every(x=>["brain","unknown"].includes(x));
+    const soleRoot=all.length===1&&[...marked].every(x=>x==="")&&!group.conflict&&group.regions.every(x=>["brain","unknown"].includes(x))&&(group.modalities.every(x=>x==="MR")&&!group.unverified||group.unverified&&group.series.every(x=>x.format==="nifti"&&x.selectable&&["MR","unknown"].includes(x.libraryModality)));
     const handle=uncertain.has(group)?null:MRIInventory.libraryFolder(group,all,dirs,marked)||(soleRoot?dirs.get(""):null);
     if(handle){
       const open=node("button","Открыть обследование");open.type="button";
-      open.addEventListener("click",safe(async()=>{if(scanning||uploading||catalogBusy||exporting)return;activeNewGroup=group;await openFolder(null,handle);}));
+      open.addEventListener("click",safe(async()=>{if(scanning||uploading||catalogBusy||exporting||libraryBatchBusy)return;activeNewGroup=group;await openFolder(null,handle);}));
       preview.append(open);
     }else preview.append(node("p",uncertain.has(group)?"Нужна проверка идентичности. Повторно регистрировать нельзя.":"Только локальный обзор. Для вычислений нужен отдельно подтверждённый каталог одного обследования МРТ мозга."));
     for(const section of group.sections){
@@ -554,6 +555,10 @@ function renderLibraryOverview(groups,dirs,ignored,marked=new Set(),uncertain=ne
 async function reconcileScannedLibrary(groups,dirs,marked,rows,ignored){
   const listing=await api("/api/catalogs"),registered=listing.catalogs;
   const byId=new Map(registered.map(r=>[r.study_id,r])),evidence=[];
+  for(const group of groups){
+    const key=group.series[0]?.libraryKey;
+    if(!group.unverified&&!group.conflict&&key?.startsWith("dicom:"))group.study_code=await MRIInventory.studyCode(key.slice(6),window.localStorage,crypto);
+  }
   // Read only markers and versioned maps in the selected tree. Never match
   // solely by date, names, raw UID, or a marker without its full series map.
   for(const prefix of marked){
@@ -595,8 +600,10 @@ function renderDiscoveries(){
   renderLibraryOverview([...libraryScan.fresh,...libraryScan.uncertain],libraryScan.dirs,libraryScan.ignored,libraryScan.marked,new Set(libraryScan.uncertain),libraryScan.all);
 }
 async function scanLibrary(reindex=false){
-  if(scanning||uploading||catalogBusy||exporting)return;
+  if(scanning||uploading||catalogBusy||exporting||libraryBatchBusy)return;
   if(reindex&&!confirm("Повторно проверить выбранную библиотеку и дополнить подтверждённые серверные каталоги? Снимки, отчёты и идентификаторы сохраняются."))return;
+  libraryBatchBusy=true;enabled();
+  try{
   let handle=reindex?(libraryRoot||folder):null;
   if(handle){
     let permission=await handle.queryPermission({mode:"readwrite"}).catch(()=>"denied");
@@ -613,6 +620,7 @@ async function scanLibrary(reindex=false){
     catch(_){failures.push(id.slice(0,8));}
   }
   $("librarySummary").textContent+=" Повторно индексировано: "+updated+(failures.length?" · требуют проверки: "+failures.join(", "):"")+".";
+  }finally{libraryBatchBusy=false;enabled();}
 }
 async function openFolder(expected=null,provided=null,reindex=false,libraryMode=false){
   if(scanning||uploading||catalogBusy)return;
@@ -745,12 +753,16 @@ async function openFolder(expected=null,provided=null,reindex=false,libraryMode=
     const rank={native_candidate:0,restoration_candidate:1,unknown:2};
     choices.sort((a,b)=>rank[a.quality]-rank[b.quality]||a.label.localeCompare(b.label));
     catalog={schema:1,study_id:studyId,catalog_id:uuid(),homogeneity,series:choices.map(seriesData)};
+    if(!mixed&&studies.size===1&&!unreadableDirs.size){
+      const code=await MRIInventory.studyCode([...studies][0],window.localStorage,crypto);
+      if(code)catalog.study_code=code;
+    }
     if(!mixed&&!unreadableDirs.size&&patient.identity){
       let code=null;try{code=await MRIInventory.patientCode(patient.identity,studyId,window.localStorage,crypto);}catch(_){}
       if(code)catalog.patient_code=code;
     }
     if(expected){
-      const identityCompatible=!expected.patient_code||catalog.patient_code===expected.patient_code;
+      const identityCompatible=(!expected.patient_code||catalog.patient_code===expected.patient_code)&&(!expected.study_code||catalog.study_code===expected.study_code);
       let matches=null;
       if(identityCompatible&&homogeneity===expected.homogeneity){
         for(const name of ["series-catalog-"+expected.catalog_id+".json","series-catalog-pending-"+expected.catalog_id+".json"]){
@@ -776,6 +788,8 @@ async function openFolder(expected=null,provided=null,reindex=false,libraryMode=
         // from matching the still-v1 named local mapping.
         catalog={...catalog,catalog_id:expected.catalog_id,series:reindex?choices.map(seriesData):expected.series};
         if(expected.patient_code)catalog.patient_code=expected.patient_code;
+        if(expected.study_code)catalog.study_code=expected.study_code;
+        else if(!reindex)delete catalog.study_code;
         catalogSaved=true;
         if(reindex){
           const snapshot={...catalog,series:choices.map(c=>({...seriesData(c),label:c.label,files:c.paths}))};
@@ -807,7 +821,7 @@ async function openFolder(expected=null,provided=null,reindex=false,libraryMode=
 $("pick").addEventListener("click",safe(()=>scanLibrary(false)));
 $("localizeData").addEventListener("click",safe(async()=>{if($("localizeData").disabled)return;$("connectionMenu").open=false;tab("local");await scanLibrary(false);}));
 async function reconnectFolder(){
-  if(scanning||uploading||catalogBusy||!catalogSaved||folder||!catalog)return;
+  if(scanning||uploading||catalogBusy||libraryBatchBusy||!catalogSaved||folder||!catalog)return;
   const expected=catalog,handle=pendingFolder;
   if(!handle){await openFolder(expected);return;}
   // requestPermission must be called directly from a user click.
@@ -823,8 +837,8 @@ async function reconnectFolder(){
 for(const id of ["catalogReconnect","reconnectNearRun"])$(id).addEventListener("click",safe(reconnectFolder));
 $("catalogReindex").addEventListener("click",safe(()=>scanLibrary(true)));
 $("catalogSave").addEventListener("click",safe(async()=>{
-  if(!folder||!catalog||scanning||uploading||catalogBusy)return;
-  if(!confirm("Зарегистрировать на VDS каталог с датами, техническими параметрами и псевдонимным ID пациента (если определён)? Имена, исходный PatientID, описания, DICOM UID и снимки не передаются. Каталог содержит чувствительные данные."))return;
+  if(!folder||!catalog||scanning||uploading||catalogBusy||libraryBatchBusy||catalogSaved)return;
+  if(!confirm("Зарегистрировать на VDS каталог с датами, техническими параметрами и псевдонимным ID пациента и отпечатком исследования (если определены)? Имена, исходный PatientID, описания, DICOM UID и снимки не передаются. Каталог содержит чувствительные данные."))return;
   const snapshot=catalog;catalogBusy=true;enabled();
   try{
     // Keep an exact local mapping for a saved revision, even after a later scan.
@@ -842,7 +856,7 @@ $("catalogSave").addEventListener("click",safe(async()=>{
   }finally{catalogBusy=false;enabled();}
 }));
 $("catalogDelete").addEventListener("click",safe(async()=>{
-  if(!catalog||scanning||uploading||catalogBusy)return;
+  if(!catalog||!catalogSaved||scanning||uploading||catalogBusy||libraryBatchBusy)return;
   if(!confirm("Удалить только серверный каталог этого исследования? Локальные файлы и отчёты не изменятся."))return;
   catalogBusy=true;enabled();
   try{await api("/api/catalog-delete/"+catalog.study_id,{confirm:"DELETE"});catalogSaved=false;if(!folder){$("inventoryTitle").textContent="Каталог серий · удалён с VDS";$("folder").textContent=": каталог удалён с VDS · "+displayDate(catalogDate)+" · МРТ мозга";}$("catalogStatus").textContent="Серверный каталог удалён. Локальные файлы не изменены.";syncCatalogSelection();catalogListReady=false;await loadCatalogList();}

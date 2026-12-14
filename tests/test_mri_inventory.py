@@ -169,7 +169,7 @@ const els=new Map();
 function node(tag,text){return {tag,textContent:text,children:[],append(...x){this.children.push(...x)},addEventListener(e,fn){this.click=fn}};}
 const $=id=>{if(!els.has(id))els.set(id,node(id));return els.get(id);};
 const clear=id=>$(id).children=[];
-const newGroupNodes=new Map();let activeNewGroup=null;
+const newGroupNodes=new Map();let activeNewGroup=null,libraryBatchBusy=false;
 function parkInventory(){}function mountActiveInventory(){}
 const displayDate=x=>x;
 const safe=fn=>fn;
@@ -206,6 +206,10 @@ assert.equal(r.matched.size,0);assert.deepEqual(r.uncertain,[a,n,b]);
 r=I.reconcileLibrary([a,c],registered,evidence,false);assert.deepEqual(r.fresh,[]);assert.deepEqual(r.uncertain,[c]);
 r=I.reconcileLibrary([a],registered,[...evidence,{prefix:"old/",study_id:"other",verified:true}]);assert.equal(r.matched.size,0);
 assert.deepEqual(r.uncertain,[a]);
+const copy={...b,study_code:"fingerprint"};
+r=I.reconcileLibrary([copy,c],[{...registered[0],study_code:"fingerprint"}],[]);
+assert.deepEqual(r.matched.get("old-id"),[copy]);assert.deepEqual(r.fresh,[c]);
+r=I.reconcileLibrary([copy],[{...registered[0],study_code:"fingerprint"}],[{prefix:"copy/",study_id:"other",verified:true}]);assert.equal(r.matched.size,0);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js")],check=True)
         html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
@@ -313,7 +317,7 @@ const elements=new Map(),$=id=>{
 const clear=id=>$(id).replaceChildren();
 const Option=function(label,value){this.label=label;this.value=value;};
 const node=(tag,text)=>({tag,textContent:text,children:[],append(...x){this.children.push(...x)},addEventListener(e,fn){this.click=fn}});
-const safe=fn=>fn,registeredNodes=new Map(),newGroupNodes=new Map(),linkedFolders=new Map();let activeNewGroup=null;
+const safe=fn=>fn,registeredNodes=new Map(),newGroupNodes=new Map(),linkedFolders=new Map();let activeNewGroup=null,libraryBatchBusy=false,libraryScan=null;
 const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
 let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,pendingFolder=null,processingJob="",currentReport=null,state={jobs:[],active:"running-job"};
@@ -416,6 +420,11 @@ const store=new Map(),storage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(
  assert.equal(await I.patientCode(null,study,storage,crypto),null);
  assert.equal(await I.patientCode([a.patientId,a.issuer],study,{getItem(){throw Error("denied")}},crypto),null);
  assert.ok(!JSON.stringify([...store]).includes(a.patientId));
+ const fingerprint=await I.studyCode("1.2.3.4",storage,crypto);
+ assert.match(fingerprint,/^[a-f0-9]{32}$/);assert.equal(await I.studyCode("1.2.3.4",storage,crypto),fingerprint);
+ assert.notEqual(await I.studyCode("1.2.3.5",storage,crypto),fingerprint);
+ assert.notEqual(fingerprint,id);assert.equal(await I.studyCode("raw",storage,crypto),null);
+ assert.ok(!JSON.stringify([...store]).includes("1.2.3.4"));
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js"),str(ROOT/"web"/"app.js")],check=True)
@@ -634,7 +643,7 @@ const src=code.indexOf("function sourceFor("),srcEnd=code.indexOf("function sour
 const start=code.indexOf('$("run").addEventListener("click"'),end=code.indexOf("function table(",start);
 assert.ok(en>=0&&enEnd>en&&src>=0&&srcEnd>src&&start>=0&&end>start);
 const run=new Function("assert",String.raw`
-let handler,uploading=false,scanning=false,catalogBusy=false,exporting=false,catalogSaved=true,pendingFolder=null,currentReport=null,selectedJob="";
+let handler,uploading=false,scanning=false,catalogBusy=false,exporting=false,catalogSaved=true,pendingFolder=null,currentReport=null,selectedJob="",libraryBatchBusy=false;
 const studyId="a".repeat(32),catalogId="b".repeat(32),pId="c".repeat(32),fId="d".repeat(32),date="2020-01-01",folder={name:"fixture"};
 const file={size:5,lastModified:1};
 const primary={series_id:pId,selectable:true,contrast:"T1",acquisition:"3D",voxel_mm:[1,1,1],exam_date:date,format:"nifti",extension:".nii.gz"};
@@ -870,6 +879,27 @@ class CatalogServerTests(unittest.TestCase):
         self.assertEqual(len(self.store.list_catalogs()["catalogs"]),2)
         self.store.delete_catalog(new_study,"DELETE")
         self.assertEqual(len(self.store.list_catalogs()["catalogs"]),1)
+
+    def test_study_fingerprint_unique_and_immutable(self):
+        self.store.save_catalog(self.request)
+        code="f"*32
+        self.store.save_catalog(dict(self.request,study_code=code))
+        saved=self.store.catalog(self.request["study_id"])
+        self.assertEqual(saved["study_code"],code)
+        self.assertEqual(self.store.list_catalogs()["catalogs"][0]["study_code"],code)
+        self.store.save_catalog(self.request)
+        self.assertEqual(self.store.catalog(self.request["study_id"])["study_code"],code)
+        with self.assertRaises(ValueError):
+            self.store.save_catalog(dict(self.request,study_code="e"*32))
+        other=dict(self.request,study_id="d"*32,catalog_id="e"*32,study_code=code)
+        with self.assertRaises(ValueError):
+            self.store.save_catalog(other)
+        self.assertEqual(len(self.store.list_catalogs()["catalogs"]),1)
+        self.store.save_catalog(dict(other,study_code="e"*32))
+        self.assertEqual(len(self.store.list_catalogs()["catalogs"]),2)
+        for bad in ("1.2.3",True):
+            with self.assertRaises(ValueError):self.store.save_catalog(dict(self.request,study_code=bad))
+        self.assertEqual(self.store.catalog(self.request["study_id"])["series"],[self.series])
 
     def test_synthetic_catalog_roundtrip(self):
         row=dict(self.series,synthetic=True,selectable=False,quality="unknown",recommendation=None,reason="derived_source")
