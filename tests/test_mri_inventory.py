@@ -115,6 +115,80 @@ const gzip=require("node:zlib").gzipSync(nii);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js")],check=True)
 
+    def test_local_library_groups_and_exclusive_folders(self):
+        js=r"""
+const assert=require("node:assert/strict"), I=require(process.argv[1]);
+const row=(key,date,modality,region,path,extra={})=>({libraryKey:key,exam_date:date,libraryModality:modality,libraryRegion:region,paths:[path],...extra});
+const rows=[row("a","2020-01-01","MR","brain","2010/a/1"),row("a","2020-01-01","MR","brain","2010/b/2"),
+ row("b","2020-01-01","MR","brain","2011/a/1"),row("c","2021-01-01","CT","abdomen","ct/a/1"),row("c","2021-01-01","CT","chest","ct/b/1"),
+ row("d",null,"unknown","unknown","loose.nii",{libraryUnverified:true})];
+const groups=I.libraryGroups(rows);
+assert.equal(groups.length,4);assert.equal(groups[0].sections.length,2);
+assert.equal(groups[1].sections.length,1);assert.equal(groups[2].sections.length,1);
+assert.equal(groups[3].unverified,true);
+const dirs=new Map([["2010/",{name:"2010"}],["2010/a/",{name:"a"}],["2011/",{name:"2011"}],["ct/",{name:"ct"}]]);
+assert.equal(I.libraryFolder(groups[1],groups,dirs).name,"2010");
+assert.equal(I.libraryFolder(groups[0],groups,dirs),null);
+assert.equal(I.libraryFolder(groups[3],groups,dirs),null);
+const loose=I.libraryGroups([...rows,row("f",null,"unknown","unknown","2011/volume.nii",{libraryUnverified:true})]);
+assert.equal(I.libraryFolder(loose.find(g=>g.series[0].libraryKey==="b"),loose,dirs),null);
+const b=groups.find(g=>g.series[0].libraryKey==="b");
+dirs.set("2011/a/",{name:"original"});
+assert.equal(I.libraryFolder(b,groups,dirs,new Set(["2011/a/"])).name,"original");
+assert.equal(I.libraryFolder(loose.find(g=>g.series[0].libraryKey==="b"),loose,dirs,new Set(["2011/"])).name,"2011");
+assert.equal(I.libraryFolder(b,groups,dirs,new Set(["2011/","2011/a/"])).name,"original");
+assert.equal(I.libraryFolder(groups[1],groups,dirs,new Set(["2010/a/"])),null);
+assert.equal(I.libraryFolder(b,groups,dirs,new Set(["2011/other/"])).name,"original");
+const extra=I.libraryGroups([...rows,row("e","2020-02-01","MR","brain","2010/a/extra")]);
+assert.equal(I.libraryFolder(extra.find(g=>g.series[0].libraryKey==="a"),extra,dirs),null);
+assert.equal(I.libraryHeader([{bodyPart:"ABDOMEN",description:"T1",modality:"MR"}]).region,"abdomen");
+assert.equal(I.libraryHeader([{bodyPart:"HEAD",description:"T1",modality:"MR"}]).region,"brain");
+assert.equal(I.libraryHeader([{description:"T1 MPRAGE",modality:"MR"}]).region,"unknown");
+assert.equal(I.libraryHeader([{bodyPart:"HEAD",modality:"MR"},{bodyPart:"CHEST",modality:"MR"}]).region,"multiple");
+assert.equal(I.libraryGroups([row("x","2020-01-01","MR","brain","a/1"),row("x","2020-01-02","MR","brain","a/2")])[0].conflict,true);
+const flair=I.libraryGroups([row("x","2020-01-01","MR","brain","a/1",{contrast:"FLAIR",acquisition:"2D",voxel_mm:[1,1,6.5],thickness_mm:5,selectable:true}),
+row("x","2020-01-01","MR","brain","a/2",{contrast:"FLAIR",acquisition:"3D",voxel_mm:[1,1,1],thickness_mm:1,selectable:true}),
+row("x","2020-01-01","MR","brain","a/3",{contrast:"unknown",acquisition:"3D",header_details:{flair_hint:"tirm_long_ti"},voxel_mm:[1,1,1],thickness_mm:1,selectable:true})])[0];
+assert.equal(flair.flairCount,3);assert.equal(flair.flair3dCount,1);
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js")],check=True)
+        html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
+        self.assertIn('id="libraryPanel" hidden',html)
+        app=(ROOT/"web"/"app.js").read_text(encoding="utf-8")
+        self.assertLess(app.index("if(libraryOnly)"),app.index("if(!studyId){dir=await privateDir()"))
+        self.assertIn("folder=null;studyId=null;catalog=null;catalogSaved=false;choices=[]",app)
+
+    def test_library_tree_renderer(self):
+        js=r"""
+const assert=require("node:assert/strict"),fs=require("node:fs"),MRIInventory=require(process.argv[1]);
+const code=fs.readFileSync(process.argv[2],"utf8");
+const start=code.indexOf("const libraryModalities="),end=code.indexOf("async function openFolder(",start);
+assert.ok(start>=0&&end>start);
+const run=new Function("assert","MRIInventory",String.raw`
+const els=new Map();
+function node(tag,text){return {tag,textContent:text,children:[],append(...x){this.children.push(...x)},addEventListener(e,fn){this.click=fn}};}
+const $=id=>{if(!els.has(id))els.set(id,node(id));return els.get(id);};
+const clear=id=>$(id).children=[];
+const displayDate=x=>x;
+const safe=fn=>fn;
+let scanning=false,uploading=false,catalogBusy=false,exporting=false,calls=[];
+async function openFolder(expected,handle){calls.push([expected,handle]);}
+`+code.slice(start,end)+String.raw`
+const row=(key,region,modality,path,extra={})=>({libraryKey:key,libraryRegion:region,libraryModality:modality,paths:[path],handles:[{}],label:"Series",exam_date:"2020-01-01",contrast:"unknown",acquisition:"unknown",...extra});
+const groups=MRIInventory.libraryGroups([row("a","brain","MR","a/1",{contrast:"FLAIR",acquisition:"3D",voxel_mm:[1,1,1],thickness_mm:1,selectable:true}),row("b","abdomen","CT","b/1"),row("b","chest","CT","b/2")]);
+const handle={name:"a"};renderLibraryOverview(groups,new Map([["a/",handle]]),0);
+const tree=$("libraryTree").children;assert.equal(tree.length,2);
+assert.equal(tree[0].tag,"details");assert.match(tree[0].children[0].textContent,/3D FLAIR/);
+assert.equal(tree[0].children.filter(x=>x.tag==="details").length,0);
+assert.equal(tree[1].children.filter(x=>x.tag==="details").length,2);
+assert.equal(tree[1].children.some(x=>x.tag==="button"),false);
+const open=tree[0].children.find(x=>x.tag==="button");
+return (async()=>{await open.click();assert.deepEqual(calls,[[null,handle]]);scanning=true;await open.click();assert.equal(calls.length,1);})();
+`);
+run(assert,MRIInventory).catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js"),str(ROOT/"web"/"app.js")],check=True)
+
     def test_compact_information_widgets(self):
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn('Исходное исследование<span id="folder"', html)

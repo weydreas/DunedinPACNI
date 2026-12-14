@@ -4,7 +4,7 @@ const MRIInventory=(()=>{
 const LIMIT=2*1024*1024, UID=/^[0-9]+(?:\.[0-9]+)+$/, MR="1.2.840.10008.5.1.4.1.1.4";
 const longVR=new Set(["OB","OD","OF","OL","OV","OW","SQ","SV","UC","UN","UR","UT","UV"]);
 const shortVR=new Set(["AE","AS","AT","CS","DA","DS","DT","FD","FL","IS","LO","LT","PN","SH","SL","SS","ST","TM","UI","UL","US"]);
-const fields={"00100020":"patientId","00100021":"issuer","00080016":"sopClass","00080018":"sop","00080020":"date","00080060":"modality","00080008":"imageType","0008103e":"description","00181030":"protocol","00180024":"sequence","00180023":"acquisition","00180010":"agent","00180050":"thickness","00180088":"spacing","00180080":"tr","00180081":"te","00180082":"ti","00200011":"seriesNumber","0020000d":"study","0020000e":"series","00200052":"frame","00200032":"position","00200037":"orientation","00280008":"frames","00280010":"rows","00280011":"cols","00280030":"pixel"};
+const fields={"00100020":"patientId","00100021":"issuer","00080016":"sopClass","00080018":"sop","00080020":"date","00080060":"modality","00180015":"bodyPart","00080008":"imageType","0008103e":"description","00181030":"protocol","00180024":"sequence","00180023":"acquisition","00180010":"agent","00180050":"thickness","00180088":"spacing","00180080":"tr","00180081":"te","00180082":"ti","00200011":"seriesNumber","0020000d":"study","0020000e":"series","00200052":"frame","00200032":"position","00200037":"orientation","00280008":"frames","00280010":"rows","00280011":"cols","00280030":"pixel"};
 const finite=(x)=>typeof x==="number"&&Number.isFinite(x);
 const positive=(x)=>finite(x)&&x>0;
 const number=x=>typeof x==="string"&&x.trim()!==""&&Number.isFinite(Number(x))?Number(x):null;
@@ -302,6 +302,77 @@ function matchCatalog(saved,mapping,scanned,additive=false){
   return byFiles.size===0?matches:null;
 }
 
-return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence};
+// Library browsing is local-only. Study UID is a grouping key, not a patient
+// identity, and is never sent to the server or rendered in the overview.
+function libraryModality(value){
+  const v=String(value||"").trim().toUpperCase();
+  return ["MR","CT","PT","NM","US","CR","DX","MG","XA","RF","SC"].includes(v)?v:"unknown";
+}
+function libraryRegion(value){
+  const s=String(value||"").trim().toLowerCase().replace(/[_-]/g," ");
+  const hits=[];
+  if(/\b(brain|head|skull|cranial|cerebrum|pituitary|sella|neurocranium)\b|головн|гипофиз|череп|мозг/.test(s))hits.push("brain");
+  if(/\b(neck|cervical soft tissue|thyroid)\b|щитовид|мягкие ткани шеи/.test(s))hits.push("neck");
+  if(/\b(spine|spinal|cspine|tspine|lspine|cervical spine|thoracic spine|lumbar|sacrum|vertebra)\b|позвоноч|пояснич|крестец/.test(s))hits.push("spine");
+  if(/\b(chest|thorax|lung|pulmonary|mediastinum|heart|cardiac)\b|грудн|легк|лёгк|сердц/.test(s))hits.push("chest");
+  if(/\b(abdomen|abdominal|abdom(en)?pelvis|liver|hepatic|pancreas|kidney|renal|mrcp|bowel|enterography)\b|брюш|печен|печён|поджелуд|почек|кишеч/.test(s))hits.push("abdomen");
+  if(/\b(pelvis|pelvic|prostate|uterus|rectum|hip)\b|малый таз|малого таза|простат|матк/.test(s))hits.push("pelvis");
+  if(/\b(knee|ankle|foot|hand|wrist|elbow|shoulder|extremity|limb|femur|tibia)\b|колен|голеностоп|плечев|локтев|кисть|стопа/.test(s))hits.push("limb");
+  if(/\b(whole ?body|wholebody)\b|всё тело|все тело/.test(s))hits.push("wholebody");
+  return hits.length===1?hits[0]:hits.length>1?"multiple":"unknown";
+}
+function libraryHeader(headers){
+  const regions=new Set(headers.map(h=>{
+    const explicit=libraryRegion(h.bodyPart);
+    return explicit!=="unknown"?explicit:libraryRegion([h.description,h.protocol].filter(Boolean).join(" "));
+  }).filter(x=>x!=="unknown"));
+  const modalities=new Set(headers.map(h=>libraryModality(h.modality)));
+  return {region:regions.size===1?[...regions][0]:regions.size>1?"multiple":"unknown",
+    modality:modalities.size===1?[...modalities][0]:"unknown"};
+}
+function libraryGroups(rows){
+  const map=new Map();
+  for(const row of rows){
+    if(!map.has(row.libraryKey))map.set(row.libraryKey,[]);
+    map.get(row.libraryKey).push(row);
+  }
+  return [...map.values()].map(series=>{
+    const dates=[...new Set(series.map(r=>r.exam_date).filter(Boolean))].sort();
+    const modalities=[...new Set(series.map(r=>r.libraryModality||"unknown"))].sort();
+    const regions=[...new Set(series.map(r=>r.libraryRegion||"unknown"))].sort();
+    const known=regions.filter(x=>x!=="unknown");
+    const sections=known.length>1?regions.map(region=>({region,series:series.filter(r=>(r.libraryRegion||"unknown")===region)})):[{region:null,series}];
+    const flair=series.filter(r=>r.contrast==="FLAIR"||(r.header_details?.flair_hint&&r.header_details.flair_hint!=="none"));
+    const flair3d=flair.filter(r=>r.contrast==="FLAIR"&&r.libraryModality==="MR"&&r.selectable&&!r.synthetic&&r.acquisition==="3D"&&Array.isArray(r.voxel_mm)&&r.voxel_mm.every(x=>Number.isFinite(x)&&x>0&&x<=1.5)&&Number.isFinite(r.thickness_mm)&&r.thickness_mm>0&&r.thickness_mm<=1.5);
+    return {series,dates,modalities,regions,sections,flairCount:flair.length,flair3dCount:flair3d.length,conflict:series.some(r=>r.libraryConflict)||dates.length>1,
+      unverified:series.some(r=>r.libraryUnverified)};
+  }).sort((a,b)=>(b.dates[0]||"").localeCompare(a.dates[0]||""));
+}
+function libraryFolder(group,all,dirs,marked=new Set()){
+  if(group.conflict||group.unverified||group.modalities.some(x=>x!=="MR")||
+    group.regions.some(x=>!["brain","unknown"].includes(x)))return null;
+  const paths=group.series.flatMap(r=>r.paths);
+  if(!paths.length)return null;
+  const foreignAt=prefix=>all.filter(g=>g!==group&&g.series.some(r=>r.paths.some(x=>x.startsWith(prefix))));
+  // A pre-existing study marker takes precedence over a convenient parent.
+  // Never pick a replacement directory when existing identity is ambiguous.
+  const intersecting=[...marked].filter(prefix=>prefix&&paths.some(x=>x.startsWith(prefix)));
+  const candidates=intersecting.filter(prefix=>paths.every(x=>x.startsWith(prefix))&&dirs.has(prefix)&&
+    !foreignAt(prefix).some(g=>!g.unverified)&&
+    ![...marked].some(other=>other!==prefix&&other.startsWith(prefix)));
+  if(intersecting.length)return candidates.length===1?dirs.get(candidates[0]):null;
+  const parts=paths[0].split("/").slice(0,-1);
+  for(let i=1;i<=parts.length;i++){
+    const prefix=parts.slice(0,i).join("/")+"/";
+    if(!paths.every(x=>x.startsWith(prefix)))continue;
+    const foreign=foreignAt(prefix);
+    if(!foreign.length&&dirs.has(prefix)&&![...marked].some(other=>other.startsWith(prefix)))return dirs.get(prefix);
+    // Standalone NIfTI/unreadable content is not proven to be part of this
+    // examination. Without an existing marker, never guess its study root.
+    if(foreign.some(g=>g.unverified))return null;
+  }
+  return null;
+}
+return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence,libraryModality,libraryRegion,libraryHeader,libraryGroups,libraryFolder};
 })();
 if(typeof module!=="undefined")module.exports=MRIInventory;
