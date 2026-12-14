@@ -115,6 +115,36 @@ const gzip=require("node:zlib").gzipSync(nii);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js")],check=True)
 
+    def test_local_library_groups_and_exclusive_folders(self):
+        js=r"""
+const assert=require("node:assert/strict"), I=require(process.argv[1]);
+const row=(key,date,modality,region,path,extra={})=>({libraryKey:key,exam_date:date,libraryModality:modality,libraryRegion:region,paths:[path],...extra});
+const rows=[row("a","2020-01-01","MR","brain","2010/a/1"),row("a","2020-01-01","MR","brain","2010/b/2"),
+ row("b","2020-01-01","MR","brain","2011/a/1"),row("c","2021-01-01","CT","abdomen","ct/a/1"),row("c","2021-01-01","CT","chest","ct/b/1"),
+ row("d",null,"unknown","unknown","loose.nii",{libraryUnverified:true})];
+const groups=I.libraryGroups(rows);
+assert.equal(groups.length,4);assert.equal(groups[0].sections.length,2);
+assert.equal(groups[1].sections.length,1);assert.equal(groups[2].sections.length,1);
+assert.equal(groups[3].unverified,true);
+const dirs=new Map([["2010/",{name:"2010"}],["2010/a/",{name:"a"}],["2011/",{name:"2011"}],["ct/",{name:"ct"}]]);
+assert.equal(I.libraryFolder(groups[1],groups,dirs).name,"2010");
+assert.equal(I.libraryFolder(groups[0],groups,dirs),null);
+assert.equal(I.libraryFolder(groups[3],groups,dirs),null);
+const extra=I.libraryGroups([...rows,row("e","2020-02-01","MR","brain","2010/a/extra")]);
+assert.equal(I.libraryFolder(extra.find(g=>g.series[0].libraryKey==="a"),extra,dirs),null);
+assert.equal(I.libraryHeader([{bodyPart:"ABDOMEN",description:"T1",modality:"MR"}]).region,"abdomen");
+assert.equal(I.libraryHeader([{bodyPart:"HEAD",description:"T1",modality:"MR"}]).region,"brain");
+assert.equal(I.libraryHeader([{description:"T1 MPRAGE",modality:"MR"}]).region,"unknown");
+assert.equal(I.libraryHeader([{bodyPart:"HEAD",modality:"MR"},{bodyPart:"CHEST",modality:"MR"}]).region,"multiple");
+assert.equal(I.libraryGroups([row("x","2020-01-01","MR","brain","a/1"),row("x","2020-01-02","MR","brain","a/2")])[0].conflict,true);
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js")],check=True)
+        html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
+        self.assertIn('id="libraryPanel" hidden',html)
+        app=(ROOT/"web"/"app.js").read_text(encoding="utf-8")
+        self.assertLess(app.index("if(libraryOnly)"),app.index("if(!studyId){dir=await privateDir()"))
+        self.assertIn("folder=null;studyId=null;catalog=null;catalogSaved=false;choices=[]",app)
+
     def test_compact_information_widgets(self):
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn('Исходное исследование<span id="folder"', html)

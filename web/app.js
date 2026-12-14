@@ -400,6 +400,7 @@ async function folderPermission(handle){
   try{return await handle.queryPermission({mode:"readwrite"});}catch(_){return "denied";}
 }
 function clearStudy(){
+  $("libraryPanel").hidden=true;clear("libraryTree");
   pendingFolder=null;folder=null;studyId=null;catalog=null;catalogDate=null;catalogSaved=false;choices=[];
   $("catalogSelect").value="";
   $("folder").textContent="";
@@ -470,6 +471,46 @@ async function changeCatalog(id){
   }
 }
 $("catalogSelect").addEventListener("change",safe(()=>changeCatalog($("catalogSelect").value)));
+const libraryModalities={MR:"МРТ",CT:"КТ",PT:"ПЭТ",NM:"Ядерная медицина",US:"УЗИ",CR:"Рентген",DX:"Рентген",MG:"Маммография",XA:"Ангиография",RF:"Рентгеноскопия",SC:"Вторичное изображение",unknown:"Тип не определён"};
+const libraryRegions={brain:"Голова / головной мозг",neck:"Шея",spine:"Позвоночник",chest:"Грудная клетка",abdomen:"Брюшная полость",pelvis:"Малый таз",limb:"Конечности / суставы",wholebody:"Всё тело",multiple:"Несколько областей в серии",unknown:"Область не определена"};
+function renderLibraryOverview(groups,dirs,ignored){
+  clear("libraryTree");
+  $("libraryPanel").hidden=false;
+  $("librarySummary").textContent=groups.length+" групп · "+groups.reduce((n,g)=>n+g.series.length,0)+" серий · прочие файлы: "+ignored+". Заголовки читаются локально. Ничего не загружено и не зарегистрировано.";
+  for(const group of groups){
+    const details=node("details");details.className="library-study";
+    const date=group.dates.length?group.dates.map(displayDate).join(" / "):"Дата неизвестна";
+    const kind=group.modalities.map(x=>libraryModalities[x]).join(" + ");
+    const known=group.regions.filter(x=>x!=="unknown");
+    const summary=node("summary",date+" · "+kind+(known.length===1?" · "+libraryRegions[known[0]]:"")+" · "+group.series.length+" сер."+(group.unverified?" · не подтверждена принадлежность":group.conflict?" · неоднородные метаданные":""));
+    details.append(summary);
+    const handle=MRIInventory.libraryFolder(group,groups,dirs);
+    if(handle){
+      const open=node("button","Открыть обследование");open.type="button";
+      open.addEventListener("click",safe(async()=>{if(scanning||uploading||catalogBusy||exporting)return;await openFolder(null,handle);}));
+      details.append(open);
+    }else details.append(node("p","Только локальный обзор. Для вычислений нужен отдельно подтверждённый каталог одного обследования МРТ мозга."));
+    for(const section of group.sections){
+      let parent=details;
+      if(section.region){parent=node("details");parent.className="library-region";parent.append(node("summary",libraryRegions[section.region]+" · "+section.series.length+" сер."));details.append(parent);}
+      const list=node("div");list.className="library-series";
+      for(const row of section.series){
+        const line=node("div");line.className="library-series-row";
+        const title=node("div"),meta=node("div");
+        title.append(node("strong",row.header_details?.series_number!=null?"Серия "+row.header_details.series_number+" · "+row.label:row.label));
+        title.append(node("p",libraryModalities[row.libraryModality||"unknown"]+" · "+libraryRegions[row.libraryRegion||"unknown"]+" · "+row.handles.length+" файл(ов)"));
+        const geom=row.voxel_mm?.join(" × ")||"—";
+        meta.append(node("strong",row.contrast+" / "+row.acquisition+" · "+geom+" мм"));
+        const hd=row.header_details;
+        if(hd?.flair_hint&&hd.flair_hint!=="none")meta.append(node("p","Кандидат FLAIR"+(row.acquisition==="2D"?" · 2D":" · требует проверки")));
+        if(hd)meta.append(node("p","TR / TE / TI: "+[hd.tr_ms,hd.te_ms,hd.ti_ms].map(v=>v??"—").join(" / ")+" мс"));
+        line.append(title,meta);list.append(line);
+      }
+      parent.append(list);
+    }
+    $("libraryTree").append(details);
+  }
+}
 async function openFolder(expected=null,provided=null,reindex=false){
   if(scanning||uploading||catalogBusy)return;
   if(!provided&&!window.showDirectoryPicker)throw Error("Нужен Chromium-браузер и безопасный контекст (HTTPS или localhost).");
@@ -485,24 +526,17 @@ async function openFolder(expected=null,provided=null,reindex=false){
       if(identity.study_id!==expected.study_id)throw Error("Это другая папка. Выберите исходную папку зарегистрированного исследования.");
     }
   }catch(e){scanning=false;enabled();if(e.name==="AbortError")return;throw e;}
+  if(!provided&&!expected){$("libraryPanel").hidden=true;clear("libraryTree");}
   $("batchMethod2").value="";$("batchMethod3").value="";$("flairRefine").checked=false;$("flairSeries").value="";
   pendingFolder=null;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;$("upload").hidden=true;$("uploadText").textContent="";studyId=null;choices=[];clear("series");clear("inventory");
   if(!expected)$("catalogSelect").value="";
   $("inventoryPanel").hidden=true;$("catalogStatus").textContent="";$("selectionInfo").textContent="";$("exam").value="";$("contrast").value="";$("consent").checked=false;$("retain").checked=false;
   $("folder").textContent=": подключено "+folder.name;clear("localReports");enabled();
   try{
-    const dir=await privateDir();
-    try{
-      const h=await dir.getFileHandle("study.json"),s=JSON.parse(await (await h.getFile()).text());
-      if(!validId(s.study_id)||expected&&s.study_id!==expected.study_id)throw Error("Некорректный или другой локальный study.json");
-      studyId=s.study_id;
-    }catch(e){if(expected||e.name!=="NotFoundError")throw e;studyId=uuid();await writeFile(dir,"study.json",JSON.stringify({schema:1,study_id:studyId},null,2));}
-    if(!expected){
-      // A folder selected directly can already belong to a registered catalog.
-      const list=await api("/api/catalogs");
-      if(list.catalogs.some(c=>c.study_id===studyId))expected=await api("/api/catalog/"+studyId);
-    }
+    // Scan before creating any local catalog marker. A library root is not
+    // an examination and must not be assigned a study ID or registered.
     let visited=0,ignored=0;
+    const dirs=new Map([["",selected]]);
     const groups=new Map(),unreadableDirs=new Set(),studies=new Set(),dates=new Set();
     function add(format,entries,meta,label,extension){
       const size=entries.reduce((sum,x)=>sum+(x.size||0),0);
@@ -511,26 +545,26 @@ async function openFolder(expected=null,provided=null,reindex=false){
     }
     async function walk(current,prefix,depth){
       for await(const [name,h] of current.entries()){
-        if(++visited>6000)throw Error("Слишком большая папка. Выберите более узкую папку исследования.");
+        if(++visited>30000)throw Error("Более 30 000 элементов. Выберите часть библиотеки.");
         if(visited%10===0)$("sourceInfo").textContent="Локальная проверка: "+visited+" элементов…";
         if(h.kind==="directory"){
           if(name==="DunedinPACNI")continue;
           if(depth>=8)throw Error("Слишком глубокое дерево папок. Выберите более узкую папку исследования.");
-          await walk(h,prefix+name+"/",depth+1);continue;
+          dirs.set(prefix+name+"/",h);await walk(h,prefix+name+"/",depth+1);continue;
         }
         const lower=name.toLowerCase(),entry={h,path:prefix+name};
         if(lower.endsWith(".nii")||lower.endsWith(".nii.gz")){
-          let meta=MRIInventory.base();
+          let meta=MRIInventory.base(),libraryModality="unknown",libraryRegion="unknown";
           try{
             const file=await h.getFile();entry.size=file.size;entry.lastModified=file.lastModified;
             const info=await MRIInventory.niftiInfo(file);
             let sidecar={};
             const sideName=name.replace(/\.nii(?:\.gz)?$/i,".json");
             try{const file=await (await current.getFileHandle(sideName)).getFile();if(file.size<=256*1024){const parsed=JSON.parse(await file.text());if(parsed&&typeof parsed==="object"&&!Array.isArray(parsed))sidecar=parsed;}}catch(_){}
-            meta=MRIInventory.analyzeNifti(info,sidecar,name);
+            meta=MRIInventory.analyzeNifti(info,sidecar,name);libraryModality=MRIInventory.libraryModality(sidecar.Modality);libraryRegion=MRIInventory.libraryRegion(sidecar.BodyPartExamined||[sidecar.SeriesDescription,sidecar.ProtocolName].filter(Boolean).join(" "));
           }catch(_){meta.reason="unreadable";if(MRIInventory.syntheticEvidence(name))meta.synthetic=true;}
           if(meta.exam_date)dates.add(meta.exam_date);
-          add("nifti",[entry],meta,prefix+name,lower.endsWith(".gz")?".nii.gz":".nii");continue;
+          add("nifti",[entry],{...meta,libraryKey:"nifti:"+entry.path,libraryModality,libraryRegion,libraryUnverified:true},prefix+name,lower.endsWith(".gz")?".nii.gz":".nii");continue;
         }
         if(lower==="dicomdir"||/\.(json|txt|csv|pdf|jpg|jpeg|png|html|xml|md|mgz|gz|zip)$/i.test(lower)){ignored++;continue;}
         const file=await h.getFile(),magic=String.fromCharCode(...new Uint8Array(await file.slice(128,132).arrayBuffer()))==="DICM";
@@ -542,7 +576,7 @@ async function openFolder(expected=null,provided=null,reindex=false){
           if(!groups.has(key))groups.set(key,[]);
           groups.get(key).push({...entry,prefix,header});
         }catch(_){
-          unreadableDirs.add(prefix);add("dicom",[entry],{...MRIInventory.base(),reason:"unreadable"},prefix+name,".dcm");
+          unreadableDirs.add(prefix);add("dicom",[entry],{...MRIInventory.base(),reason:"unreadable",libraryKey:"unreadable:"+entry.path,libraryUnverified:true},prefix+name,".dcm");
         }
       }
     }
@@ -551,11 +585,41 @@ async function openFolder(expected=null,provided=null,reindex=false){
       let meta=MRIInventory.analyzeDicom(entries.map(x=>x.header));
       if(entries.some(x=>unreadableDirs.has(x.prefix)))meta={...meta,quality:"unknown",recommendation:null,reason:"incomplete_group",selectable:false};
       const first=entries[0],description=(first.header.description||first.header.protocol||first.header.sequence||"DICOM").slice(0,120);
-      add("dicom",entries,meta,(first.prefix||"Корень")+" · "+description+" ("+entries.length+")",".dcm");
+      const library=MRIInventory.libraryHeader(entries.map(x=>x.header));
+      const studyHeaders=[...groups.values()].filter(g=>g[0].header.study===first.header.study).flatMap(g=>g.map(e=>e.header));
+      const identity=MRIInventory.patientIdentity(studyHeaders);
+      add("dicom",entries,{...meta,libraryKey:"dicom:"+first.header.study,libraryModality:library.modality,libraryRegion:library.region,libraryConflict:identity.mixed},(first.prefix||"Корень")+" · "+description+" ("+entries.length+")",".dcm");
     }
-    if(choices.length>300)throw Error("Более 300 серий. Выберите более узкую папку.");
     const patient=MRIInventory.patientIdentity([...groups.values()].flatMap(entries=>entries.map(x=>x.header)));
     const mixed=studies.size>1||dates.size>1||patient.mixed;
+    // Read existing marker without creating it, so a registered study can
+    // never silently turn into a different catalog or a library root.
+    let dir=null;
+    try{
+      dir=await selected.getDirectoryHandle("DunedinPACNI");
+      const file=await (await dir.getFileHandle("study.json")).getFile();
+      if(file.size>8192)throw Error("Некорректный study.json");
+      const s=JSON.parse(await file.text());
+      if(!validId(s.study_id)||expected&&s.study_id!==expected.study_id)throw Error("Некорректный или другой локальный study.json");
+      studyId=s.study_id;
+    }catch(e){if(expected||e.name!=="NotFoundError")throw e;}
+    if(!expected&&studyId){
+      const list=await api("/api/catalogs");
+      if(list.catalogs.some(c=>c.study_id===studyId))expected=await api("/api/catalog/"+studyId);
+    }
+    const overview=MRIInventory.libraryGroups(choices);
+    const nonBrain=choices.some(c=>c.libraryModality&& !["MR","unknown"].includes(c.libraryModality)||c.libraryRegion&&!["brain","unknown"].includes(c.libraryRegion));
+    const libraryOnly=mixed||nonBrain||(!studies.size&&overview.length>1);
+    if(libraryOnly){
+      if(expected)throw Error("Зарегистрированная папка содержит смешанные исследования или другие анатомические области. Каталог не изменён.");
+      renderLibraryOverview(overview,dirs,ignored);
+      folder=null;studyId=null;catalog=null;catalogSaved=false;choices=[];catalogDate=null;
+      $("folder").textContent=": обзор библиотеки";$("sourceInfo").textContent="Раскройте обследование, затем серии. Вычисления и регистрация общего набора заблокированы.";
+      $("inventoryPanel").hidden=true;
+      $("series").value="";$("consent").checked=false;return;
+    }
+    if(visited>6000||choices.length>300)throw Error("Для одного вычислительного каталога допускается до 6000 элементов и 300 серий.");
+    if(!studyId){dir=await privateDir();studyId=uuid();await writeFile(dir,"study.json",JSON.stringify({schema:1,study_id:studyId},null,2));}
     const homogeneity=mixed?"mixed":studies.size===1&&!unreadableDirs.size?"single_study":"unverified";
     if(mixed)choices=choices.map(c=>({...c,quality:"unknown",recommendation:null,reason:"mixed_study",selectable:false}));
     catalogDate=!mixed&&dates.size===1&&!unreadableDirs.size&&(studies.size===1||choices.length>0&&choices.every(c=>c.exam_date))?[...dates][0]:null;
