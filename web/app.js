@@ -73,9 +73,7 @@ function enabled(){
   $("catalogSelect").disabled=scanning||uploading||catalogBusy||libraryBatchBusy;
   $("catalogReconnect").hidden=Boolean(folder)||!catalog||!catalogSaved;
   $("catalogReconnect").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy||libraryBatchBusy;
-  $("reconnectNearRun").hidden=$("catalogReconnect").hidden;
-  $("reconnectNearRun").disabled=$("catalogReconnect").disabled;
-  for(const id of ["catalogReconnect","reconnectNearRun"])$(id).textContent=pendingFolder?"Разрешить доступ к оригиналам":"Найти исходные файлы";
+  $("catalogReconnect").textContent=pendingFolder?"Разрешить доступ к оригиналам":"Найти исходные файлы";
   $("series").disabled=scanning||uploading||catalogBusy;
   for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
   $("save").disabled=scanning||uploading||catalogBusy||exporting||!currentReport||!folder||studyId!==currentReport.study_id;
@@ -510,7 +508,8 @@ const libraryModalities={MR:"МРТ",CT:"КТ",PT:"ПЭТ",NM:"Ядерная м
 const libraryRegions={brain:"Голова / головной мозг",neck:"Шея",spine:"Позвоночник",chest:"Грудная клетка",abdomen:"Брюшная полость",pelvis:"Малый таз",limb:"Конечности / суставы",wholebody:"Всё тело",multiple:"Несколько областей в серии",unknown:"Область не определена"};
 function renderLibraryOverview(groups,dirs,ignored,marked=new Set(),uncertain=new Set(),all=groups){
   parkInventory();newGroupNodes.clear();
-  clear("libraryTree");
+  clear("libraryTree");clear("libraryReviewTree");
+  $("libraryReviewPanel").hidden=!uncertain.size;
   $("libraryPanel").hidden=false;
   $("librarySummary").textContent=(groups.length-uncertain.size)+" новых групп · "+uncertain.size+" требуют сопоставления · прочие файлы: "+ignored+". Уже зарегистрированные исследования показаны только в каталоге серий. Снимки не передаются.";
   for(const group of groups){
@@ -547,9 +546,9 @@ function renderLibraryOverview(groups,dirs,ignored,marked=new Set(),uncertain=ne
       }
       parent.append(list);
     }
-    details.append(preview);$("libraryTree").append(details);
+    details.append(preview);$(uncertain.has(group)?"libraryReviewTree":"libraryTree").append(details);
   }
-  if(!groups.length)$("libraryTree").append(node("p","Новых исследований нет."));
+  if(groups.length===uncertain.size)$("libraryTree").append(node("p","Новых исследований нет."));
   mountActiveInventory();
 }
 async function reconcileScannedLibrary(groups,dirs,marked,rows,ignored){
@@ -557,7 +556,9 @@ async function reconcileScannedLibrary(groups,dirs,marked,rows,ignored){
   const byId=new Map(registered.map(r=>[r.study_id,r])),evidence=[];
   for(const group of groups){
     const key=group.series[0]?.libraryKey;
-    if(!group.unverified&&!group.conflict&&key?.startsWith("dicom:"))group.study_code=await MRIInventory.studyCode(key.slice(6),window.localStorage,crypto);
+    if(!group.unverified&&!group.conflict&&key?.startsWith("dicom:")){
+      try{group.study_code=await MRIInventory.studyCode(key.slice(6),window.localStorage,crypto);}catch(_){group.study_code=null;}
+    }
   }
   // Read only markers and versioned maps in the selected tree. Never match
   // solely by date, names, raw UID, or a marker without its full series map.
@@ -754,8 +755,7 @@ async function openFolder(expected=null,provided=null,reindex=false,libraryMode=
     choices.sort((a,b)=>rank[a.quality]-rank[b.quality]||a.label.localeCompare(b.label));
     catalog={schema:1,study_id:studyId,catalog_id:uuid(),homogeneity,series:choices.map(seriesData)};
     if(!mixed&&studies.size===1&&!unreadableDirs.size){
-      const code=await MRIInventory.studyCode([...studies][0],window.localStorage,crypto);
-      if(code)catalog.study_code=code;
+      try{const code=await MRIInventory.studyCode([...studies][0],window.localStorage,crypto);if(code)catalog.study_code=code;}catch(_){}
     }
     if(!mixed&&!unreadableDirs.size&&patient.identity){
       let code=null;try{code=await MRIInventory.patientCode(patient.identity,studyId,window.localStorage,crypto);}catch(_){}
@@ -834,7 +834,7 @@ async function reconnectFolder(){
   if(permission==="granted"){await openFolder(expected,handle);return;}
   $("sourceInfo").textContent="Доступ не предоставлен. Нажмите «Найти исходные файлы» в выбранном исследовании." ;
 }
-for(const id of ["catalogReconnect","reconnectNearRun"])$(id).addEventListener("click",safe(reconnectFolder));
+$("catalogReconnect").addEventListener("click",safe(reconnectFolder));
 $("catalogReindex").addEventListener("click",safe(()=>scanLibrary(true)));
 $("catalogSave").addEventListener("click",safe(async()=>{
   if(!folder||!catalog||scanning||uploading||catalogBusy||libraryBatchBusy||catalogSaved)return;
@@ -849,6 +849,7 @@ $("catalogSave").addEventListener("click",safe(async()=>{
     catalogSaved=true;
     if(libraryScan&&activeNewGroup){
       libraryScan.fresh=libraryScan.fresh.filter(g=>g!==activeNewGroup);
+      libraryScan.matched.set(studyId,[activeNewGroup]);
       linkedFolders.set(studyId,folder);activeNewGroup=null;renderDiscoveries();
     }
     $("catalogStatus").textContent="Каталог зарегистрирован на VDS и сохранён локально.";
@@ -1427,7 +1428,7 @@ if(!window.showDirectoryPicker){$("pick").disabled=true;$("compat").textContent=
 (async function poll(){
   try{
     if(!uploading)await refresh();
-    if(!catalogListReady&&!scanning&&!uploading&&!catalogBusy){
+    if(!catalogListReady&&!scanning&&!uploading&&!catalogBusy&&!libraryBatchBusy){
       catalogBusy=true;enabled();
       try{await loadCatalogList();}catch(e){$("catalogListStatus").textContent="Не удалось загрузить каталоги; повторим при следующем подключении.";$("catalogListStatus").hidden=false;error(e);}
       finally{catalogBusy=false;enabled();}

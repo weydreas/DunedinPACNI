@@ -394,7 +394,7 @@ function reconcileLibrary(groups,registered,evidence,complete=true){
       if(!matched.has(ids[0]))matched.set(ids[0],[]);
       matched.get(ids[0]).push(group);continue;
     }
-    const possible=registered.some(r=>group.dates.some(d=>(r.exam_dates||[]).includes(d)));
+    const possible=registered.some(r=>group.dates.some(d=>(r.exam_dates||[]).includes(d))||(!group.dates.length||!(r.exam_dates||[]).length)&&!r.study_code);
     if(ids.length||group.conflict||group.unverified||!complete||possible||evidence.some(e=>intersects(group,e.prefix)))uncertain.push(group);
     else fresh.push(group);
   }

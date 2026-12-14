@@ -307,6 +307,7 @@ def clean_catalog(req):
                            acquisition=acquisition,shape=shape,voxel_mm=voxel,thickness_mm=thickness,
                            quality=quality,recommendation=rec,reason=reason,selectable=selectable,**({"synthetic":True} if synthetic else {}),
                            **({"size_bytes":size} if size is not None else {}),**({"header_details":details} if details is not None else {})))
+    if study_code is not None: require(any(r["format"]=="dicom" for r in result))
     return dict(schema=1,study_id=study,catalog_id=revision,homogeneity=homogeneous,series=result,
                 source="client_header_inventory_unverified",saved_utc=now(),**({"patient_code":patient_code} if patient_code else {}),**({"study_code":study_code} if study_code else {}))
 
