@@ -182,7 +182,7 @@ async function localIndex(){
 const inventoryReasons={metadata_missing:"Недостаточно метаданных",unsupported_dicom:"Неподдерживаемый тип DICOM (например multi-frame/derived)",heterogeneous:"Неоднородная серия или повторяющиеся экземпляры",geometry_missing:"Геометрия не подтверждена",duplicate_or_gap:"Повторяющиеся срезы / неравномерный шаг",coverage_or_dimensions:"Недостаточный объём или неподдерживаемые размеры",non_anatomical:"Не анатомическая серия для этого конвейера",high_resolution:"Высокое разрешение T1; восстановление по геометрии не требуется",resolution_or_contrast:"Рекомендуется восстановление T1 через SuperSynth",manual_review:"Требуется ручная проверка контраста / происхождения",derived_source:"Метаданные указывают на производное изображение",unreadable:"Не удалось разобрать заголовок",mixed_study:"Папка содержит разные исследования / даты",incomplete_group:"В папке серии есть нераспознанные DICOM",upload_limit:"Превышен лимит передачи (2 ГиБ / 3000 файлов)"};
 const inventoryQuality={native_candidate:"Высокое разрешение",restoration_candidate:"Требуется восстановление",unknown:"Не подтверждено"};
 const agentLabels={documented:"С контрастом",absent:"Без контраста",unknown:"Без отметки о контрасте"};
-const seriesData=c=>({series_id:c.series_id,format:c.format,count:c.handles.length,exam_date:c.exam_date,contrast:c.contrast,agent:c.agent,acquisition:c.acquisition,shape:c.shape,voxel_mm:c.voxel_mm,thickness_mm:c.thickness_mm,quality:c.quality,recommendation:c.recommendation,reason:c.reason,selectable:c.selectable,...(c.synthetic?{synthetic:true}:{}),...(Number.isSafeInteger(c.size)&&c.size>0?{size_bytes:c.size}:{})});
+const seriesData=c=>({series_id:c.series_id,format:c.format,count:c.handles.length,exam_date:c.exam_date,contrast:c.contrast,agent:c.agent,acquisition:c.acquisition,shape:c.shape,voxel_mm:c.voxel_mm,thickness_mm:c.thickness_mm,quality:c.quality,recommendation:c.recommendation,reason:c.reason,selectable:c.selectable,...(c.synthetic?{synthetic:true}:{}),...(c.header_details?{header_details:c.header_details}:{}),...(Number.isSafeInteger(c.size)&&c.size>0?{size_bytes:c.size}:{})});
 function selectSeries(){
   const c=$( "series").value===""?null:choices[Number($("series").value)];
   $("exam").value=c?.exam_date||catalogDate||"";
@@ -305,6 +305,17 @@ function renderInventory(){
     if(stored?.view)a.append(node("p","Том для просмотра · "+(stored.view.bytes/1024**2).toFixed(1)+" МиБ"));
     b.append(node("strong",(c.contrast==="unknown"?"Не определён":c.contrast)+" / "+c.acquisition),node("p",agentLabels[c.agent]));
     g.append(node("strong",geom),node("p",c.shape?c.shape.join(" × ")+" вокс.":"Размеры неизвестны"));
+    if(c.thickness_mm!=null)g.append(node("p","Толщина среза: "+c.thickness_mm+" мм"));
+    const hd=c.header_details;
+    if(hd){
+      if(hd.series_number!=null)a.append(node("p","DICOM SeriesNumber: "+hd.series_number));
+      const timing=["tr","te","ti"].map(k=>k.toUpperCase()+" "+(hd[k+"_ms"]??"—")).join(" / ");
+      b.append(node("p",timing+" мс"));
+      if(hd.declared_spacing_mm!=null)g.append(node("p","Заявленный шаг: "+hd.declared_spacing_mm+" мм"));
+      if(hd.encoding==="enhanced_mr")g.append(node("p","Enhanced MR · "+(hd.frame_count??"—")+" кадр(ов); требуется отдельная проверка"));
+      if(c.contrast!=="FLAIR"&&hd.flair_hint!=="none")b.append(node("p","Кандидат FLAIR · требуется уточнение классификации"));
+      if(c.contrast==="FLAIR")b.append(node("p",c.acquisition==="3D"&&c.voxel_mm?.every(x=>x<=1.5)&&c.thickness_mm!=null&&c.thickness_mm<=1.5&&c.selectable&&!c.synthetic?"3D FLAIR: кандидат по метаданным":"Не подтверждён как высокоразрешающий 3D FLAIR"));
+    }
     if(c.thickness_mm)g.append(node("p","Толщина: "+c.thickness_mm+" мм"));
     const tag=node("strong",inventoryQuality[c.quality]);tag.className="quality-label";
     q.append(tag,node("p",inventoryReasons[c.reason]));
@@ -568,7 +579,14 @@ async function openFolder(expected=null,provided=null,reindex=false){
         }
       }
       if(matches){
-        choices.forEach((c,i)=>{if(matches[i])c.series_id=matches[i];});
+        choices.forEach((c,i)=>{
+          if(!matches[i])return;
+          const old=expected.series.find(r=>r.series_id===matches[i]);
+          // Keep the registered classification and lineage; enrich only the
+          // bounded header details. The new contrast is a review candidate.
+          const header_details=c.header_details||old.header_details;
+          Object.assign(c,old,{header_details});
+        });
         if(reindex){const order=new Map(expected.series.map((r,i)=>[r.series_id,i]));choices.sort((a,b)=>(order.get(a.series_id)??Infinity)-(order.get(b.series_id)??Infinity));}
         catalog={...catalog,catalog_id:expected.catalog_id,series:choices.map(seriesData)};
         if(expected.patient_code)catalog.patient_code=expected.patient_code;
