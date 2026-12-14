@@ -243,12 +243,15 @@ def clean_catalog(req):
         require(type(x)==int and 1<=x<=65535)
         return x
     required={"schema","study_id","catalog_id","homogeneity","series","confirm"}
-    require(isinstance(req,dict) and required<=set(req)<=required|{"patient_code"})
+    require(isinstance(req,dict) and required<=set(req)<=required|{"patient_code","study_code"})
     patient_code=req.get("patient_code")
     if patient_code is not None: patient_code=checked_id(patient_code)
+    study_code=req.get("study_code")
+    if study_code is not None: study_code=checked_id(study_code)
     require(type(req["schema"])==int and req["schema"]==1 and req["confirm"] is True)
     study=checked_id(req["study_id"]);revision=checked_id(req["catalog_id"])
     homogeneous=enum(req["homogeneity"],{"single_study","mixed","unverified"})
+    if study_code is not None: require(homogeneous=="single_study")
     rows=req["series"];require(isinstance(rows,list) and 1<=len(rows)<=300)
     result=[];seen=set();total=0
     for row in rows:
@@ -304,8 +307,9 @@ def clean_catalog(req):
                            acquisition=acquisition,shape=shape,voxel_mm=voxel,thickness_mm=thickness,
                            quality=quality,recommendation=rec,reason=reason,selectable=selectable,**({"synthetic":True} if synthetic else {}),
                            **({"size_bytes":size} if size is not None else {}),**({"header_details":details} if details is not None else {})))
+    if study_code is not None: require(any(r["format"]=="dicom" for r in result))
     return dict(schema=1,study_id=study,catalog_id=revision,homogeneity=homogeneous,series=result,
-                source="client_header_inventory_unverified",saved_utc=now(),**({"patient_code":patient_code} if patient_code else {}))
+                source="client_header_inventory_unverified",saved_utc=now(),**({"patient_code":patient_code} if patient_code else {}),**({"study_code":study_code} if study_code else {}))
 
 
 class Store:
@@ -345,6 +349,8 @@ class Store:
                     raise ValueError("Catalog identity or homogeneity changed")
                 if old.get("patient_code") and old.get("patient_code")!=clean.get("patient_code"):
                     raise ValueError("Catalog patient identity changed")
+                if old.get("study_code") and clean.get("study_code",old["study_code"])!=old["study_code"]:
+                    raise ValueError("Catalog study fingerprint changed")
                 incoming={r["series_id"]:r for r in clean["series"]}
                 merged=[]
                 for row in old["series"]:
@@ -357,6 +363,11 @@ class Store:
                         raise ValueError("Previously registered header details changed")
                     merged.append({**row,**new})
                 clean={**old,**clean,"series":merged+list(incoming.values())}
+            if clean.get("study_code"):
+                existing=self.list_catalogs()
+                if existing["skipped"]: raise ValueError("Cannot verify catalog uniqueness; unreadable registered catalogs")
+                if any(r["study_id"]!=clean["study_id"] and r.get("study_code")==clean["study_code"] for r in existing["catalogs"]):
+                    raise ValueError("Study fingerprint already registered; use existing catalog")
             write(path,clean)
         return {"catalog_id":clean["catalog_id"],"saved_utc":clean["saved_utc"]}
 
@@ -374,11 +385,12 @@ class Store:
                     req={k:raw[k] for k in ("schema","study_id","catalog_id","homogeneity","series")}
                     req["confirm"]=True
                     if "patient_code" in raw:req["patient_code"]=raw["patient_code"]
+                    if "study_code" in raw:req["study_code"]=raw["study_code"]
                     clean=clean_catalog(req)
                     if clean["study_id"]!=path.stem: raise ValueError("Catalog ID mismatch")
                     dates=sorted({r["exam_date"] for r in clean["series"] if r["exam_date"]})
                     rows.append({"study_id":clean["study_id"],"catalog_id":clean["catalog_id"],
-                                 "patient_code":clean.get("patient_code"),"exam_dates":dates,
+                                 "patient_code":clean.get("patient_code"),"study_code":clean.get("study_code"),"exam_dates":dates,
                                  "homogeneity":clean["homogeneity"],"series_count":len(clean["series"])})
                 except (ValueError,OSError,KeyError,TypeError,OverflowError):
                     skipped+=1

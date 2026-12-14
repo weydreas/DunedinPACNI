@@ -155,7 +155,7 @@ assert.equal(flair.flairCount,3);assert.equal(flair.flair3dCount,1);
         html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
         self.assertIn('id="libraryPanel" hidden',html)
         app=(ROOT/"web"/"app.js").read_text(encoding="utf-8")
-        self.assertLess(app.index("if(libraryOnly)"),app.index("if(!studyId){dir=await privateDir()"))
+        self.assertLess(app.index("if(libraryMode||libraryOnly)"),app.index("if(!studyId){dir=await privateDir()"))
         self.assertIn("folder=null;studyId=null;catalog=null;catalogSaved=false;choices=[]",app)
 
     def test_library_tree_renderer(self):
@@ -169,6 +169,8 @@ const els=new Map();
 function node(tag,text){return {tag,textContent:text,children:[],append(...x){this.children.push(...x)},addEventListener(e,fn){this.click=fn}};}
 const $=id=>{if(!els.has(id))els.set(id,node(id));return els.get(id);};
 const clear=id=>$(id).children=[];
+const newGroupNodes=new Map();let activeNewGroup=null,libraryBatchBusy=false;
+function parkInventory(){}function mountActiveInventory(){}
 const displayDate=x=>x;
 const safe=fn=>fn;
 let scanning=false,uploading=false,catalogBusy=false,exporting=false,calls=[];
@@ -180,12 +182,86 @@ const handle={name:"a"};renderLibraryOverview(groups,new Map([["a/",handle]]),0)
 const tree=$("libraryTree").children;assert.equal(tree.length,2);
 assert.equal(tree[0].tag,"details");assert.match(tree[0].children[0].textContent,/3D FLAIR/);
 assert.equal(tree[0].children.filter(x=>x.tag==="details").length,0);
-assert.equal(tree[1].children.filter(x=>x.tag==="details").length,2);
-assert.equal(tree[1].children.some(x=>x.tag==="button"),false);
-const open=tree[0].children.find(x=>x.tag==="button");
+assert.equal(tree[1].children[1].children.filter(x=>x.tag==="details").length,2);
+assert.equal(tree[1].children[1].children.some(x=>x.tag==="button"),false);
+const open=tree[0].children[1].children.find(x=>x.tag==="button");
+renderLibraryOverview(groups,new Map([["a/",handle]]),0,new Set(),new Set([groups[1]]));
+assert.equal($("libraryTree").children.length,1);assert.equal($("libraryReviewTree").children.length,1);assert.equal($("libraryReviewPanel").hidden,false);
 return (async()=>{await open.click();assert.deepEqual(calls,[[null,handle]]);scanning=true;await open.click();assert.equal(calls.length,1);})();
 `);
 run(assert,MRIInventory).catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js"),str(ROOT/"web"/"app.js")],check=True)
+
+    def test_library_reconciliation_preserves_registered_ids(self):
+        js=r"""
+const assert=require("node:assert/strict"),I=require(process.argv[1]);
+const group=(key,date,path,extra={})=>({series:[{paths:[path]}],dates:[date],key,...extra});
+const a=group("a","2020-01-01","old/a.dcm"),n=group("n","2020-01-01","old/a.nii",{unverified:true});
+const b=group("b","2020-01-01","copy/b.dcm"),c=group("c","2022-01-01","new/c.dcm");
+const registered=[{study_id:"old-id",exam_dates:["2020-01-01"]},{study_id:"absent",exam_dates:["2018-01-01"]}];
+const evidence=[{prefix:"old/",study_id:"old-id",verified:true}];
+let r=I.reconcileLibrary([a,n,b,c],registered,evidence);
+assert.deepEqual(r.matched.get("old-id"),[a,n]);assert.deepEqual(r.fresh,[c]);assert.deepEqual(r.uncertain,[b]);
+r=I.reconcileLibrary([a,n,b,c],registered,[{prefix:"old/",study_id:"old-id",verified:false}]);
+assert.equal(r.matched.size,0);assert.deepEqual(r.uncertain,[a,n,b]);
+r=I.reconcileLibrary([a,c],registered,evidence,false);assert.deepEqual(r.fresh,[]);assert.deepEqual(r.uncertain,[c]);
+r=I.reconcileLibrary([a],registered,[...evidence,{prefix:"old/",study_id:"other",verified:true}]);assert.equal(r.matched.size,0);
+assert.deepEqual(r.uncertain,[a]);
+const undated={...c,dates:[]};r=I.reconcileLibrary([undated],registered,[]);assert.deepEqual(r.uncertain,[undated]);
+const singleNifti={...c,standaloneNifti:true,unverified:true};
+r=I.reconcileLibrary([singleNifti],registered,[]);assert.deepEqual(r.fresh,[singleNifti]);
+const sameDateNifti={...singleNifti,dates:["2020-01-01"]};r=I.reconcileLibrary([sameDateNifti],registered,[]);assert.deepEqual(r.uncertain,[sameDateNifti]);
+const undatedNifti={...singleNifti,dates:[]};r=I.reconcileLibrary([undatedNifti],[{...registered[0],study_code:"fingerprint"}],[]);assert.deepEqual(r.uncertain,[undatedNifti]);
+r=I.reconcileLibrary([undatedNifti],[],[]);assert.deepEqual(r.fresh,[undatedNifti]);
+const copy={...b,study_code:"fingerprint"};
+r=I.reconcileLibrary([copy,c],[{...registered[0],study_code:"fingerprint"}],[]);
+assert.deepEqual(r.matched.get("old-id"),[copy]);assert.deepEqual(r.fresh,[c]);
+r=I.reconcileLibrary([copy],[{...registered[0],study_code:"fingerprint"}],[{prefix:"copy/",study_id:"other",verified:true}]);assert.equal(r.matched.size,0);
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js")],check=True)
+        html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
+        self.assertIn("Новые найденные исследования",html)
+        self.assertIn('id="catalogSelect" hidden',html)
+        self.assertIn('id="registeredTree"',html)
+        self.assertLess(html.index('id="catalogReindex"'),html.index('id="libraryPanel"'))
+
+    def test_reconcile_real_versioned_maps_without_server_writes(self):
+        js=r"""
+const assert=require("node:assert/strict"),fs=require("node:fs"),MRIInventory=require(process.argv[1]);
+const code=fs.readFileSync(process.argv[2],"utf8");
+const start=code.indexOf("async function reconcileScannedLibrary("),end=code.indexOf("function renderDiscoveries(",start);
+assert.ok(start>=0&&end>start);
+const run=new Function("assert","MRIInventory","crypto",String.raw`
+const old="a".repeat(32),revision="b".repeat(32),sid="c".repeat(32);
+const meta={series_id:sid,format:"dicom",count:2,exam_date:"2020-01-01",contrast:"T1",agent:"unknown",acquisition:"3D",
+ shape:[160,160,160],voxel_mm:[1,1,1],thickness_mm:1,quality:"native_candidate",recommendation:"native",reason:"high_resolution",selectable:true};
+const saved={schema:1,study_id:old,catalog_id:revision,homogeneity:"single_study",series:[meta]};
+const mapping={...saved,series:[{...meta,files:["series/1","series/2"]}]};
+const registered=[{study_id:old,exam_dates:["2020-01-01"]},{study_id:"d".repeat(32),exam_dates:["2018-01-01"]}];
+const store=new Map(),window={localStorage:{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)}};
+const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
+const linkedFolders=new Map(),calls=[];
+let badMap=false;
+async function api(path,body){assert.equal(body,undefined);calls.push(path);return path==="/api/catalogs"?{catalogs:registered,skipped:0}:saved;}
+const handle={async getDirectoryHandle(){return {async getFileHandle(name){return {async getFile(){const value=name==="study.json"?{study_id:old}:badMap?{...mapping,catalog_id:"e".repeat(32)}:mapping;const text=JSON.stringify(value);return {size:text.length,async text(){return text;}};}};}};}};
+const seriesData=r=>r.meta;
+const oldRow={meta,paths:["old/series/2","old/series/1"],libraryKey:"dicom:1.2.3.4",libraryModality:"MR",exam_date:"2020-01-01"};
+const freshRow={meta:{...meta,exam_date:"2022-01-01"},paths:["new/series/1","new/series/2"],libraryKey:"dicom:1.2.3.5",libraryModality:"MR",exam_date:"2022-01-01"};
+const groups=MRIInventory.libraryGroups([oldRow,freshRow]),dirs=new Map([["old/",handle]]);
+`+code.slice(start,end)+String.raw`
+return (async()=>{
+ let r=await reconcileScannedLibrary(groups,dirs,new Set(["old/"]),[oldRow,freshRow],0);
+ assert.equal(r.matched.size,1);assert.equal(r.fresh.length,1);assert.equal(r.uncertain.length,0);assert.equal(linkedFolders.get(old),handle);
+ assert.deepEqual(calls,["/api/catalogs","/api/catalog/"+old]);
+ badMap=true;r=await reconcileScannedLibrary(groups,dirs,new Set(["old/"]),[oldRow,freshRow],0);
+ assert.equal(r.matched.size,0);assert.equal(r.uncertain.length,1);assert.equal(linkedFolders.size,0);
+ registered[0].study_code=await MRIInventory.studyCode("1.2.3.4",window.localStorage,crypto);
+ r=await reconcileScannedLibrary(groups,new Map(),new Set(),[oldRow,freshRow],0);
+ assert.equal(r.matched.size,1);assert.equal(linkedFolders.size,0);
+})();
+`);
+run(assert,MRIInventory,require("node:crypto").webcrypto).catch(e=>{console.error(e);process.exitCode=1;});
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js"),str(ROOT/"web"/"app.js")],check=True)
 
@@ -282,11 +358,13 @@ const enableStart=code.indexOf("function enabled()"),enableEnd=code.indexOf('for
 assert.ok(listEnd>end&&enableEnd>enableStart);
 const ui=new Function("saved","assert",String.raw`
 const elements=new Map(),$=id=>{
- if(!elements.has(id))elements.set(id,{value:"",checked:false,hidden:false,disabled:false,options:[],add(o){this.options.push(o);},replaceChildren(){this.options=[];}});
+ if(!elements.has(id))elements.set(id,{value:"",checked:false,hidden:false,disabled:false,options:[],children:[],append(...items){this.children.push(...items);},add(o){this.options.push(o);},replaceChildren(){this.options=[];this.children=[];}});
  return elements.get(id);
 };
 const clear=id=>$(id).replaceChildren();
 const Option=function(label,value){this.label=label;this.value=value;};
+const node=(tag,text)=>({tag,textContent:text,children:[],append(...x){this.children.push(...x)},addEventListener(e,fn){this.click=fn}});
+const safe=fn=>fn,registeredNodes=new Map(),newGroupNodes=new Map(),linkedFolders=new Map();let activeNewGroup=null,libraryBatchBusy=false,libraryScan=null;
 const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
 let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,pendingFolder=null,processingJob="",currentReport=null,state={jobs:[],active:"running-job"};
@@ -294,10 +372,11 @@ let rendered=false;function renderInventory(){rendered=true;}
 function hideReport(){currentReport=null;$("detail").hidden=true;clear("metrics");$("detailTitle").textContent="";}
 let connections=[];async function openFolder(expected,handle=null){connections.push([expected.study_id,handle]);folder=handle||{name:"manual"};enabled();}
 let skipped=0;let calls=[];const api=async path=>{calls.push(path);if(path==="/api/catalogs")return {catalogs:[{study_id:saved.study_id,exam_dates:["2015-07-12"],series_count:1}],skipped};if(path==="/api/catalog/"+saved.study_id)return saved;throw Error("unexpected API "+path);};
-`+code.slice(code.indexOf("function sourceFor("),code.indexOf("function sourcePath("))+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+code.slice(code.indexOf("async function reconnectFolder()"),code.indexOf('for(const id of ["catalogReconnect","reconnectNearRun"])$(id).addEventListener'))+String.raw`
+`+code.slice(code.indexOf("function sourceFor("),code.indexOf("function sourcePath("))+code.slice(enableStart,enableEnd)+code.slice(start,listEnd)+code.slice(code.indexOf("async function reconnectFolder()"),code.indexOf('$("catalogReconnect").addEventListener("click",safe(reconnectFolder))'))+String.raw`
 return (async()=>{
  await loadCatalogList();
  assert.equal($("catalogSelect").options.length,3);
+ assert.equal($("registeredTree").children.length,1);assert.equal($("registeredTree").children[0].tag,"details");
  assert.equal($("catalogSelect").options[0].disabled,true);
  assert.match($("catalogSelect").options[0].label,/\(1\)$/);
  assert.equal($("catalogListStatus").hidden,true);
@@ -353,14 +432,14 @@ return (async()=>{
  await changeCatalog("__none__");
  await changeCatalog(saved.study_id);
  assert.equal(folder,handle);assert.equal(requests,0);assert.deepEqual(connections.at(-1),[saved.study_id,handle]);
- assert.equal($("reconnectNearRun").hidden,true);
+ assert.equal($("catalogReconnect").hidden,true);
  // Reuse a currently attached folder even if IndexedDB has been cleared.
  rememberedFolder=async()=>null;
  await changeCatalog(saved.study_id);assert.equal(folder,handle);
  await changeCatalog("__none__");rememberedFolder=async()=>handle;mode="prompt";
  await changeCatalog(saved.study_id);
  assert.equal(folder,null);assert.equal(pendingFolder,handle);assert.equal(requests,0);
- assert.equal($("reconnectNearRun").hidden,false);
+ assert.equal($("catalogReconnect").hidden,false);
  mode="granted";await reconnectFolder();assert.equal(requests,1);assert.equal(folder,handle);assert.equal(pendingFolder,null);
  // Revoked access leaves the study metadata visible and permits manual selection.
  await changeCatalog("__none__");mode="denied";await changeCatalog(saved.study_id);
@@ -388,6 +467,11 @@ const store=new Map(),storage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(
  assert.equal(await I.patientCode(null,study,storage,crypto),null);
  assert.equal(await I.patientCode([a.patientId,a.issuer],study,{getItem(){throw Error("denied")}},crypto),null);
  assert.ok(!JSON.stringify([...store]).includes(a.patientId));
+ const fingerprint=await I.studyCode("1.2.3.4",storage,crypto);
+ assert.match(fingerprint,/^[a-f0-9]{32}$/);assert.equal(await I.studyCode("1.2.3.4",storage,crypto),fingerprint);
+ assert.notEqual(await I.studyCode("1.2.3.5",storage,crypto),fingerprint);
+ assert.notEqual(fingerprint,id);assert.equal(await I.studyCode("raw",storage,crypto),null);
+ assert.ok(!JSON.stringify([...store]).includes("1.2.3.4"));
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js"),str(ROOT/"web"/"app.js")],check=True)
@@ -606,7 +690,7 @@ const src=code.indexOf("function sourceFor("),srcEnd=code.indexOf("function sour
 const start=code.indexOf('$("run").addEventListener("click"'),end=code.indexOf("function table(",start);
 assert.ok(en>=0&&enEnd>en&&src>=0&&srcEnd>src&&start>=0&&end>start);
 const run=new Function("assert",String.raw`
-let handler,uploading=false,scanning=false,catalogBusy=false,exporting=false,catalogSaved=true,pendingFolder=null,currentReport=null,selectedJob="";
+let handler,uploading=false,scanning=false,catalogBusy=false,exporting=false,catalogSaved=true,pendingFolder=null,currentReport=null,selectedJob="",libraryBatchBusy=false;
 const studyId="a".repeat(32),catalogId="b".repeat(32),pId="c".repeat(32),fId="d".repeat(32),date="2020-01-01",folder={name:"fixture"};
 const file={size:5,lastModified:1};
 const primary={series_id:pId,selectable:true,contrast:"T1",acquisition:"3D",voxel_mm:[1,1,1],exam_date:date,format:"nifti",extension:".nii.gz"};
@@ -842,6 +926,27 @@ class CatalogServerTests(unittest.TestCase):
         self.assertEqual(len(self.store.list_catalogs()["catalogs"]),2)
         self.store.delete_catalog(new_study,"DELETE")
         self.assertEqual(len(self.store.list_catalogs()["catalogs"]),1)
+
+    def test_study_fingerprint_unique_and_immutable(self):
+        self.store.save_catalog(self.request)
+        code="f"*32
+        self.store.save_catalog(dict(self.request,study_code=code))
+        saved=self.store.catalog(self.request["study_id"])
+        self.assertEqual(saved["study_code"],code)
+        self.assertEqual(self.store.list_catalogs()["catalogs"][0]["study_code"],code)
+        self.store.save_catalog(self.request)
+        self.assertEqual(self.store.catalog(self.request["study_id"])["study_code"],code)
+        with self.assertRaises(ValueError):
+            self.store.save_catalog(dict(self.request,study_code="e"*32))
+        other=dict(self.request,study_id="d"*32,catalog_id="e"*32,study_code=code)
+        with self.assertRaises(ValueError):
+            self.store.save_catalog(other)
+        self.assertEqual(len(self.store.list_catalogs()["catalogs"]),1)
+        self.store.save_catalog(dict(other,study_code="e"*32))
+        self.assertEqual(len(self.store.list_catalogs()["catalogs"]),2)
+        for bad in ("1.2.3",True):
+            with self.assertRaises(ValueError):self.store.save_catalog(dict(self.request,study_code=bad))
+        self.assertEqual(self.store.catalog(self.request["study_id"])["series"],[self.series])
 
     def test_synthetic_catalog_roundtrip(self):
         row=dict(self.series,synthetic=True,selectable=False,quality="unknown",recommendation=None,reason="derived_source")
