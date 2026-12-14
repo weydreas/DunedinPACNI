@@ -209,6 +209,11 @@ r=I.reconcileLibrary([a,c],registered,evidence,false);assert.deepEqual(r.fresh,[
 r=I.reconcileLibrary([a],registered,[...evidence,{prefix:"old/",study_id:"other",verified:true}]);assert.equal(r.matched.size,0);
 assert.deepEqual(r.uncertain,[a]);
 const undated={...c,dates:[]};r=I.reconcileLibrary([undated],registered,[]);assert.deepEqual(r.uncertain,[undated]);
+const singleNifti={...c,standaloneNifti:true,unverified:true};
+r=I.reconcileLibrary([singleNifti],registered,[]);assert.deepEqual(r.fresh,[singleNifti]);
+const sameDateNifti={...singleNifti,dates:["2020-01-01"]};r=I.reconcileLibrary([sameDateNifti],registered,[]);assert.deepEqual(r.uncertain,[sameDateNifti]);
+const undatedNifti={...singleNifti,dates:[]};r=I.reconcileLibrary([undatedNifti],[{...registered[0],study_code:"fingerprint"}],[]);assert.deepEqual(r.uncertain,[undatedNifti]);
+r=I.reconcileLibrary([undatedNifti],[],[]);assert.deepEqual(r.fresh,[undatedNifti]);
 const copy={...b,study_code:"fingerprint"};
 r=I.reconcileLibrary([copy,c],[{...registered[0],study_code:"fingerprint"}],[]);
 assert.deepEqual(r.matched.get("old-id"),[copy]);assert.deepEqual(r.fresh,[c]);

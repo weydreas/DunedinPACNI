@@ -521,7 +521,7 @@ function renderLibraryOverview(groups,dirs,ignored,marked=new Set(),uncertain=ne
     if(uncertain.has(group))summary.textContent+=" · требуется сопоставление";
     details.append(summary);
     const preview=node("div");newGroupNodes.set(group,{details,preview});
-    const soleRoot=all.length===1&&[...marked].every(x=>x==="")&&!group.conflict&&group.regions.every(x=>["brain","unknown"].includes(x))&&(group.modalities.every(x=>x==="MR")&&!group.unverified||group.unverified&&group.series.every(x=>x.format==="nifti"&&x.selectable&&["MR","unknown"].includes(x.libraryModality)));
+    const soleRoot=all.length===1&&[...marked].every(x=>x==="")&&!group.conflict&&group.regions.every(x=>["brain","unknown"].includes(x))&&(group.modalities.every(x=>x==="MR")&&!group.unverified||group.standaloneNifti===true&&group.series.every(x=>x.format==="nifti"&&x.selectable&&["MR","unknown"].includes(x.libraryModality)));
     const handle=uncertain.has(group)?null:MRIInventory.libraryFolder(group,all,dirs,marked)||(soleRoot?dirs.get(""):null);
     if(handle){
       const open=node("button","Открыть обследование");open.type="button";
@@ -732,6 +732,9 @@ async function openFolder(expected=null,provided=null,reindex=false,libraryMode=
       if(list.catalogs.some(c=>c.study_id===studyId))expected=await api("/api/catalog/"+studyId);
     }
     const overview=MRIInventory.libraryGroups(choices);
+    if(overview.length===1&&choices.length===1&&choices[0].format==="nifti"&&choices[0].selectable&&
+       ["MR","unknown"].includes(choices[0].libraryModality)&&["brain","unknown"].includes(choices[0].libraryRegion)&&
+       [...marked].every(prefix=>prefix===""))overview[0].standaloneNifti=true;
     const nonBrain=choices.some(c=>c.libraryModality&& !["MR","unknown"].includes(c.libraryModality)||c.libraryRegion&&!["brain","unknown"].includes(c.libraryRegion));
     const libraryOnly=mixed||nonBrain||(!studies.size&&overview.length>1);
     if(libraryMode||libraryOnly){
