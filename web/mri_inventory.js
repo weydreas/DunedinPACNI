@@ -373,6 +373,26 @@ function libraryFolder(group,all,dirs,marked=new Set()){
   }
   return null;
 }
-return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence,libraryModality,libraryRegion,libraryHeader,libraryGroups,libraryFolder};
+// A matching date is NOT identity evidence. Only a verified existing
+// mapping can suppress a discovery as already registered. Ambiguous copies
+// remain in a separate review bucket and cannot be registered from it.
+function reconcileLibrary(groups,registered,evidence,complete=true){
+  const matched=new Map(),fresh=[],uncertain=[];
+  const within=(group,prefix)=>group.series.every(r=>r.paths.every(path=>path.startsWith(prefix)));
+  const intersects=(group,prefix)=>group.series.some(r=>r.paths.some(path=>path.startsWith(prefix)));
+  for(const group of groups){
+    const hits=evidence.filter(e=>e.verified&&within(group,e.prefix));
+    const ids=[...new Set(hits.map(e=>e.study_id))];
+    if(ids.length===1&&!group.conflict&&!evidence.some(e=>e.study_id!==ids[0]&&intersects(group,e.prefix))){
+      if(!matched.has(ids[0]))matched.set(ids[0],[]);
+      matched.get(ids[0]).push(group);continue;
+    }
+    const possible=registered.some(r=>group.dates.some(d=>(r.exam_dates||[]).includes(d)));
+    if(ids.length||group.conflict||group.unverified||!complete||possible||evidence.some(e=>intersects(group,e.prefix)))uncertain.push(group);
+    else fresh.push(group);
+  }
+  return {matched,fresh,uncertain};
+}
+return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence,libraryModality,libraryRegion,libraryHeader,libraryGroups,libraryFolder,reconcileLibrary};
 })();
 if(typeof module!=="undefined")module.exports=MRIInventory;

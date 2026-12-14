@@ -155,7 +155,7 @@ assert.equal(flair.flairCount,3);assert.equal(flair.flair3dCount,1);
         html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
         self.assertIn('id="libraryPanel" hidden',html)
         app=(ROOT/"web"/"app.js").read_text(encoding="utf-8")
-        self.assertLess(app.index("if(libraryOnly)"),app.index("if(!studyId){dir=await privateDir()"))
+        self.assertLess(app.index("if(libraryMode||libraryOnly)"),app.index("if(!studyId){dir=await privateDir()"))
         self.assertIn("folder=null;studyId=null;catalog=null;catalogSaved=false;choices=[]",app)
 
     def test_library_tree_renderer(self):
@@ -169,6 +169,8 @@ const els=new Map();
 function node(tag,text){return {tag,textContent:text,children:[],append(...x){this.children.push(...x)},addEventListener(e,fn){this.click=fn}};}
 const $=id=>{if(!els.has(id))els.set(id,node(id));return els.get(id);};
 const clear=id=>$(id).children=[];
+const newGroupNodes=new Map();let activeNewGroup=null;
+function parkInventory(){}function mountActiveInventory(){}
 const displayDate=x=>x;
 const safe=fn=>fn;
 let scanning=false,uploading=false,catalogBusy=false,exporting=false,calls=[];
@@ -180,14 +182,37 @@ const handle={name:"a"};renderLibraryOverview(groups,new Map([["a/",handle]]),0)
 const tree=$("libraryTree").children;assert.equal(tree.length,2);
 assert.equal(tree[0].tag,"details");assert.match(tree[0].children[0].textContent,/3D FLAIR/);
 assert.equal(tree[0].children.filter(x=>x.tag==="details").length,0);
-assert.equal(tree[1].children.filter(x=>x.tag==="details").length,2);
-assert.equal(tree[1].children.some(x=>x.tag==="button"),false);
-const open=tree[0].children.find(x=>x.tag==="button");
+assert.equal(tree[1].children[1].children.filter(x=>x.tag==="details").length,2);
+assert.equal(tree[1].children[1].children.some(x=>x.tag==="button"),false);
+const open=tree[0].children[1].children.find(x=>x.tag==="button");
 return (async()=>{await open.click();assert.deepEqual(calls,[[null,handle]]);scanning=true;await open.click();assert.equal(calls.length,1);})();
 `);
 run(assert,MRIInventory).catch(e=>{console.error(e);process.exitCode=1;});
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js"),str(ROOT/"web"/"app.js")],check=True)
+
+    def test_library_reconciliation_preserves_registered_ids(self):
+        js=r"""
+const assert=require("node:assert/strict"),I=require(process.argv[1]);
+const group=(key,date,path,extra={})=>({series:[{paths:[path]}],dates:[date],key,...extra});
+const a=group("a","2020-01-01","old/a.dcm"),n=group("n","2020-01-01","old/a.nii",{unverified:true});
+const b=group("b","2020-01-01","copy/b.dcm"),c=group("c","2022-01-01","new/c.dcm");
+const registered=[{study_id:"old-id",exam_dates:["2020-01-01"]},{study_id:"absent",exam_dates:["2018-01-01"]}];
+const evidence=[{prefix:"old/",study_id:"old-id",verified:true}];
+let r=I.reconcileLibrary([a,n,b,c],registered,evidence);
+assert.deepEqual(r.matched.get("old-id"),[a,n]);assert.deepEqual(r.fresh,[c]);assert.deepEqual(r.uncertain,[b]);
+r=I.reconcileLibrary([a,n,b,c],registered,[{prefix:"old/",study_id:"old-id",verified:false}]);
+assert.equal(r.matched.size,0);assert.deepEqual(r.uncertain,[a,n,b]);
+r=I.reconcileLibrary([a,c],registered,evidence,false);assert.deepEqual(r.fresh,[]);assert.deepEqual(r.uncertain,[c]);
+r=I.reconcileLibrary([a],registered,[...evidence,{prefix:"old/",study_id:"other",verified:true}]);assert.equal(r.matched.size,0);
+assert.deepEqual(r.uncertain,[a]);
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"mri_inventory.js")],check=True)
+        html=(ROOT/"web"/"index.html").read_text(encoding="utf-8")
+        self.assertIn("Новые найденные исследования",html)
+        self.assertIn('id="catalogSelect" hidden',html)
+        self.assertIn('id="registeredTree"',html)
+        self.assertLess(html.index('id="catalogReindex"'),html.index('id="libraryPanel"'))
 
     def test_compact_information_widgets(self):
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
@@ -282,11 +307,13 @@ const enableStart=code.indexOf("function enabled()"),enableEnd=code.indexOf('for
 assert.ok(listEnd>end&&enableEnd>enableStart);
 const ui=new Function("saved","assert",String.raw`
 const elements=new Map(),$=id=>{
- if(!elements.has(id))elements.set(id,{value:"",checked:false,hidden:false,disabled:false,options:[],add(o){this.options.push(o);},replaceChildren(){this.options=[];}});
+ if(!elements.has(id))elements.set(id,{value:"",checked:false,hidden:false,disabled:false,options:[],children:[],append(...items){this.children.push(...items);},add(o){this.options.push(o);},replaceChildren(){this.options=[];this.children=[];}});
  return elements.get(id);
 };
 const clear=id=>$(id).replaceChildren();
 const Option=function(label,value){this.label=label;this.value=value;};
+const node=(tag,text)=>({tag,textContent:text,children:[],append(...x){this.children.push(...x)},addEventListener(e,fn){this.click=fn}});
+const safe=fn=>fn,registeredNodes=new Map(),newGroupNodes=new Map(),linkedFolders=new Map();let activeNewGroup=null;
 const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
 let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,pendingFolder=null,processingJob="",currentReport=null,state={jobs:[],active:"running-job"};
@@ -298,6 +325,7 @@ let skipped=0;let calls=[];const api=async path=>{calls.push(path);if(path==="/a
 return (async()=>{
  await loadCatalogList();
  assert.equal($("catalogSelect").options.length,3);
+ assert.equal($("registeredTree").children.length,1);assert.equal($("registeredTree").children[0].tag,"details");
  assert.equal($("catalogSelect").options[0].disabled,true);
  assert.match($("catalogSelect").options[0].label,/\(1\)$/);
  assert.equal($("catalogListStatus").hidden,true);
