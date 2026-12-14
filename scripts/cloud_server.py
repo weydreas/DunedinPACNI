@@ -252,7 +252,7 @@ def clean_catalog(req):
     rows=req["series"];require(isinstance(rows,list) and 1<=len(rows)<=300)
     result=[];seen=set();total=0
     for row in rows:
-        require(isinstance(row,dict) and CATALOG_KEYS<=set(row)<=CATALOG_KEYS|{"synthetic","size_bytes"})
+        require(isinstance(row,dict) and CATALOG_KEYS<=set(row)<=CATALOG_KEYS|{"synthetic","size_bytes","header_details"})
         synthetic=row.get("synthetic",False);require(type(synthetic)==bool)
         sid=checked_id(row["series_id"]);require(sid not in seen);seen.add(sid)
         fmt=enum(row["format"],{"nifti","dicom"})
@@ -285,10 +285,25 @@ def clean_catalog(req):
             if rec=="native": require(max(*voxel,thickness or 0)<=1.2 and max(voxel)/min(voxel)<=1.3)
         else: require(rec is None and quality=="unknown")
         if synthetic: require(not selectable and quality=="unknown" and rec is None)
+        details=row.get("header_details")
+        if "header_details" in row:
+            keys={"version","encoding","series_number","tr_ms","te_ms","ti_ms","declared_spacing_mm","frame_count","flair_hint"}
+            require(isinstance(details,dict) and set(details)==keys and type(details["version"])==int and details["version"]==2)
+            enum(details["encoding"],{"classic_mr","enhanced_mr","other_dicom"} if fmt=="dicom" else {"nifti"})
+            enum(details["flair_hint"],{"none","named","dark_fluid_timing","tirm_long_ti","review_alias"})
+            for k,limit in (("series_number",2147483647),("frame_count",1000000)):
+                value=details[k]
+                require(value is None or type(value)==int and (1 if k=="frame_count" else 0)<=value<=limit)
+            for k in ("tr_ms","te_ms","ti_ms","declared_spacing_mm"):
+                value=details[k]
+                require(value is None or type(value) in (int,float) and math.isfinite(value) and 0<=value<=(10000 if k=="declared_spacing_mm" else 100000))
+            if details["flair_hint"] in {"dark_fluid_timing","tirm_long_ti"}:
+                require(all(details[k] is not None and details[k]>=minimum for k,minimum in (("tr_ms",4000),("te_ms",60),("ti_ms",1500))))
+            if details["encoding"]=="enhanced_mr":require(not selectable)
         result.append(dict(series_id=sid,format=fmt,count=count,exam_date=exam,contrast=contrast,agent=agent,
                            acquisition=acquisition,shape=shape,voxel_mm=voxel,thickness_mm=thickness,
                            quality=quality,recommendation=rec,reason=reason,selectable=selectable,**({"synthetic":True} if synthetic else {}),
-                           **({"size_bytes":size} if size is not None else {})))
+                           **({"size_bytes":size} if size is not None else {}),**({"header_details":details} if details is not None else {})))
     return dict(schema=1,study_id=study,catalog_id=revision,homogeneity=homogeneous,series=result,
                 source="client_header_inventory_unverified",saved_utc=now(),**({"patient_code":patient_code} if patient_code else {}))
 
@@ -334,10 +349,12 @@ class Store:
                 merged=[]
                 for row in old["series"]:
                     new=incoming.pop(row["series_id"],None)
-                    if new is None or any(new.get(k)!=v for k,v in row.items() if k!="size_bytes"):
+                    if new is None or any(new.get(k)!=v for k,v in row.items() if k not in {"size_bytes","header_details"}):
                         raise ValueError("Reindex would remove or modify an existing series")
                     if "size_bytes" in row and new.get("size_bytes",row["size_bytes"])!=row["size_bytes"]:
                         raise ValueError("Previously registered series size changed")
+                    if "header_details" in row and new.get("header_details",row["header_details"])!=row["header_details"]:
+                        raise ValueError("Previously registered header details changed")
                     merged.append({**row,**new})
                 clean={**old,**clean,"series":merged+list(incoming.values())}
             write(path,clean)

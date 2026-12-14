@@ -64,6 +64,16 @@ assert.equal(I.analyzeDicom(volume(1,160,{agent:"UNKNOWN"})).agent,"unknown");
 meta=I.analyzeDicom(volume(5,32,{acquisition:"2D",description:"T2 TSE"}));
 assert.equal(meta.quality,"restoration_candidate");assert.equal(meta.contrast,"T2");assert.deepEqual(meta.voxel_mm,[1,1,5]);
 assert.equal(I.analyzeDicom(volume(1,160,{description:"T2 FLAIR"})).contrast,"FLAIR");
+const alias=I.analyzeDicom(volume(6.5,24,{acquisition:"2D",description:"Dark Fluid TIRM",tr:"9000",te:"89",ti:"2500",seriesNumber:"3",thickness:"5"}));
+assert.equal(alias.contrast,"FLAIR");assert.equal(alias.header_details.flair_hint,"dark_fluid_timing");
+assert.equal(alias.header_details.series_number,3);assert.equal(alias.header_details.ti_ms,2500);
+assert.deepEqual(alias.voxel_mm,[1,1,6.5]);assert.equal(alias.acquisition,"2D");
+assert.equal(I.analyzeDicom(volume(1,160,{description:"TIRM",tr:"4000",te:"25",ti:"150"})).contrast,"unknown");
+const tirm=I.analyzeDicom(volume(1,160,{description:"TIRM",tr:"9000",te:"89",ti:"2500"}));assert.equal(tirm.contrast,"unknown");assert.equal(tirm.header_details.flair_hint,"tirm_long_ti");
+assert.equal(I.analyzeDicom(volume(1,160,{description:"DWI Dark Fluid",tr:"9000",te:"89",ti:"2500"})).contrast,"other");
+const enhanced=I.analyzeDicom(volume(1,1,{sopClass:"1.2.840.10008.5.1.4.1.1.4.1",frames:"160",description:"FLAIR"}));
+assert.equal(enhanced.selectable,false);assert.equal(enhanced.header_details.encoding,"enhanced_mr");assert.equal(enhanced.header_details.frame_count,160);
+assert.ok(!JSON.stringify(alias.header_details).includes("Dark Fluid"));
 assert.equal(I.analyzeDicom(volume(1,160,{description:"DWI T1"})).selectable,false);
 assert.equal(I.analyzeDicom(volume(1,160,{agent:"GADOLINIUM"})).quality,"unknown");
 assert.equal(I.analyzeDicom(volume(1,160,{agent:"GADOLINIUM"})).agent,"documented");
@@ -80,6 +90,7 @@ for(let i=0;i<3;i++){nii.writeInt16LE(160,42+2*i);nii.writeFloatLE(1,80+4*i);}
 nii[123]=2;nii.write("n+1\0",344);
 const geometry=I.niftiHeader(nii);assert.deepEqual(geometry,{shape:[160,160,160],voxel_mm:[1,1,1]});
 assert.equal(I.analyzeNifti(geometry).quality,"unknown");
+const side=I.analyzeNifti(geometry,{SeriesDescription:"Dark Fluid",RepetitionTime:9,EchoTime:.089,InversionTime:2.5,MRAcquisitionType:"3D"});assert.equal(side.contrast,"FLAIR");assert.equal(side.header_details.te_ms,89);
 assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"T1",MRAcquisitionType:"3D"}).quality,"native_candidate");
 assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"SynthSR T1",MRAcquisitionType:"3D"}).selectable,false);
 assert.equal(I.analyzeNifti(geometry,{SeriesDescription:"SynthSR T1",MRAcquisitionType:"3D"}).synthetic,true);
@@ -174,6 +185,17 @@ assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],files:["a/2","a/3"]}])
 assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],voxel_mm:[1,1,2]}]),null);
 assert.equal(I.matchCatalog(saved,{...mapping,catalog_id:"e".repeat(32)},scanned),null);
 assert.equal(I.matchCatalog(saved,null,scanned),null);
+const unknown={...row,contrast:"unknown",quality:"unknown",recommendation:null,reason:"manual_review"};
+const oldAlias={...saved,series:[unknown]},oldMap={...oldAlias,series:[{...unknown,files:["a/1","a/2"]}]};
+const aliasRow={...unknown,contrast:"FLAIR",quality:"restoration_candidate",recommendation:"supersynth",reason:"resolution_or_contrast",files:["a/2","a/1"],header_details:{flair_hint:"dark_fluid_timing"}};
+assert.deepEqual(I.matchCatalog(oldAlias,oldMap,[aliasRow],true),[series]);
+assert.deepEqual(I.matchCatalog(oldAlias,oldMap,[aliasRow],false),[series]);
+const enriched={...unknown,header_details:{version:2,flair_hint:"dark_fluid_timing"}};
+const enrichedSaved={...saved,series:[enriched]},enrichedMap={...enrichedSaved,series:[{...enriched,files:["a/1","a/2"]}]};
+assert.deepEqual(I.matchCatalog(enrichedSaved,enrichedMap,[{...aliasRow,header_details:{flair_hint:"dark_fluid_timing",version:2}}],true),[series]);
+assert.equal(I.matchCatalog(enrichedSaved,oldMap,[aliasRow],true),null);
+assert.equal(I.matchCatalog(oldAlias,oldMap,[{...aliasRow,voxel_mm:[1,1,2]}],true),null);
+assert.equal(I.matchCatalog(oldAlias,oldMap,[{...aliasRow,header_details:{flair_hint:"none"}}],true),null);
 assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],synthetic:true}]),null);
 assert.equal(I.matchCatalog(saved,{...mapping,study_id:"e".repeat(32)},scanned),null);
 assert.equal(funcs.savedDate(saved),"2015-07-12");
@@ -693,6 +715,25 @@ class CatalogServerTests(unittest.TestCase):
         self.assertEqual(self.store.catalog(self.request["study_id"])["series"],[updated,second])
         self.assertEqual(self.store.list_catalogs()["skipped"],0)
         self.assertEqual(report.read_bytes(),b"synthetic report sentinel")
+
+    def test_v2_header_details_additive_and_bounded(self):
+        self.store.save_catalog(self.request)
+        details=dict(version=2,encoding="classic_mr",series_number=3,tr_ms=9000,te_ms=89,ti_ms=2500,
+                     declared_spacing_mm=6.5,frame_count=160,flair_hint="dark_fluid_timing")
+        row=dict(self.series,header_details=details)
+        self.store.save_catalog(dict(self.request,series=[row]))
+        saved=self.store.catalog(self.request["study_id"])
+        self.assertEqual(saved["series"],[row])
+        self.assertEqual(self.store.list_catalogs()["skipped"],0)
+        self.store.save_catalog(self.request)
+        self.assertEqual(self.store.catalog(self.request["study_id"])["series"],[row])
+        for bad in (dict(details,description="secret"),dict(details,ti_ms=150),dict(details,series_number=True),
+                    dict(details,tr_ms=float("nan")),dict(details,encoding="enhanced_mr"),dict(details,te_ms=90)):
+            with self.assertRaises(ValueError):
+                self.store.save_catalog(dict(self.request,series=[dict(self.series,header_details=bad)]))
+        with self.assertRaises(ValueError):
+            self.store.save_catalog(dict(self.request,series=[dict(row,contrast="FLAIR")]))
+        self.assertEqual(self.store.catalog(self.request["study_id"])["series"],[row])
 
     def test_no_free_text_or_forged_quality(self):
         for row in [dict(self.series,filename="private.dcm"),dict(self.series,patient_name="secret"),

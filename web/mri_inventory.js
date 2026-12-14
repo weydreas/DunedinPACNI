@@ -4,7 +4,7 @@ const MRIInventory=(()=>{
 const LIMIT=2*1024*1024, UID=/^[0-9]+(?:\.[0-9]+)+$/, MR="1.2.840.10008.5.1.4.1.1.4";
 const longVR=new Set(["OB","OD","OF","OL","OV","OW","SQ","SV","UC","UN","UR","UT","UV"]);
 const shortVR=new Set(["AE","AS","AT","CS","DA","DS","DT","FD","FL","IS","LO","LT","PN","SH","SL","SS","ST","TM","UI","UL","US"]);
-const fields={"00100020":"patientId","00100021":"issuer","00080016":"sopClass","00080018":"sop","00080020":"date","00080060":"modality","00080008":"imageType","0008103e":"description","00181030":"protocol","00180024":"sequence","00180023":"acquisition","00180010":"agent","00180050":"thickness","00180088":"spacing","00180080":"tr","00180081":"te","00180082":"ti","0020000d":"study","0020000e":"series","00200052":"frame","00200032":"position","00200037":"orientation","00280008":"frames","00280010":"rows","00280011":"cols","00280030":"pixel"};
+const fields={"00100020":"patientId","00100021":"issuer","00080016":"sopClass","00080018":"sop","00080020":"date","00080060":"modality","00080008":"imageType","0008103e":"description","00181030":"protocol","00180024":"sequence","00180023":"acquisition","00180010":"agent","00180050":"thickness","00180088":"spacing","00180080":"tr","00180081":"te","00180082":"ti","00200011":"seriesNumber","0020000d":"study","0020000e":"series","00200052":"frame","00200032":"position","00200037":"orientation","00280008":"frames","00280010":"rows","00280011":"cols","00280030":"pixel"};
 const finite=(x)=>typeof x==="number"&&Number.isFinite(x);
 const positive=(x)=>finite(x)&&x>0;
 const number=x=>typeof x==="string"&&x.trim()!==""&&Number.isFinite(Number(x))?Number(x):null;
@@ -23,6 +23,44 @@ function sequenceType(...values){
   if(/flair/.test(s))return "FLAIR";
   const t1=/t1|mprage|mp.rage|bravo|spgr|mdeft|3d.?ir/.test(s),t2=/t2/.test(s);
   return t1===t2?"unknown":t1?"T1":"T2";
+}
+// Conservative aliases: TIRM alone is not specific to CSF suppression.
+function flairHint(values,tr,te,ti){
+  const s=values.filter(x=>typeof x==="string").join(" ").toLowerCase();
+  if(sequenceType(...values)==="other")return "none";
+  if(/flair/.test(s))return "named";
+  const dark=/dark[\s_-]*fluid/.test(s),tirm=/(?:^|[^a-z0-9])tirm(?:$|[^a-z0-9])/.test(s);
+  const timing=tr>=4000&&te>=60&&ti>=1500;
+  if(dark&&timing)return "dark_fluid_timing";
+  if(tirm&&timing)return "tirm_long_ti";
+  if(dark||tirm)return "review_alias";
+  return "none";
+}
+function resolvedContrast(values,hint){
+  const old=sequenceType(...values);
+  return ["unknown","T2"].includes(old)&&hint==="dark_fluid_timing"?"FLAIR":old;
+}
+function bounded(x,max=100000){return typeof x==="number"&&Number.isFinite(x)&&x>=0&&x<=max?x:null;}
+function uniform(headers,fn){
+  const values=headers.map(fn);
+  return values.length&&values.every(x=>x===values[0])?values[0]:null;
+}
+function dicomDetails(headers){
+  const ms=k=>uniform(headers,h=>bounded(number(h[k])));
+  const tr=ms("tr"),te=ms("te"),ti=ms("ti");
+  const hint=uniform(headers,h=>flairHint([h.description,h.protocol,h.sequence,h.imageType],tr,te,ti))||"none";
+  const n=uniform(headers,h=>bounded(number(h.seriesNumber),2147483647));
+  const counts=headers.map(h=>h.frames?number(h.frames):1);
+  const frames=counts.every(n=>Number.isSafeInteger(n)&&n>=1)?bounded(counts.reduce((a,b)=>a+b,0),1000000):null;
+  const encoding=headers.every(h=>h.sopClass===MR)?"classic_mr":headers.every(h=>h.sopClass==="1.2.840.10008.5.1.4.1.1.4.1")?"enhanced_mr":"other_dicom";
+  return {version:2,encoding,series_number:Number.isInteger(n)?n:null,tr_ms:tr,te_ms:te,ti_ms:ti,declared_spacing_mm:uniform(headers,h=>bounded(number(h.spacing),10000)),frame_count:frames,flair_hint:hint};
+}
+function niftiDetails(meta){
+  // BIDS sidecar timing is in seconds; absence is unknown, never guessed.
+  const sec=k=>bounded(typeof meta[k]==="number"?meta[k]*1000:null);
+  const tr=sec("RepetitionTime"),te=sec("EchoTime"),ti=sec("InversionTime");
+  const vals=[meta.SeriesDescription,meta.ProtocolName,meta.SequenceName,meta.PulseSequenceDetails];
+  return {version:2,encoding:"nifti",series_number:Number.isInteger(meta.SeriesNumber)?bounded(meta.SeriesNumber,2147483647):null,tr_ms:tr,te_ms:te,ti_ms:ti,declared_spacing_mm:bounded(meta.SpacingBetweenSlices,10000),frame_count:null,flair_hint:flairHint(vals,tr,te,ti)};
 }
 function agentStatus(s){
   if(typeof s!=="string"||!s.trim())return "unknown";
@@ -150,7 +188,9 @@ function analyzeDicom(headers){
   const m=base(),first=headers[0];if(!first)return m;
   const all=fn=>headers.every(fn),unique=fn=>new Set(headers.map(fn));
   const dates=unique(x=>dateValue(x.date));
-  const contrast=unique(x=>sequenceType(x.description,x.protocol,x.sequence,x.imageType));
+  const details=dicomDetails(headers);
+  m.header_details=details;
+  const contrast=unique(x=>resolvedContrast([x.description,x.protocol,x.sequence,x.imageType],details.flair_hint));
   const agents=unique(x=>agentStatus(x.agent));
   Object.assign(m,{exam_date:dates.size===1?[...dates][0]:null,contrast:contrast.size===1?[...contrast][0]:"unknown",
     agent:agents.size===1?[...agents][0]:"unknown",acquisition:all(x=>x.acquisition===first.acquisition)&&["2D","3D"].includes(first.acquisition)?first.acquisition:"unknown"});
@@ -186,7 +226,8 @@ function analyzeDicom(headers){
   return classify(m);
 }
 function analyzeNifti(geometry,meta={},filename=""){
-  const m={...base(),...geometry,exam_date:dateValue(meta.StudyDate),contrast:sequenceType(meta.SeriesDescription,meta.ProtocolName,meta.SequenceName,meta.PulseSequenceDetails),agent:agentStatus(meta.ContrastBolusAgent),
+  const details=niftiDetails(meta);
+  const m={...base(),...geometry,header_details:details,exam_date:dateValue(meta.StudyDate),contrast:resolvedContrast([meta.SeriesDescription,meta.ProtocolName,meta.SequenceName,meta.PulseSequenceDetails],details.flair_hint),agent:agentStatus(meta.ContrastBolusAgent),
     acquisition:["2D","3D"].includes(meta.MRAcquisitionType)?meta.MRAcquisitionType:"unknown",thickness_mm:positive(meta.SliceThickness)?round(meta.SliceThickness):null};
   if(meta.Synthetic===true||meta.DunedinPACNI?.synthetic===true||syntheticEvidence(filename,meta.ImageType,meta.SeriesDescription,meta.ProtocolName))return {...m,synthetic:true,reason:"derived_source"};
   if(/derived|secondary|synthsr|supersynth/i.test([meta.ImageType,meta.SeriesDescription,meta.ProtocolName].flat().join(" ")))return {...m,reason:"derived_source"};
@@ -227,12 +268,26 @@ function matchCatalog(saved,mapping,scanned,additive=false){
       mapping.series.length!==saved.series.length||(!additive&&scanned.length!==saved.series.length)||scanned.length<saved.series.length)return null;
   const keys=["format","count","exam_date","contrast","agent","acquisition","shape","voxel_mm","thickness_mm","quality","recommendation","reason","selectable"];
   const same=(a,b)=>a&&b&&Boolean(a.synthetic)===Boolean(b.synthetic)&&keys.every(k=>JSON.stringify(a[k])===JSON.stringify(b[k]));
+  // A v1 alias correction may be displayed as a candidate, but cannot rewrite
+  // registered classification. Require all other core metadata to match.
+  const equalDetails=(a,b)=>a&&b&&Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(k=>a[k]===b[k]);
+  const compatible=(row,old)=>{
+    if(old.header_details&&!equalDetails(row.header_details,old.header_details))return false;
+    if(same(row,old))return true;
+    const hint=row.header_details?.flair_hint;
+    if(hint!=="dark_fluid_timing"||row.contrast!=="FLAIR"||!["unknown","T2"].includes(old.contrast)||Boolean(row.synthetic)!==Boolean(old.synthetic))return false;
+    const changed=new Set(["contrast","quality","recommendation","reason"]);
+    if(!keys.filter(k=>!changed.has(k)).every(k=>JSON.stringify(row[k])===JSON.stringify(old[k])))return false;
+    const legacy=classify({...row,contrast:old.contrast,quality:"unknown",recommendation:null,reason:"metadata_missing"});
+    return ["quality","recommendation","reason"].every(k=>row[k]===old[k]||legacy[k]===old[k])&&
+      (row.reason===old.reason||(row.reason==="resolution_or_contrast"&&["manual_review","resolution_or_contrast"].includes(old.reason)));
+  };
   const files=r=>Array.isArray(r?.files)&&r.files.length===r.count&&r.files.every(x=>typeof x==="string")&&new Set(r.files).size===r.files.length?JSON.stringify([...r.files].sort()):null;
   const ids=new Set(),byFiles=new Map();
   for(const row of mapping.series){
     const original=saved.series.find(x=>x.series_id===row?.series_id);
     const f=files(row);
-    if(!f||!original||!same(row,original)||ids.has(row.series_id)||byFiles.has(f))return null;
+    if(!f||!original||!same(row,original)||original.header_details&&!equalDetails(row.header_details,original.header_details)||ids.has(row.series_id)||byFiles.has(f))return null;
     ids.add(row.series_id);byFiles.set(f,original);
   }
   const matches=[],scannedFiles=new Set();
@@ -241,7 +296,7 @@ function matchCatalog(saved,mapping,scanned,additive=false){
     if(!f||scannedFiles.has(f))return null;
     scannedFiles.add(f);
     if(!original){if(!additive)return null;matches.push(null);continue;}
-    if(!same(row,original)||original.size_bytes!==undefined&&row.size_bytes!==original.size_bytes)return null;
+    if(!compatible(row,original)||original.size_bytes!==undefined&&row.size_bytes!==original.size_bytes)return null;
     matches.push(original.series_id);byFiles.delete(f);
   }
   return byFiles.size===0?matches:null;
