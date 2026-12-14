@@ -130,6 +130,8 @@ const dirs=new Map([["2010/",{name:"2010"}],["2010/a/",{name:"a"}],["2011/",{nam
 assert.equal(I.libraryFolder(groups[1],groups,dirs).name,"2010");
 assert.equal(I.libraryFolder(groups[0],groups,dirs),null);
 assert.equal(I.libraryFolder(groups[3],groups,dirs),null);
+const loose=I.libraryGroups([...rows,row("f",null,"unknown","unknown","2011/volume.nii",{libraryUnverified:true})]);
+assert.equal(I.libraryFolder(loose.find(g=>g.series[0].libraryKey==="b"),loose,dirs),null);
 const extra=I.libraryGroups([...rows,row("e","2020-02-01","MR","brain","2010/a/extra")]);
 assert.equal(I.libraryFolder(extra.find(g=>g.series[0].libraryKey==="a"),extra,dirs),null);
 assert.equal(I.libraryHeader([{bodyPart:"ABDOMEN",description:"T1",modality:"MR"}]).region,"abdomen");

@@ -356,9 +356,12 @@ function libraryFolder(group,all,dirs){
   const parts=paths[0].split("/").slice(0,-1);
   for(let i=1;i<=parts.length;i++){
     const prefix=parts.slice(0,i).join("/")+"/";
-    if(paths.every(x=>x.startsWith(prefix))&&
-      !all.some(g=>g!==group&&g.series.some(r=>r.paths.some(x=>x.startsWith(prefix))))&&dirs.has(prefix))
-      return dirs.get(prefix);
+    if(!paths.every(x=>x.startsWith(prefix)))continue;
+    const foreign=all.filter(g=>g!==group&&g.series.some(r=>r.paths.some(x=>x.startsWith(prefix))));
+    if(!foreign.length&&dirs.has(prefix))return dirs.get(prefix);
+    // Standalone NIfTI/unreadable content is not proven to be part of this
+    // examination. Never descend past it to invent a replacement study root.
+    if(foreign.some(g=>g.unverified))return null;
   }
   return null;
 }

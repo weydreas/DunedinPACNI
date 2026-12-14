@@ -581,13 +581,19 @@ async function openFolder(expected=null,provided=null,reindex=false){
       }
     }
     await walk(folder,"",0);
+    const headersByStudy=new Map();
+    for(const entries of groups.values()){
+      const uid=entries[0].header.study;
+      if(!headersByStudy.has(uid))headersByStudy.set(uid,[]);
+      for(const entry of entries)headersByStudy.get(uid).push(entry.header);
+    }
+    const identityByStudy=new Map([...headersByStudy].map(([uid,headers])=>[uid,MRIInventory.patientIdentity(headers)]));
     for(const entries of groups.values()){
       let meta=MRIInventory.analyzeDicom(entries.map(x=>x.header));
       if(entries.some(x=>unreadableDirs.has(x.prefix)))meta={...meta,quality:"unknown",recommendation:null,reason:"incomplete_group",selectable:false};
       const first=entries[0],description=(first.header.description||first.header.protocol||first.header.sequence||"DICOM").slice(0,120);
       const library=MRIInventory.libraryHeader(entries.map(x=>x.header));
-      const studyHeaders=[...groups.values()].filter(g=>g[0].header.study===first.header.study).flatMap(g=>g.map(e=>e.header));
-      const identity=MRIInventory.patientIdentity(studyHeaders);
+      const identity=identityByStudy.get(first.header.study);
       add("dicom",entries,{...meta,libraryKey:"dicom:"+first.header.study,libraryModality:library.modality,libraryRegion:library.region,libraryConflict:identity.mixed},(first.prefix||"Корень")+" · "+description+" ("+entries.length+")",".dcm");
     }
     const patient=MRIInventory.patientIdentity([...groups.values()].flatMap(entries=>entries.map(x=>x.header)));
@@ -611,7 +617,7 @@ async function openFolder(expected=null,provided=null,reindex=false){
     const nonBrain=choices.some(c=>c.libraryModality&& !["MR","unknown"].includes(c.libraryModality)||c.libraryRegion&&!["brain","unknown"].includes(c.libraryRegion));
     const libraryOnly=mixed||nonBrain||(!studies.size&&overview.length>1);
     if(libraryOnly){
-      if(expected)throw Error("Зарегистрированная папка содержит смешанные исследования или другие анатомические области. Каталог не изменён.");
+      if(expected&&(reindex||expected.homogeneity!=="mixed"))throw Error("Зарегистрированная папка содержит смешанные исследования или другие анатомические области. Каталог не изменён.");
       renderLibraryOverview(overview,dirs,ignored);
       folder=null;studyId=null;catalog=null;catalogSaved=false;choices=[];catalogDate=null;
       $("folder").textContent=": обзор библиотеки";$("sourceInfo").textContent="Раскройте обследование, затем серии. Вычисления и регистрация общего набора заблокированы.";
@@ -619,6 +625,7 @@ async function openFolder(expected=null,provided=null,reindex=false){
       $("series").value="";$("consent").checked=false;return;
     }
     if(visited>6000||choices.length>300)throw Error("Для одного вычислительного каталога допускается до 6000 элементов и 300 серий.");
+    if(!choices.length)throw Error("Поддерживаемые файлы исследований не найдены.");
     if(!studyId){dir=await privateDir();studyId=uuid();await writeFile(dir,"study.json",JSON.stringify({schema:1,study_id:studyId},null,2));}
     const homogeneity=mixed?"mixed":studies.size===1&&!unreadableDirs.size?"single_study":"unverified";
     if(mixed)choices=choices.map(c=>({...c,quality:"unknown",recommendation:null,reason:"mixed_study",selectable:false}));
