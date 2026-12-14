@@ -588,7 +588,10 @@ async function openFolder(expected=null,provided=null,reindex=false){
           Object.assign(c,old,{header_details});
         });
         if(reindex){const order=new Map(expected.series.map((r,i)=>[r.series_id,i]));choices.sort((a,b)=>(order.get(a.series_id)??Infinity)-(order.get(b.series_id)??Infinity));}
-        catalog={...catalog,catalog_id:expected.catalog_id,series:choices.map(seriesData)};
+        // On a read-only reconnect, retain the authoritative server snapshot.
+        // Otherwise new local-only details would prevent a subsequent reindex
+        // from matching the still-v1 named local mapping.
+        catalog={...catalog,catalog_id:expected.catalog_id,series:reindex?choices.map(seriesData):expected.series};
         if(expected.patient_code)catalog.patient_code=expected.patient_code;
         catalogSaved=true;
         if(reindex){

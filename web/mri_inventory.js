@@ -38,7 +38,7 @@ function flairHint(values,tr,te,ti){
 }
 function resolvedContrast(values,hint){
   const old=sequenceType(...values);
-  return ["unknown","T2"].includes(old)&&["dark_fluid_timing","tirm_long_ti"].includes(hint)?"FLAIR":old;
+  return ["unknown","T2"].includes(old)&&hint==="dark_fluid_timing"?"FLAIR":old;
 }
 function bounded(x,max=100000){return typeof x==="number"&&Number.isFinite(x)&&x>=0&&x<=max?x:null;}
 function uniform(headers,fn){
@@ -270,11 +270,12 @@ function matchCatalog(saved,mapping,scanned,additive=false){
   const same=(a,b)=>a&&b&&Boolean(a.synthetic)===Boolean(b.synthetic)&&keys.every(k=>JSON.stringify(a[k])===JSON.stringify(b[k]));
   // A v1 alias correction may be displayed as a candidate, but cannot rewrite
   // registered classification. Require all other core metadata to match.
+  const equalDetails=(a,b)=>a&&b&&Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(k=>a[k]===b[k]);
   const compatible=(row,old)=>{
-    if(old.header_details&&JSON.stringify(row.header_details)!==JSON.stringify(old.header_details))return false;
+    if(old.header_details&&!equalDetails(row.header_details,old.header_details))return false;
     if(same(row,old))return true;
     const hint=row.header_details?.flair_hint;
-    if(!["dark_fluid_timing","tirm_long_ti"].includes(hint)||row.contrast!=="FLAIR"||!["unknown","T2"].includes(old.contrast)||Boolean(row.synthetic)!==Boolean(old.synthetic))return false;
+    if(hint!=="dark_fluid_timing"||row.contrast!=="FLAIR"||!["unknown","T2"].includes(old.contrast)||Boolean(row.synthetic)!==Boolean(old.synthetic))return false;
     const changed=new Set(["contrast","quality","recommendation","reason"]);
     if(!keys.filter(k=>!changed.has(k)).every(k=>JSON.stringify(row[k])===JSON.stringify(old[k])))return false;
     const legacy=classify({...row,contrast:old.contrast,quality:"unknown",recommendation:null,reason:"metadata_missing"});
@@ -286,7 +287,7 @@ function matchCatalog(saved,mapping,scanned,additive=false){
   for(const row of mapping.series){
     const original=saved.series.find(x=>x.series_id===row?.series_id);
     const f=files(row);
-    if(!f||!original||!same(row,original)||original.header_details&&JSON.stringify(row.header_details)!==JSON.stringify(original.header_details)||ids.has(row.series_id)||byFiles.has(f))return null;
+    if(!f||!original||!same(row,original)||original.header_details&&!equalDetails(row.header_details,original.header_details)||ids.has(row.series_id)||byFiles.has(f))return null;
     ids.add(row.series_id);byFiles.set(f,original);
   }
   const matches=[],scannedFiles=new Set();

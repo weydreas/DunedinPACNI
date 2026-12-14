@@ -69,7 +69,7 @@ assert.equal(alias.contrast,"FLAIR");assert.equal(alias.header_details.flair_hin
 assert.equal(alias.header_details.series_number,3);assert.equal(alias.header_details.ti_ms,2500);
 assert.deepEqual(alias.voxel_mm,[1,1,6.5]);assert.equal(alias.acquisition,"2D");
 assert.equal(I.analyzeDicom(volume(1,160,{description:"TIRM",tr:"4000",te:"25",ti:"150"})).contrast,"unknown");
-assert.equal(I.analyzeDicom(volume(1,160,{description:"TIRM",tr:"9000",te:"89",ti:"2500"})).contrast,"FLAIR");
+const tirm=I.analyzeDicom(volume(1,160,{description:"TIRM",tr:"9000",te:"89",ti:"2500"}));assert.equal(tirm.contrast,"unknown");assert.equal(tirm.header_details.flair_hint,"tirm_long_ti");
 assert.equal(I.analyzeDicom(volume(1,160,{description:"DWI Dark Fluid",tr:"9000",te:"89",ti:"2500"})).contrast,"other");
 const enhanced=I.analyzeDicom(volume(1,1,{sopClass:"1.2.840.10008.5.1.4.1.1.4.1",frames:"160",description:"FLAIR"}));
 assert.equal(enhanced.selectable,false);assert.equal(enhanced.header_details.encoding,"enhanced_mr");assert.equal(enhanced.header_details.frame_count,160);
@@ -189,6 +189,11 @@ const unknown={...row,contrast:"unknown",quality:"unknown",recommendation:null,r
 const oldAlias={...saved,series:[unknown]},oldMap={...oldAlias,series:[{...unknown,files:["a/1","a/2"]}]};
 const aliasRow={...unknown,contrast:"FLAIR",quality:"restoration_candidate",recommendation:"supersynth",reason:"resolution_or_contrast",files:["a/2","a/1"],header_details:{flair_hint:"dark_fluid_timing"}};
 assert.deepEqual(I.matchCatalog(oldAlias,oldMap,[aliasRow],true),[series]);
+assert.deepEqual(I.matchCatalog(oldAlias,oldMap,[aliasRow],false),[series]);
+const enriched={...unknown,header_details:{version:2,flair_hint:"dark_fluid_timing"}};
+const enrichedSaved={...saved,series:[enriched]},enrichedMap={...enrichedSaved,series:[{...enriched,files:["a/1","a/2"]}]};
+assert.deepEqual(I.matchCatalog(enrichedSaved,enrichedMap,[{...aliasRow,header_details:{flair_hint:"dark_fluid_timing",version:2}}],true),[series]);
+assert.equal(I.matchCatalog(enrichedSaved,oldMap,[aliasRow],true),null);
 assert.equal(I.matchCatalog(oldAlias,oldMap,[{...aliasRow,voxel_mm:[1,1,2]}],true),null);
 assert.equal(I.matchCatalog(oldAlias,oldMap,[{...aliasRow,header_details:{flair_hint:"none"}}],true),null);
 assert.equal(I.matchCatalog(saved,mapping,[{...scanned[0],synthetic:true}]),null);
