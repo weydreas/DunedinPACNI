@@ -240,6 +240,18 @@ function rowFlairCandidates(primary,exam){
 function rowRefinements(primary,artifact){
   return (state.reports||[]).filter(r=>r.study_id===studyId&&r.operation==="flair_refine"&&(artifact?r.reconstruction_parent_id===artifact.id:!r.reconstruction_parent_id&&r.source_series?.catalog_id===catalog?.catalog_id&&r.source_series?.series_id===primary?.series_id));
 }
+function rowFlairReason(primary,artifact=null){
+  if(!artifact&&(!primary?.selectable||primary.synthetic||primary.contrast!=="T1"||primary.acquisition!=="3D"||!Array.isArray(primary.voxel_mm)||primary.voxel_mm.length!==3||!primary.voxel_mm.every(v=>Number.isFinite(v)&&v>0&&v<=1.5)||(primary.thickness_mm||0)>1.5))return "";
+  if(!catalog||catalog.homogeneity==="mixed"||!primary?.selectable||primary.synthetic||primary.contrast!=="T1")return artifact?"3D FLAIR недоступен: не подтверждён исходный T1.":"";
+  const exam=artifact?.exam_date||primary.exam_date;
+  if(!exam||primary.exam_date!==exam)return "3D FLAIR недоступен: дата обследования не подтверждена.";
+  const candidates=rowFlairCandidates(primary,exam);
+  if(candidates.length)return candidates.some(c=>sourceFor(c)||c.handles?.length)&&(artifact||sourceFor(primary)||primary.handles?.length)?"":"3D FLAIR найден; нужны исходные файлы.";
+  const same=choices.filter(c=>c.exam_date===exam&&!c.synthetic&&(c.contrast==="FLAIR"||["named","dark_fluid_timing","tirm_long_ti","review_alias"].includes(c.header_details?.flair_hint)));
+  if(same.some(c=>c.acquisition==="2D"))return "3D FLAIR не найден; есть 2D FLAIR / кандидат. Текущий протокол его не допускает.";
+  if(same.length)return "Есть кандидат FLAIR, но классификация или геометрия не подтверждена.";
+  return "3D FLAIR этого обследования не найден. Проверьте библиотеку МРТ.";
+}
 function appendRowFollowup(actions,primary,artifact=null){
   if(!artifact&&(!primary||primary.acquisition!=="3D"||!Array.isArray(primary.voxel_mm)||primary.voxel_mm.length!==3||!primary.voxel_mm.every(v=>Number.isFinite(v)&&v>0&&v<=1.5)||(primary.thickness_mm||0)>1.5))return;
   const candidates=rowFlairCandidates(primary,artifact?.exam_date||primary?.exam_date);
@@ -330,6 +342,7 @@ function renderInventory(){
       del.addEventListener("click",safe(()=>sourceAction(stored,"delete")));actions.append(del);
     }
     appendRowFollowup(actions,c);
+    const flairReason=rowFlairReason(c);if(flairReason){const info=node("p",flairReason);info.className="muted flair-reason";q.append(info);}
     if(c.synthetic){const tags=node("div");tags.className="series-tags";const badge=node("span","Синтетические данные");badge.className="synthetic-tag";tags.append(badge);q.append(tags);}
     row.append(a,b,g,q);tbody.append(row);
     for(const r of linked.get(c)||[])renderArtifact(r,c);
@@ -354,7 +367,9 @@ function renderInventory(){
     appendRowFollowup(actions,parent,r);
     const tags=node("div");tags.className="series-tags";const badge=node("span","Синтетические данные");badge.className="synthetic-tag";tags.append(badge);
     if(r.flair_status==="applied"||rowRefinements(parent,r).some(x=>x.flair_status==="applied")){const tag=node("span","3D FLAIR");tag.className="flair-tag";tag.title="FLAIR применён при уточнении поверхностей для отчёта, а не при синтезе этого тома";tags.append(tag);}
-    q.append(actions,tags);row.append(a,b,g,q);tbody.append(row);
+    q.append(actions,tags);
+    const flairReason=rowFlairReason(parent,r);if(flairReason&&!rowRefinements(parent,r).some(x=>x.score_ready)){const info=node("p",flairReason);info.className="muted flair-reason";q.append(info);}
+    row.append(a,b,g,q);tbody.append(row);
   }
   renderedArtifacts=artifactSignature(artifacts,state.reports);renderedSources=JSON.stringify((state.sources||[]).filter(s=>s.study_id===studyId));
   tableEl.append(tbody);$("inventory").append(tableEl);
@@ -444,12 +459,18 @@ function mountActiveInventory(){
     details.open=true;details.append($("inventoryPanel"));
   }else parkInventory();
 }
+function flairSummaryText(t){return "Кандидаты по метаданным: 2D FLAIR — "+t.flair_2d+" · подходящие 3D FLAIR — "+t.flair_3d+" · прочие FLAIR — "+t.flair_other+" · пары T1 + 3D FLAIR — "+t.pairs;}
 function renderRegisteredTree(rows,labels,counts){
+  const tally={flair_2d:0,flair_3d:0,flair_other:0,pairs:0};let unknown=0;
+  for(const row of rows){if(!row.flair_summary){unknown++;continue;}for(const k of Object.keys(tally))tally[k]+=row.flair_summary[k]||0;}
+  $("registeredFlairSummary").textContent=flairSummaryText(tally)+(unknown?" · без сводки: "+unknown:"");
   parkInventory();clear("registeredTree");registeredNodes.clear();
   for(const [i,row] of rows.entries()){
     const details=node("details");details.className="library-study";
     const found=libraryScan?.matched.has(row.study_id);
-    const summary=node("summary",labels[i]+(counts.get(labels[i])>1?" · "+row.study_id.slice(0,8):"")+" · "+row.series_count+" сер."+(found?(linkedFolders.has(row.study_id)?" · найдено на диске":" · найдена копия; привязка требует проверки"):""));
+    const flair=row.flair_summary;
+    const hint=flair?(flair.pairs?" · пары T1 + 3D FLAIR: "+flair.pairs:flair.flair_3d?" · 3D FLAIR: "+flair.flair_3d:flair.flair_2d?" · 2D FLAIR: "+flair.flair_2d:flair.flair_other?" · FLAIR требует проверки":" · FLAIR не найден"):"";
+    const summary=node("summary",labels[i]+(counts.get(labels[i])>1?" · "+row.study_id.slice(0,8):"")+" · "+row.series_count+" сер."+hint+(found?(linkedFolders.has(row.study_id)?" · найдено на диске":" · найдена копия; привязка требует проверки"):""));
     summary.addEventListener("click",safe(async e=>{
       e.preventDefault();
       if(scanning||uploading||catalogBusy||exporting||libraryBatchBusy)return;
@@ -507,6 +528,9 @@ $("catalogSelect").addEventListener("change",safe(()=>changeCatalog($("catalogSe
 const libraryModalities={MR:"МРТ",CT:"КТ",PT:"ПЭТ",NM:"Ядерная медицина",US:"УЗИ",CR:"Рентген",DX:"Рентген",MG:"Маммография",XA:"Ангиография",RF:"Рентгеноскопия",SC:"Вторичное изображение",unknown:"Тип не определён"};
 const libraryRegions={brain:"Голова / головной мозг",neck:"Шея",spine:"Позвоночник",chest:"Грудная клетка",abdomen:"Брюшная полость",pelvis:"Малый таз",limb:"Конечности / суставы",wholebody:"Всё тело",multiple:"Несколько областей в серии",unknown:"Область не определена"};
 function renderLibraryOverview(groups,dirs,ignored,marked=new Set(),uncertain=new Set(),all=groups){
+  const tally={flair_2d:0,flair_3d:0,flair_other:0,pairs:0};
+  for(const group of all){const summary=group.flair_summary||{};for(const k of Object.keys(tally))tally[k]+=summary[k]||0;}
+  $("localFlairSummary").textContent=flairSummaryText(tally)+" · только выбранная папка, включая уже известные исследования";
   parkInventory();newGroupNodes.clear();
   clear("libraryTree");clear("libraryReviewTree");
   $("libraryReviewPanel").hidden=!uncertain.size;

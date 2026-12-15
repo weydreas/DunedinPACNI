@@ -348,9 +348,12 @@ function libraryGroups(rows){
     const regions=[...new Set(series.map(r=>r.libraryRegion||"unknown"))].sort();
     const known=regions.filter(x=>x!=="unknown");
     const sections=known.length>1?regions.map(region=>({region,series:series.filter(r=>(r.libraryRegion||"unknown")===region)})):[{region:null,series}];
-    const flair=series.filter(r=>r.contrast==="FLAIR"||(r.header_details?.flair_hint&&r.header_details.flair_hint!=="none"));
+    const flair=series.filter(r=>!r.synthetic&&(r.contrast==="FLAIR"||(r.header_details?.flair_hint&&r.header_details.flair_hint!=="none")));
     const flair3d=flair.filter(r=>r.contrast==="FLAIR"&&r.libraryModality==="MR"&&r.selectable&&!r.synthetic&&r.acquisition==="3D"&&Array.isArray(r.voxel_mm)&&r.voxel_mm.every(x=>Number.isFinite(x)&&x>0&&x<=1.5)&&Number.isFinite(r.thickness_mm)&&r.thickness_mm>0&&r.thickness_mm<=1.5);
-    return {series,dates,modalities,regions,sections,flairCount:flair.length,flair3dCount:flair3d.length,conflict:series.some(r=>r.libraryConflict)||dates.length>1,
+    const conflict=series.some(r=>r.libraryConflict)||dates.length>1,unverified=series.some(r=>r.libraryUnverified);
+    const pairs=conflict||unverified?0:series.filter(r=>r.contrast==="T1"&&r.selectable&&!r.synthetic&&r.libraryModality==="MR"&&r.exam_date).reduce((n,r)=>n+flair3d.filter(b=>b!==r&&b.exam_date===r.exam_date).length,0);
+    const flair_summary={flair_2d:flair.filter(r=>r.acquisition==="2D").length,flair_3d:flair3d.length,flair_other:flair.filter(r=>r.acquisition!=="2D").length-flair3d.length,pairs};
+    return {series,dates,modalities,regions,sections,flairCount:flair.length,flair3dCount:flair3d.length,flair_summary,conflict,
       unverified:series.some(r=>r.libraryUnverified)};
   }).sort((a,b)=>(b.dates[0]||"").localeCompare(a.dates[0]||""));
 }

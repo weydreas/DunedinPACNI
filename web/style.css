@@ -53,3 +53,5 @@
 .library-study,.library-region{border:1px solid var(--border,#344354);border-radius:7px;margin:8px 0;padding:10px;overflow-wrap:anywhere}.library-study>summary,.library-region>summary{cursor:pointer;font-weight:600}.library-study>button{margin:10px 0}.library-region{margin-left:12px}.library-series{margin-top:8px}.library-series-row{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:12px;padding:8px 0;border-top:1px solid var(--border,#344354)}.library-series-row p{margin:3px 0;font-size:.88em}.library-series-row>div{min-width:0;overflow-wrap:anywhere}@media(max-width:650px){.library-series-row{grid-template-columns:1fr;gap:3px}}
 
 #catalogSelect[hidden]{display:none!important}#registeredTree>.library-study #inventoryPanel,#libraryTree .library-study #inventoryPanel{margin-top:12px;padding:0;border:0}#registeredTree>.library-study #inventoryTitle{font-size:1em}.library-study>summary:focus-visible{outline:2px solid currentColor;outline-offset:3px}
+
+.flair-reason{font-size:.82em;line-height:1.35;margin-top:5px}#eegModelCandidate>summary{cursor:pointer;font-weight:600}

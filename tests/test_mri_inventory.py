@@ -170,7 +170,7 @@ function node(tag,text){return {tag,textContent:text,children:[],append(...x){th
 const $=id=>{if(!els.has(id))els.set(id,node(id));return els.get(id);};
 const clear=id=>$(id).children=[];
 const newGroupNodes=new Map();let activeNewGroup=null,libraryBatchBusy=false;
-function parkInventory(){}function mountActiveInventory(){}
+function parkInventory(){}function mountActiveInventory(){}function flairSummaryText(t){return JSON.stringify(t)}
 const displayDate=x=>x;
 const safe=fn=>fn;
 let scanning=false,uploading=false,catalogBusy=false,exporting=false,calls=[];
@@ -926,6 +926,23 @@ class CatalogServerTests(unittest.TestCase):
         self.assertEqual(len(self.store.list_catalogs()["catalogs"]),2)
         self.store.delete_catalog(new_study,"DELETE")
         self.assertEqual(len(self.store.list_catalogs()["catalogs"]),1)
+
+    def test_catalog_flair_summary_without_cross_study_pairs(self):
+        flair=dict(self.series,series_id="f"*32,contrast="FLAIR")
+        # A registered FLAIR is not a T1 reconstruction candidate.
+        flair.update(quality="unknown",recommendation=None,reason="resolution_or_contrast")
+        from cloud_followup import flair_summary
+        t1=self.series
+        self.assertEqual(flair_summary({"homogeneity":"single_study","series":[t1,flair]})["pairs"],1)
+        self.assertEqual(flair_summary({"homogeneity":"mixed","series":[t1,flair]})["pairs"],0)
+        self.assertEqual(flair_summary({"homogeneity":"single_study","series":[t1,dict(flair,exam_date="2015-07-13")]})["pairs"],0)
+        low=dict(flair,acquisition="2D",voxel_mm=[.5,.5,6.5],thickness_mm=5)
+        self.assertEqual(flair_summary({"series":[t1,low]}),{"flair_2d":1,"flair_3d":0,"flair_other":0,"pairs":0})
+        alias=dict(low,contrast="unknown",header_details={"flair_hint":"dark_fluid_timing"})
+        self.assertEqual(flair_summary({"series":[t1,alias]})["flair_2d"],1)
+        self.assertEqual(flair_summary({"series":[t1,dict(flair,synthetic=True)]})["flair_3d"],0)
+        self.store.save_catalog(self.request)
+        self.assertEqual(self.store.list_catalogs()["catalogs"][0]["flair_summary"],{"flair_2d":0,"flair_3d":0,"flair_other":0,"pairs":0})
 
     def test_study_fingerprint_unique_and_immutable(self):
         self.store.save_catalog(self.request)
