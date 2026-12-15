@@ -309,6 +309,40 @@ doc.emit("pointerdown",{target:{}});isOpen(a,false);
 """
         subprocess.run(["node", "-e", js, str(ROOT / "web" / "app.js")], check=True)
 
+    def test_resolve_registered_folder_from_library_root(self):
+        js=r"""
+const assert=require("node:assert/strict"),fs=require("node:fs");
+const code=fs.readFileSync(process.argv[1],"utf8");
+const start=code.indexOf("async function resolveRegisteredFolder("),end=code.indexOf("async function openFolder(",start);
+assert.ok(start>=0&&end>start);
+const run=new Function("assert",String.raw`
+const id="a".repeat(32),other="b".repeat(32);
+const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
+const missing=()=>Object.assign(Error("absent"),{name:"NotFoundError"});
+function dir(name,marker=null,children=[]){
+  const entries=new Map(children.map(c=>[c.name,c]));
+  if(marker!==null){
+    const text=JSON.stringify({study_id:marker});
+    entries.set("DunedinPACNI",{name:"DunedinPACNI",kind:"directory",async getFileHandle(n){assert.equal(n,"study.json");return {async getFile(){return {size:text.length,async text(){return text;}};}};}});
+  }
+  return {name,kind:"directory",async getDirectoryHandle(n){if(!entries.has(n))throw missing();return entries.get(n);},async *entries(){yield* entries.entries();}};
+}
+`+code.slice(start,end)+String.raw`
+return (async()=>{
+ const target=dir("2018",id),sibling=dir("2021",other);
+ const root=dir("MRT",other,[sibling,dir("archive",null,[target])]);
+ assert.equal(await resolveRegisteredFolder(root,id),target);
+ assert.equal(await resolveRegisteredFolder(target,id),target);
+ assert.equal(await resolveRegisteredFolder(dir("MRT",null,[target]),id),target);
+ await assert.rejects(resolveRegisteredFolder(sibling,id),/не найден/);
+ await assert.rejects(resolveRegisteredFolder(dir("MRT",null,[target,dir("copy",id)]),id),/несколько папок/);
+ await assert.rejects(resolveRegisteredFolder(root,"invalid"),/Некорректный ID/);
+})();
+`);
+run(assert).catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
+
     def test_registered_catalog_browser_helpers(self):
         js = r"""
 const assert=require("node:assert/strict");

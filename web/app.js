@@ -670,6 +670,40 @@ async function scanLibrary(reindex=false){
   $("librarySummary").textContent+=" Повторно индексировано: "+updated+(failures.length?" · требуют проверки: "+failures.join(", "):"")+".";
   }finally{libraryBatchBusy=false;enabled();}
 }
+// Resolve a registered study within a user-selected library root without
+// changing markers, registering records, or reading MRI pixels.
+async function resolveRegisteredFolder(root,id){
+  if(!validId(id))throw Error("Некорректный ID исследования");
+  async function markerMatches(handle){
+    let file;
+    try{
+      const dir=await handle.getDirectoryHandle("DunedinPACNI");
+      file=await (await dir.getFileHandle("study.json")).getFile();
+    }catch(e){if(e.name==="NotFoundError")return false;throw e;}
+    if(file.size>8192)throw Error("Некорректный study.json");
+    const value=JSON.parse(await file.text());
+    if(!validId(value.study_id))throw Error("Некорректный study.json");
+    return value.study_id===id;
+  }
+  // An explicitly selected matching study needs no library search.
+  if(await markerMatches(root))return root;
+  let visited=0;const matches=[];
+  async function walk(handle,depth){
+    for await(const [name,child] of handle.entries()){
+      if(++visited>30000)throw Error("Слишком большая библиотека для поиска. Выберите более узкую папку.");
+      if(child.kind!=="directory"||name==="DunedinPACNI")continue;
+      if(depth>=8)throw Error("Слишком глубокое дерево. Выберите более узкую папку.");
+      if(await markerMatches(child)){
+        matches.push(child);
+        if(matches.length>1)throw Error("Найдено несколько папок с ID исследования. Выберите одну из них явно.");
+      }
+      await walk(child,depth+1);
+    }
+  }
+  await walk(root,0);
+  if(matches.length!==1)throw Error("В выбранной папке и её подпапках не найден study.json зарегистрированного исследования. Выберите общую библиотеку MRT или прежнюю папку обследования.");
+  return matches[0];
+}
 async function openFolder(expected=null,provided=null,reindex=false,libraryMode=false){
   if(scanning||uploading||catalogBusy)return;
   if(!provided&&!window.showDirectoryPicker)throw Error("Нужен Chromium-браузер и безопасный контекст (HTTPS или localhost).");
@@ -678,11 +712,8 @@ async function openFolder(expected=null,provided=null,reindex=false,libraryMode=
   try{
     selected=provided||await window.showDirectoryPicker({mode:"readwrite"});
     if(expected){
-      const privateFolder=await selected.getDirectoryHandle("DunedinPACNI");
-      const file=await (await privateFolder.getFileHandle("study.json")).getFile();
-      if(file.size>8192)throw Error("Некорректный study.json");
-      const identity=JSON.parse(await file.text());
-      if(identity.study_id!==expected.study_id)throw Error("Это другая папка. Выберите исходную папку зарегистрированного исследования.");
+      $("sourceInfo").textContent="Поиск папки зарегистрированного исследования…";
+      selected=await resolveRegisteredFolder(selected,expected.study_id);
     }
   }catch(e){scanning=false;if(expected&&e.name!=="AbortError")$("sourceInfo").textContent="Исходная папка не подключена: "+(e.message||String(e));enabled();if(e.name==="AbortError")return;throw e;}
   if(libraryMode){activeNewGroup=null;parkInventory();}
