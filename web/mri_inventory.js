@@ -308,6 +308,29 @@ function matchCatalog(saved,mapping,scanned,additive=false){
   return byFiles.size===0?matches:null;
 }
 
+// A lost origin-local key is not grounds to discard historical study IDs.
+// Recovery is a local, explicitly attested mapping, not a cryptographic
+// assertion of the former patient identity. Require a fresh full-map match.
+function recoveryBinding(saved,current,mapping,scanned){
+  const valid=x=>typeof x==="string"&&/^[a-f0-9]{32}$/.test(x);
+  if(!saved||!current||!mapping||!valid(saved.study_id)||!valid(saved.catalog_id)||
+     current.study_id!==saved.study_id||saved.homogeneity!=="single_study"||current.homogeneity!=="single_study"||
+     !valid(current.study_code)||!matchCatalog(saved,mapping,scanned,true))return null;
+  if(!saved.patient_code&&!saved.study_code)return null;
+  for(const key of ["patient_code","study_code"]){
+    if(saved[key]&&(!valid(saved[key])||!valid(current[key])||mapping[key]!==saved[key]))return null;
+  }
+  return JSON.stringify([1,saved.study_id,saved.catalog_id,saved.patient_code||null,saved.study_code||null,current.patient_code||null,current.study_code]);
+}
+function authorizeRecovery(binding,storage,allowConfirm,ask){
+  if(!binding)return false;
+  const data=JSON.parse(binding),name="pacni.identity-recovery.v1."+data[1];
+  try{if(storage.getItem(name)===binding)return true;}catch(_){}
+  if(!allowConfirm||!ask())return false;
+  try{storage.setItem(name,binding);}catch(_){}
+  return true;
+}
+
 // Project only previously verified rows in their original server order.
 // Caller must first verify identity/homogeneity and obtain non-null matchCatalog
 // output with additive=true. Unmatched new files are excluded, never assigned IDs.
@@ -423,6 +446,6 @@ function reconcileLibrary(groups,registered,evidence,complete=true){
   }
   return {matched,fresh,uncertain};
 }
-return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence,libraryModality,libraryRegion,libraryHeader,libraryGroups,libraryFolder,reconcileLibrary,studyCode,registeredChoices};
+return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence,libraryModality,libraryRegion,libraryHeader,libraryGroups,libraryFolder,reconcileLibrary,studyCode,registeredChoices,recoveryBinding,authorizeRecovery};
 })();
 if(typeof module!=="undefined")module.exports=MRIInventory;

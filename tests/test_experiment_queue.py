@@ -55,6 +55,25 @@ class QueueTests(unittest.TestCase):
             self.store.worker(folder,meta)
             return launch.call_args.args[1] if launch.called else None
 
+    def test_operator_confirmed_source_binding_survives_queue_and_retention(self):
+        binding="operator_confirmed_map"
+        self.request.update(identity_binding=binding,retain_source=True)
+        self.request["flair"]={**self.request["flair"],"identity_binding":binding}
+        for invalid in ("verified",True,None):
+            with self.assertRaises(ValueError):server.clean_request(dict(self.request,identity_binding=invalid))
+        with self.assertRaises(ValueError):server.clean_request(dict(self.request,retain_source=False,reuse_source=True))
+        parent=self.prepare()
+        self.assertEqual(parent["identity_binding"],binding)
+        self.assertEqual(parent["flair"]["identity_binding"],binding)
+        self.assertTrue(all(j["identity_binding"]==binding and j["flair"]["identity_binding"]==binding for j in self.store.queued()))
+        source=self.store.sources.summary(STUDY,CATALOG,T1_ROW["series_id"])
+        self.assertEqual(source["identity_binding"],binding)
+        dest=self.root/"reuse-fixture";(dest/"input").mkdir(parents=True)
+        meta={k:source[k] for k in ("study_id","catalog_id","series_id","format","extension","count","bytes")}
+        self.store.sources.reuse(dest,meta)
+        self.assertEqual(meta["identity_binding"],binding)
+        self.assertEqual((dest/"input"/("000001"+source["extension"])).read_bytes(),b"T1!!")
+
     def test_batch_copies_and_sequential_handoff(self):
         parent=self.prepare();id=parent["id"]
         children=self.store.queued()
