@@ -391,7 +391,7 @@ class Store:
                     dates=sorted({r["exam_date"] for r in clean["series"] if r["exam_date"]})
                     rows.append({"study_id":clean["study_id"],"catalog_id":clean["catalog_id"],
                                  "patient_code":clean.get("patient_code"),"study_code":clean.get("study_code"),"exam_dates":dates,
-                                 "homogeneity":clean["homogeneity"],"series_count":len(clean["series"])})
+                                 "homogeneity":clean["homogeneity"],"series_count":len(clean["series"]),"flair_summary":followup.flair_summary(clean)})
                 except (ValueError,OSError,KeyError,TypeError,OverflowError):
                     skipped+=1
             rows.sort(key=lambda r:(r["exam_dates"][-1] if r["exam_dates"] else "",r["study_id"]),reverse=True)

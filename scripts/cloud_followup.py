@@ -12,6 +12,16 @@ def high_resolution(row,contrast):
             isinstance(v,list) and len(v)==3 and all(type(x) in (float,int) and 0<x<=1.5 for x in v)
             and 0<=(row.get("thickness_mm") or 0)<=1.5)
 
+def flair_summary(catalog):
+    """Metadata-only candidates, not visual QC or proof of patient identity."""
+    rows=catalog.get("series",[])
+    flair=[r for r in rows if not r.get("synthetic") and (r.get("contrast")=="FLAIR" or (r.get("header_details") or {}).get("flair_hint") in {"named","dark_fluid_timing","tirm_long_ti","review_alias"})]
+    high=[r for r in flair if high_resolution(r,"FLAIR") and (r.get("thickness_mm") or 0)>0]
+    pairs=0
+    if catalog.get("homogeneity")!="mixed":
+        pairs=sum(1 for r in rows if r.get("contrast")=="T1" and r.get("selectable") and not r.get("synthetic") and r.get("exam_date") for b in high if b.get("exam_date")==r["exam_date"] and b.get("series_id")!=r.get("series_id"))
+    return {"flair_2d":sum(r.get("acquisition")=="2D" for r in flair),"flair_3d":len(high),"flair_other":sum(r.get("acquisition")!="2D" for r in flair)-len(high),"pairs":pairs}
+
 def eligible_flairs(catalog,source,exam):
     if not isinstance(source,dict) or catalog.get("homogeneity")=="mixed" or source.get("catalog_id")!=catalog.get("catalog_id"):
         return []

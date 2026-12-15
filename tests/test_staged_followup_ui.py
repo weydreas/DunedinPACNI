@@ -37,6 +37,7 @@ const score2=next.children.find(x=>x.textContent==="Рассчитать PACNI")
 state.reports.push({id:"3".repeat(32),operation:"pacni_score",refinement_parent_id:ready.id,status:"complete"});
 const scored=node("div");appendRowFollowup(scored,t1,artifact);assert.ok(scored.children.some(x=>x.textContent==="Пересчитать PACNI"));
 flair.selectable=false;state.reports=[];const missing=node("div");appendRowFollowup(missing,t1,artifact);assert.equal(missing.children.length,0);
+assert.match(rowFlairReason(t1,artifact),/2D FLAIR/);assert.match(rowFlairReason(null,artifact),/исходный T1/);assert.equal(rowFlairReason(t1),"");
 `);run(assert);
 """
         subprocess.run(["node","-e",js,str(path)],check=True)
