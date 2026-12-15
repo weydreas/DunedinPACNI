@@ -308,6 +308,22 @@ function matchCatalog(saved,mapping,scanned,additive=false){
   return byFiles.size===0?matches:null;
 }
 
+// Project only previously verified rows in their original server order.
+// Caller must first verify identity/homogeneity and obtain non-null matchCatalog
+// output with additive=true. Unmatched new files are excluded, never assigned IDs.
+function registeredChoices(saved,scanned,matches){
+  if(!Array.isArray(matches)||matches.length!==scanned.length)throw Error("Invalid verified mapping");
+  const byId=new Map();
+  for(let i=0;i<matches.length;i++){
+    const id=matches[i];
+    if(id===null)continue;
+    if(byId.has(id))throw Error("Duplicate verified series");
+    byId.set(id,scanned[i]);
+  }
+  if(byId.size!==saved.series.length||saved.series.some(row=>!byId.has(row.series_id)))throw Error("Incomplete verified mapping");
+  return saved.series.map(old=>{const current=byId.get(old.series_id);return {...current,...old,header_details:current.header_details||old.header_details};});
+}
+
 // Library browsing is local-only. Study UID is a grouping key, not a patient
 // identity, and is never sent to the server or rendered in the overview.
 function libraryModality(value){
@@ -407,6 +423,6 @@ function reconcileLibrary(groups,registered,evidence,complete=true){
   }
   return {matched,fresh,uncertain};
 }
-return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence,libraryModality,libraryRegion,libraryHeader,libraryGroups,libraryFolder,reconcileLibrary,studyCode};
+return {parseDicom,dicomHeader,niftiHeader,niftiInfo,analyzeDicom,analyzeNifti,sequenceType,dateValue,base,patientIdentity,patientCode,matchCatalog,syntheticEvidence,libraryModality,libraryRegion,libraryHeader,libraryGroups,libraryFolder,reconcileLibrary,studyCode,registeredChoices};
 })();
 if(typeof module!=="undefined")module.exports=MRIInventory;
