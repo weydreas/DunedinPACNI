@@ -226,7 +226,7 @@ async function sourceAction(s,action){
   finally{catalogBusy=false;await refresh();enabled();}
 }
 function studyArtifacts(reports,id){return (reports||[]).filter(r=>r.study_id===id&&validId(r.id)&&["supersynth","supersynth_isolated","synthsr","clinical","clinical_fs74"].includes(r.method)&&(r.reconstruction?.available===true||["T2","FLAIR"].some(k=>r.additional_reconstructions?.[k]?.available===true)));}
-function contrastLabel(contrast,acquisition,synthetic=false){const tag=node("strong",(contrast==="unknown"?"Не определён":contrast)+" / "+acquisition);if(["T1","T2","FLAIR"].includes(contrast)){tag.className="contrast-label contrast-"+contrast.toLowerCase()+(synthetic?" contrast-derived":acquisition==="3D"?" contrast-3d":" contrast-2d");}return tag;}
+function contrastLabel(contrast,acquisition,synthetic=false){const tag=node("strong",(contrast==="unknown"?"Не определён":contrast)+" / "+acquisition);if(["T1","T2","FLAIR"].includes(contrast)){tag.className="contrast-label contrast-"+contrast.toLowerCase()+(synthetic?" contrast-derived":acquisition==="3D"?" contrast-3d":acquisition==="2D"?" contrast-2d":"");}return tag;}
 function artifactParent(r){
   const source=r.source_series;
   if(!catalog||!validId(source?.catalog_id)||!validId(source?.series_id)||catalog.catalog_id!==source.catalog_id)return null;

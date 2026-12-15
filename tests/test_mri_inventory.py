@@ -594,6 +594,13 @@ assert.equal(actions($("inventory").children[0].children[1].children[0])[0].disa
 state.reports=[report];state.sources=[];
 report.flair_status="applied";renderInventory();assert.deepEqual(tags($("inventory").children[0].children[1].children[1]),["Синтетические данные","3D FLAIR"]);
 report.flair_status="unverified";renderInventory();assert.deepEqual(tags($("inventory").children[0].children[1].children[1]),["Синтетические данные"]);
+
+// Additional variants stay visible even when the primary T1 is deleted.
+catalog={catalog_id:catalogId};choices.splice(0,choices.length,{label:"original",series_id:seriesId,format:"dicom",count:2,contrast:"T1",acquisition:"3D",agent:"unknown",quality:"native_candidate",selectable:true,voxel_mm:[1,1,1],shape:[160,160,160],reason:"high_resolution"});
+const extra={...reconstruction,filename:"supersynth-"+id+"-FLAIR.nii.gz",geometry:{shape:[160,160,160],voxel_mm:[1,1,1]}};
+state.reports=[{...report,reconstruction:{...reconstruction,available:false},additional_reconstructions:{FLAIR:extra}}];renderInventory();
+const extraRows=$("inventory").children[0].children[1].children;assert.equal(extraRows.length,2);
+assert.equal(extraRows[1].children[1].children[0].textContent,"FLAIR / синтез");assert.deepEqual(actions(extraRows[1]).map(b=>b.textContent),["Открыть","Скачать","Отчёт","Удалить с VDS"]);assert.deepEqual(tags(extraRows[1]),["Синтетические данные"]);
 `);view(assert);
 """
         subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)

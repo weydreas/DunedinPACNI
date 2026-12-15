@@ -477,7 +477,7 @@ class Store:
         plan=meta.get("batch_methods")
         if not plan:return []
         size=meta["bytes"]+meta.get("flair",{}).get("bytes",0)
-        if shutil.disk_usage(self.root).free < size*(len(plan)-1)+15*1024**3+sum(retained_limit(item) for item in plan):
+        if shutil.disk_usage(self.root).free < size*(len(plan)-1)+15*1024**3+max(MAX_RECONSTRUCTION*len(plan),sum(retained_limit(item) for item in plan)):
             raise ValueError("Insufficient disk for independent queued input copies")
         # All children are prepared before the parent's atomic ready marker.
         # An interrupted staging operation never automatically launches a child.
@@ -543,7 +543,7 @@ class Store:
                 if row.get("size_bytes",clean["bytes"])!=clean["bytes"]:
                     raise ValueError("Source size does not match registered series")
             copies=len(clean.get("batch_methods",[None]))
-            if shutil.disk_usage(self.root).free < clean["bytes"]*(copies+(1 if clean.get("retain_source") else 0))+clean.get("flair",{}).get("bytes",0)*copies+15*1024**3+sum(retained_limit(item) for item in clean.get("batch_methods",[clean]))+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0):
+            if shutil.disk_usage(self.root).free < clean["bytes"]*(copies+(1 if clean.get("retain_source") else 0))+clean.get("flair",{}).get("bytes",0)*copies+15*1024**3+max(MAX_RECONSTRUCTION*(copies-1)+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0),sum(retained_limit(item) for item in clean.get("batch_methods",[clean])))+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0):
                 raise ValueError("Insufficient free data disk space")
             id=secrets.token_hex(16);folder=self.jobs/id
             folder.mkdir(mode=0o700);(folder/"input").mkdir(mode=0o700)

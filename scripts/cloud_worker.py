@@ -248,12 +248,14 @@ def convert_super_extras(generated,fs7,execute,mount,license_mount):
         if len(candidates)!=1:
             statuses[contrast]={"status":"missing_or_ambiguous"}
             continue
+        if output.exists() or output.is_symlink():
+            statuses[contrast]={"status":"unexpected_output"}
+            continue
         try:
-            if output.exists() or output.is_symlink():raise ValueError("Unexpected pre-existing output")
             execute(fs7,["mri_convert","/output/"+candidates[0],"/output/"+output.name],
                     [mount(generated,"/output",False),license_mount],"Convert-SuperSynth-"+contrast)
             g=sr.nifti_info(output)
-            if output.is_symlink() or not g or g["volumes"]!=1 or len(g["voxel_mm"])!=3 or any(not .9<=v<=1.1 for v in g["voxel_mm"]):
+            if output.is_symlink() or not g or g["volumes"]!=1 or len(g["voxel_mm"])!=3 or any(not math.isfinite(v) or not .9<=v<=1.1 for v in g["voxel_mm"]):
                 raise ValueError("Invalid synthetic 1 mm image")
             statuses[contrast]={"status":"validated","geometry":g}
         except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as e:
