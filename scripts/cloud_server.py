@@ -52,6 +52,11 @@ MODEL_ACTIONS={"status":("print_cloud_snapshot()",""),"download-super":("downloa
 MAX_UPLOAD=2*1024**3
 MAX_FILES=3000
 MAX_RECONSTRUCTION=256*1024**2
+EXTRA_CONTRASTS=("T2","FLAIR")
+SUPER_RETAIN_METHODS={"supersynth","supersynth_isolated"}
+
+def retained_limit(meta):
+    return MAX_RECONSTRUCTION*(3 if meta["method"] in SUPER_RETAIN_METHODS else 1) if meta.get("retain_reconstruction") else 0
 ACTIVE={"uploading","running"}
 ITERATIONS=600_000
 MIN_PASSWORD_LENGTH=12
@@ -200,8 +205,8 @@ def clean_request(req):
                         "format":ff,"extension":fe,"count":fc,"bytes":fb,"reuse_source":flair["reuse_source"]}
     if "batch_methods" in req:
         plan=req["batch_methods"]
-        if not isinstance(plan,list) or not 2<=len(plan)<=3 or "catalog_id" not in clean or contrast!="T1":
-            raise ValueError("A series of 2-3 methods requires registered measured T1")
+        if not isinstance(plan,list) or not 2<=len(plan)<=3 or "catalog_id" not in clean or contrast not in {"T1","T2","FLAIR"}:
+            raise ValueError("A series of 2-3 methods requires registered measured T1, T2 or FLAIR")
         methods=[]
         for item in plan:
             if (not isinstance(item,dict) or set(item)!={"method","retain_reconstruction"} or
@@ -209,6 +214,7 @@ def clean_request(req):
                 type(item["retain_reconstruction"])!=bool or (item["method"]=="native" and item["retain_reconstruction"])):
                 raise ValueError("Invalid experiment method or retention")
             methods.append(item["method"])
+        if contrast!="T1" and "native" in methods:raise ValueError("Native requires measured T1")
         if refine and any(m in CLINICAL_METHODS for m in methods):raise ValueError("Clinical requires separate FLAIR refinement of its saved T1")
         if len(set(methods))!=len(methods) or plan[0]!={"method":method,"retain_reconstruction":retain}:
             raise ValueError("Experiment methods must be distinct and match first job")
@@ -446,7 +452,7 @@ class Store:
                          capture_output=True,text=True,timeout=25)
         if r.returncode or r.stdout.strip():raise ValueError("Resolve active cloud containers before resuming")
         folder=self.job(id)
-        if shutil.disk_usage(self.root).free < 15*1024**3+(MAX_RECONSTRUCTION if meta["retain_reconstruction"] else 0):
+        if shutil.disk_usage(self.root).free < 15*1024**3+retained_limit(meta):
             raise ValueError("Insufficient disk to start queued experiment")
         expected=meta.get("batch_input_hashes")
         if not isinstance(expected,dict):raise ValueError("Missing queued input manifest")
@@ -471,7 +477,7 @@ class Store:
         plan=meta.get("batch_methods")
         if not plan:return []
         size=meta["bytes"]+meta.get("flair",{}).get("bytes",0)
-        if shutil.disk_usage(self.root).free < size*(len(plan)-1)+15*1024**3+MAX_RECONSTRUCTION*len(plan):
+        if shutil.disk_usage(self.root).free < size*(len(plan)-1)+15*1024**3+sum(retained_limit(item) for item in plan):
             raise ValueError("Insufficient disk for independent queued input copies")
         # All children are prepared before the parent's atomic ready marker.
         # An interrupted staging operation never automatically launches a child.
@@ -515,9 +521,9 @@ class Store:
                 clean["source_inventory"]={"catalog_id":inventory["catalog_id"],"series":rows[0],"source":inventory["source"]}
                 if clean.get("batch_methods"):
                     row=rows[0]
-                    if (inventory["homogeneity"]=="mixed" or row["contrast"]!="T1" or row.get("synthetic") or
+                    if (inventory["homogeneity"]=="mixed" or row["contrast"]!=clean["contrast"] or row.get("synthetic") or
                         row["exam_date"]!=clean["exam_date"] or row.get("size_bytes",clean["bytes"])!=clean["bytes"]):
-                        raise ValueError("Experiment batch requires the same measured T1 examination")
+                        raise ValueError("Experiment batch requires the same measured contrast and examination")
                     if any(m["method"]=="native" for m in clean["batch_methods"]) and (
                         row["acquisition"]!="3D" or not row["voxel_mm"] or max(*row["voxel_mm"],row["thickness_mm"] or 0)>1.5):
                         raise ValueError("Recon-all requires measured high-resolution 3D T1; remove it from this batch")
@@ -537,7 +543,7 @@ class Store:
                 if row.get("size_bytes",clean["bytes"])!=clean["bytes"]:
                     raise ValueError("Source size does not match registered series")
             copies=len(clean.get("batch_methods",[None]))
-            if shutil.disk_usage(self.root).free < clean["bytes"]*(copies+(1 if clean.get("retain_source") else 0))+clean.get("flair",{}).get("bytes",0)*copies+15*1024**3+MAX_RECONSTRUCTION*(copies-1)+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0)+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0):
+            if shutil.disk_usage(self.root).free < clean["bytes"]*(copies+(1 if clean.get("retain_source") else 0))+clean.get("flair",{}).get("bytes",0)*copies+15*1024**3+sum(retained_limit(item) for item in clean.get("batch_methods",[clean]))+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0):
                 raise ValueError("Insufficient free data disk space")
             id=secrets.token_hex(16);folder=self.jobs/id
             folder.mkdir(mode=0o700);(folder/"input").mkdir(mode=0o700)
@@ -733,6 +739,18 @@ class Store:
                     except (OSError,ValueError,subprocess.SubprocessError) as e:
                         report["reconstruction_error"]=type(e).__name__
                         retain_failed=True
+                if meta.get("retain_reconstruction") and meta["method"] in SUPER_RETAIN_METHODS:
+                    extras={}
+                    for contrast in EXTRA_CONTRASTS:
+                        detail=report.get("additional_output_status",{}).get(contrast,{})
+                        if detail.get("status")!="validated":continue
+                        try:
+                            info=self.retain_reconstruction(folder,meta,contrast)
+                            extras[contrast]={**info,"geometry":detail["geometry"]}
+                        except (OSError,ValueError,KeyError,subprocess.SubprocessError) as e:
+                            report["additional_output_status"][contrast]={"status":"retention_failed","error":type(e).__name__}
+                            retain_failed=True
+                    if extras:report["additional_reconstructions"]=extras
                 keep_work=meta.get("retain_clinical_work") is True and meta.get("method") in CLINICAL_METHODS and report["status"]=="pacni_blocked"
                 if keep_work: report["clinical_work_retained"]=True
                 if meta.get("batch_id"):
@@ -768,14 +786,14 @@ class Store:
                         # Queue remains durable and paused; the operator can diagnose/resume.
                         pass
 
-    def retain_reconstruction(self,folder,meta):
+    def retain_reconstruction(self,folder,meta,contrast="T1"):
         # The worker validates the synthetic NIfTI geometry before publication.
         # Publish only a requested, completed reconstruction, never the input.
-        if meta["method"] not in RETAINABLE_METHODS:
-            raise ValueError("Not a synthetic reconstruction")
+        if meta["method"] not in RETAINABLE_METHODS or contrast not in ("T1",*EXTRA_CONTRASTS) or (contrast!="T1" and meta["method"] not in SUPER_RETAIN_METHODS):
+            raise ValueError("Not a supported synthetic reconstruction")
         no_active_job_container(meta["id"])
         generated=folder/"generated"
-        src=generated/"T1.nii.gz"
+        src=generated/(contrast+".nii.gz")
         if generated.is_symlink() or src.is_symlink() or not src.is_file():
             raise ValueError("Missing synthetic output")
         size=src.stat().st_size
@@ -785,12 +803,12 @@ class Store:
             f.seek(0)
             digest=hashlib.sha256()
             for chunk in iter(lambda:f.read(1024**2),b""): digest.update(chunk)
-        target=folder/"reconstruction.nii.gz"
+        target=folder/("reconstruction.nii.gz" if contrast=="T1" else "reconstruction-"+contrast+".nii.gz")
         if target.exists() or target.is_symlink(): raise ValueError("Reconstruction already retained")
         src.chmod(0o600)
         os.replace(src,target)
         return {"synthetic":True,"bytes":size,"sha256":digest.hexdigest(),
-                "filename":meta["method"]+"-"+meta["id"]+".nii.gz","available":True}
+                "filename":meta["method"]+"-"+meta["id"]+("" if contrast=="T1" else "-"+contrast)+".nii.gz","available":True}
 
     def open_source_view(self,study,catalog,series):
         with self.lock: return self.sources.open_view(study,catalog,series)
@@ -801,14 +819,16 @@ class Store:
             self.require_available()
             self.sources.delete(study,catalog,series)
 
-    def open_reconstruction(self,id):
+    def open_reconstruction(self,id,contrast="T1"):
+        if contrast not in ("T1",*EXTRA_CONTRASTS):raise ValueError("Invalid reconstruction contrast")
         with self.lock:
             folder=self.job(id);meta=read(folder/"job.json")
             if meta["state"] not in {"complete","pacni_blocked"} or self.active==id:
                 raise ValueError("Reconstruction is not ready")
             report=read(self.reports/(id+".json"))
-            info=report.get("reconstruction")
-            path=folder/"reconstruction.nii.gz"
+            if contrast!="T1" and meta["method"] not in SUPER_RETAIN_METHODS:raise ValueError("Unsupported contrast output")
+            info=report.get("reconstruction") if contrast=="T1" else report.get("additional_reconstructions",{}).get(contrast)
+            path=folder/("reconstruction.nii.gz" if contrast=="T1" else "reconstruction-"+contrast+".nii.gz")
             if not info or info.get("available") is not True or path.is_symlink() or not path.is_file():
                 raise ValueError("No retained reconstruction")
             f=path.open("rb")
@@ -817,17 +837,20 @@ class Store:
                 f.close();raise ValueError("Invalid reconstruction size")
             return f,info
 
-    def delete_reconstruction(self,id,confirm):
+    def delete_reconstruction(self,id,confirm,contrast="T1"):
+        if contrast not in ("T1",*EXTRA_CONTRASTS):raise ValueError("Invalid reconstruction contrast")
         if confirm!="DELETE": raise ValueError("Explicit DELETE confirmation required")
         with self.lock:
             folder=self.job(id);meta=read(folder/"job.json")
             if self.active==id or meta["state"] not in {"complete","pacni_blocked"}:
                 raise ValueError("Reconstruction is not ready")
             report_path=self.reports/(id+".json");report=read(report_path)
-            if not report.get("reconstruction"): raise ValueError("No retained reconstruction")
-            # Preserve the digest and provenance in the research report.
-            (folder/"reconstruction.nii.gz").unlink(missing_ok=True)
-            report["reconstruction"]["available"]=False
+            if contrast!="T1" and meta["method"] not in SUPER_RETAIN_METHODS:raise ValueError("Unsupported contrast output")
+            info=report.get("reconstruction") if contrast=="T1" else report.get("additional_reconstructions",{}).get(contrast)
+            if not info:raise ValueError("No retained reconstruction")
+            # Preserve each digest and provenance independently.
+            (folder/("reconstruction.nii.gz" if contrast=="T1" else "reconstruction-"+contrast+".nii.gz")).unlink(missing_ok=True)
+            info["available"]=False
             write(report_path,report)
 
     def list(self):
@@ -892,6 +915,14 @@ class Store:
                                     pass
                         except (OSError,ValueError,KeyError,TypeError):
                             pass
+                    if r.get("method") in SUPER_RETAIN_METHODS and r.get("id")==p.stem and self.active!=p.stem:
+                        extras={}
+                        for contrast in EXTRA_CONTRASTS:
+                            try:
+                                f,descriptor=self.open_reconstruction(p.stem,contrast);f.close();extras[contrast]=descriptor
+                            except (OSError,ValueError,KeyError,TypeError):pass
+                        if extras:summary["additional_reconstructions"]=extras
+                    if "additional_output_status" in r:summary["additional_output_status"]=r["additional_output_status"]
                     reports.append(summary)
                 except (OSError,ValueError): pass
             return {"active":self.active,"interrupted":self.interrupted,"legacy_fs82_enabled":self.allow_legacy_fs82,"sources":self.sources.list(),
@@ -1018,7 +1049,9 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
                             shutil.copyfileobj(f,self.wfile,1024**2)
                         except OSError: pass
                 elif path.startswith("/api/reconstruction/"):
-                    f,info=store.open_reconstruction(path.rsplit("/",1)[1])
+                    parts=path.split("/")[3:]
+                    if len(parts) not in (1,2):raise ValueError("Invalid reconstruction identity")
+                    f,info=store.open_reconstruction(*parts)
                     with f:
                         try:
                             self.response_headers(200,info["bytes"],"application/octet-stream",{"Content-Disposition":'attachment; filename="'+info["filename"]+'"'})
@@ -1048,7 +1081,9 @@ def handler_factory(store,auth,origin,csrf,proxy_peer=None):
                     store.delete_source(*ids,body.get("confirm") if isinstance(body,dict) else None)
                     self.respond(200,{"deleted":True})
                 elif path.startswith("/api/reconstruction-delete/"):
-                    store.delete_reconstruction(path.rsplit("/",1)[1],body.get("confirm") if isinstance(body,dict) else None);self.respond(200,{"deleted":True})
+                    parts=path.split("/")[3:]
+                    if len(parts) not in (1,2):raise ValueError("Invalid reconstruction identity")
+                    store.delete_reconstruction(parts[0],body.get("confirm") if isinstance(body,dict) else None,*(parts[1:]));self.respond(200,{"deleted":True})
                 elif path.startswith("/api/delete/"):
                     store.delete(path.rsplit("/",1)[1],body.get("confirm"));self.respond(200,{"deleted":True})
                 else: self.respond(404,{"error":"Not found"})

@@ -792,3 +792,11 @@ Menu 14 lists those scores and failures. Menu 17 still audits the existing
 SynthSR pair; alternative stats integration is a separate follow-up.
 No measured percentage is invented for new inference engines. Real 8.2.0
 runtime and patient-independent inference acceptance are required locally.
+
+## Brain Lab documentation and release history
+
+- [Справка Brain Lab (RU)](docs/BRAIN_LAB_HELP.md)
+- [История обновлений](CHANGELOG.md)
+- [Local Repo Policy](docs/REPO_POLICY.md) and [release checklist](docs/BRAIN_CLOUD_RELEASE_CHECKLIST.md).
+
+The in-app help is generated from the repository help and changelog: `python scripts/sync_brain_help.py`. Check synchronization with `python scripts/sync_brain_help.py --check`.

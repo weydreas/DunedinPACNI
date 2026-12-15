@@ -140,6 +140,27 @@ class QueueTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.store.create(self.request)
         self.assertIsNone(self.store.active)
 
+    def test_flair_and_t2_batch_preserves_measured_contrast(self):
+        plan=[{"method":"clinical_fs74","retain_reconstruction":True},{"method":"synthsr","retain_reconstruction":True},{"method":"supersynth_isolated","retain_reconstruction":True}]
+        for contrast in ("FLAIR","T2"):
+            with self.subTest(contrast=contrast):
+                row=dict(FLAIR_ROW,contrast=contrast,acquisition="2D",voxel_mm=[.5,.5,6.5],thickness_mm=5)
+                req=dict(REQUEST,method="clinical_fs74",contrast=contrast,series_id=row["series_id"],count=row["count"],bytes=5,retain_reconstruction=True,batch_methods=plan,flair_refine=False)
+                req.pop("flair",None)
+                with mock.patch.object(self.store,"catalog",return_value={"catalog_id":CATALOG,"source":"fixture","homogeneity":"single_study","series":[row]}):
+                    for invalid in (dict(req,contrast="T1"),dict(req,batch_methods=[*plan[:2],{"method":"native","retain_reconstruction":False}])):
+                        with self.assertRaises(ValueError):self.store.create(invalid)
+                    job=self.store.create(req)
+                    self.store.upload(job["id"],1,5,io.BytesIO(b"FLAIR"))
+                    with mock.patch.object(self.store,"launch"):self.store.start(job["id"])
+                    children=self.store.queued()
+                    self.assertEqual(len(children),2)
+                    self.assertTrue(all(j["contrast"]==contrast for j in children))
+                    self.assertTrue(all(not j["flair_refine"] for j in children))
+                    # Finish each isolated test with a fresh store, not destructive production operations.
+                self.temp2=tempfile.TemporaryDirectory();self.addCleanup(self.temp2.cleanup)
+                self.store=server.Store(Path(self.temp2.name))
+
     def test_staging_failure_rolls_back_all_children(self):
         j=self.store.create(self.request);id=j["id"]
         self.store.upload(id,1,4,io.BytesIO(b"T1!!"))

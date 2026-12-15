@@ -239,6 +239,28 @@ def flair_args(path):
     return ["-FLAIR","/flair"+(".nii.gz" if path.name.endswith(".nii.gz") else ".nii"),"-FLAIRpial"]
 
 
+def convert_super_extras(generated,fs7,execute,mount,license_mount):
+    """Only allowlisted outputs; never rename T1 or an input to FLAIR."""
+    statuses={}
+    for contrast,names in (("T2",("SynthT2.mgz",)),("FLAIR",("SynthFLAIR.mgz","SynthFlair.mgz"))):
+        output=generated/(contrast+".nii.gz")
+        candidates=[name for name in names if (generated/name).is_file() and not (generated/name).is_symlink()]
+        if len(candidates)!=1:
+            statuses[contrast]={"status":"missing_or_ambiguous"}
+            continue
+        try:
+            if output.exists() or output.is_symlink():raise ValueError("Unexpected pre-existing output")
+            execute(fs7,["mri_convert","/output/"+candidates[0],"/output/"+output.name],
+                    [mount(generated,"/output",False),license_mount],"Convert-SuperSynth-"+contrast)
+            g=sr.nifti_info(output)
+            if output.is_symlink() or not g or g["volumes"]!=1 or len(g["voxel_mm"])!=3 or any(not .9<=v<=1.1 for v in g["voxel_mm"]):
+                raise ValueError("Invalid synthetic 1 mm image")
+            statuses[contrast]={"status":"validated","geometry":g}
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as e:
+            statuses[contrast]={"status":"conversion_failed","error":type(e).__name__}
+            output.unlink(missing_ok=True)
+    return statuses
+
 def run(job, meta, shared):
     method=meta["method"]
     if method not in METHODS: raise ValueError("Unknown method")
@@ -287,7 +309,7 @@ def run(job, meta, shared):
         folder.mkdir()
         followup.copy_stats(job/"score-input",folder/"stats",parent.get("score_stats"))
         report=dict(parent)
-        for key in ("score_stats","reason","reconstruction","batch_id","batch_index","batch_total"):
+        for key in ("score_stats","reason","reconstruction","additional_reconstructions","additional_output_status","batch_id","batch_index","batch_total"):
             report.pop(key,None)
         report.update(id=meta["id"],operation="pacni_score",refinement_parent_id=parent["id"],
                       started_utc=meta["started_utc"],finished_utc=now(),r_image_id=r_image,status="pacni_blocked",pacni=None,features=None)
@@ -339,7 +361,7 @@ def run(job, meta, shared):
     license_mount=mount(license_file,"/pacni-license.txt")
     common=[mount(subjects,"/subjects",False),license_mount]
     used_image=fs7; model_hash=None; runtime_image=None
-    clinical_export=None;clinical_stats=None;clinical_export_error=None
+    clinical_export=None;clinical_stats=None;clinical_export_error=None;additional_outputs={}
     if not reused and method in SYNTHETIC_METHODS: stage("synthesis")
     elif not reused and method in CLINICAL_METHODS: stage("morphometry")
     if reused:
@@ -359,6 +381,8 @@ def run(job, meta, shared):
                 mount(generated,"/output",False),license_mount],"SuperSynth",entry)
         execute(fs7,["mri_convert","/output/SynthT1.mgz","/output/T1.nii.gz"],
                 [mount(generated,"/output",False),license_mount],"Convert-SuperSynth")
+        if meta.get("retain_reconstruction"):
+            additional_outputs=convert_super_extras(generated,fs7,execute,mount,license_mount)
     elif method in CLINICAL_METHODS:
         image,args,entry=clinical_invocation(method,fs7,src,sid,threads)
         runtime_image=used_image=image
@@ -425,6 +449,7 @@ def run(job, meta, shared):
         report["reconstruction_geometry"]=g
     if method in SUPER_METHODS and not reused:
         report["super_parameters"]={"mode":"invivo","device":"cpu","threads":int(threads),"test_time_flipping":True,"sharpen":False}
+        if meta.get("retain_reconstruction"):report["additional_output_status"]=additional_outputs
     if meta.get("source_inventory") is not None:
         report["source_inventory"]=meta["source_inventory"]
     if operation: report["operation"]=operation
