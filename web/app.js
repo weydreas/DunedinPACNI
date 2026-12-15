@@ -3,6 +3,7 @@ const $=id=>document.getElementById(id);
 let csrf="",state={jobs:[],reports:[]},folder=null,studyId=null,choices=[],currentReport=null,uploading=false,selectedJob="",modelOutputId="";
 let scanning=false,catalogBusy=false,catalog=null,catalogDate=null,catalogSaved=false,catalogListReady=false,exporting=false,renderedArtifacts="",renderedSources="",pendingFolder=null;
 let comparisonReport=null,reportRequest=0;
+let sourceConnectionIssue=null;
 let modelInventory=null;
 let libraryRoot=null,libraryScan=null,activeNewGroup=null,libraryBatchBusy=false;
 const linkedFolders=new Map(),registeredNodes=new Map(),newGroupNodes=new Map();
@@ -73,7 +74,9 @@ function enabled(){
   $("catalogSelect").disabled=scanning||uploading||catalogBusy||libraryBatchBusy;
   $("catalogReconnect").hidden=Boolean(folder)||!catalog||!catalogSaved;
   $("catalogReconnect").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy||libraryBatchBusy;
-  $("catalogReconnect").textContent=pendingFolder?"Разрешить доступ к оригиналам":"Найти исходные файлы";
+  const issue=sourceConnectionIssue?.study_id===studyId?sourceConnectionIssue:null;
+  const reconnectLabel=issue?.recovery?"Восстановить привязку исследования":pendingFolder?"Разрешить доступ к оригиналам":"Найти исходные файлы";
+  $("catalogReconnect").textContent=reconnectLabel;
   $("series").disabled=scanning||uploading||catalogBusy;
   for(const id of ["exam","contrast","method","consent"])$(id).disabled=scanning||uploading;
   $("save").disabled=scanning||uploading||catalogBusy||exporting||!currentReport||!folder||studyId!==currentReport.study_id;
@@ -148,8 +151,11 @@ function enabled(){
   ].filter(([blocked])=>Boolean(blocked)).map(([,message])=>message);
   $("run").disabled=blockers.length>0;
   $("runStatus").textContent=blockers.length?"Запуск недоступен: "+blockers.join(" "):"Готово к запуску · "+(stored?"оригинал на VDS":chosen.handles.length+" локальных файлов");
+  if(chosen?.identity_binding||stored?.identity_binding)$("runStatus").textContent+=" · привязка подтверждена оператором по локальной карте (старый ключ не проверен).";
   $("runStatus").className=blockers.length?"run-blocked":"run-ready";
-  $("runReconnect").hidden=!(catalogSaved&&chosen&&sourceMissing&&!folder);
+  if(sourceMissing&&!folder&&issue)$("runStatus").textContent+=" "+issue.message;
+  $("runReconnect").hidden=!(catalogSaved&&(chosen||issue)&&sourceMissing&&!folder);
+  $("runReconnect").textContent=reconnectLabel;
   $("runReconnect").disabled=$("catalogReconnect").disabled;
   for(const b of document.querySelectorAll("[data-model]")){
     const action=b.dataset?.model;
@@ -438,6 +444,7 @@ async function folderPermission(handle){
   try{return await handle.queryPermission({mode:"readwrite"});}catch(_){return "denied";}
 }
 function clearStudy(){
+  sourceConnectionIssue=null;
   activeNewGroup=null;parkInventory();
   pendingFolder=null;folder=null;studyId=null;catalog=null;catalogDate=null;catalogSaved=false;choices=[];
   $("catalogSelect").value="";
@@ -454,6 +461,7 @@ function clearStudy(){
 }
 function showRegisteredCatalog(saved){
   if(!saved||!validId(saved.study_id)||!validId(saved.catalog_id)||!Array.isArray(saved.series))throw Error("Некорректный зарегистрированный каталог");
+  sourceConnectionIssue=null;
   $("batchMethod2").value="";$("batchMethod3").value="";$("flairRefine").checked=false;$("flairSeries").value="";
   pendingFolder=null;folder=null;studyId=saved.study_id;$("upload").hidden=true;$("uploadText").textContent="";catalogSaved=true;catalog=saved;catalogDate=savedDate(saved);
   choices=saved.series.map((s,i)=>({...s,label:"Серия "+(i+1)+" · "+s.format.toUpperCase()+" · "+s.series_id.slice(0,8)}));
@@ -704,7 +712,7 @@ async function resolveRegisteredFolder(root,id){
   if(matches.length!==1)throw Error("В выбранной папке и её подпапках не найден study.json зарегистрированного исследования. Выберите общую библиотеку MRT или прежнюю папку обследования.");
   return matches[0];
 }
-async function openFolder(expected=null,provided=null,reindex=false,libraryMode=false){
+async function openFolder(expected=null,provided=null,reindex=false,libraryMode=false,allowRecovery=false){
   if(scanning||uploading||catalogBusy)return;
   if(!provided&&!window.showDirectoryPicker)throw Error("Нужен Chromium-браузер и безопасный контекст (HTTPS или localhost).");
   scanning=true;enabled();
@@ -715,7 +723,8 @@ async function openFolder(expected=null,provided=null,reindex=false,libraryMode=
       $("sourceInfo").textContent="Поиск папки зарегистрированного исследования…";
       selected=await resolveRegisteredFolder(selected,expected.study_id);
     }
-  }catch(e){scanning=false;if(expected&&e.name!=="AbortError")$("sourceInfo").textContent="Исходная папка не подключена: "+(e.message||String(e));enabled();if(e.name==="AbortError")return;throw e;}
+  }catch(e){scanning=false;if(expected&&e.name!=="AbortError"){sourceConnectionIssue={study_id:expected.study_id,recovery:false,message:e.message||String(e)};$("sourceInfo").textContent="Исходная папка не подключена: "+sourceConnectionIssue.message;}enabled();if(e.name==="AbortError")return;throw e;}
+  sourceConnectionIssue=null;
   if(libraryMode){activeNewGroup=null;parkInventory();}
   $("batchMethod2").value="";$("batchMethod3").value="";$("flairRefine").checked=false;$("flairSeries").value="";
   pendingFolder=null;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;$("upload").hidden=true;$("uploadText").textContent="";studyId=null;choices=[];clear("series");clear("inventory");
@@ -842,24 +851,33 @@ async function openFolder(expected=null,provided=null,reindex=false,libraryMode=
       let code=null;try{code=await MRIInventory.patientCode(patient.identity,studyId,window.localStorage,crypto);}catch(_){}
       if(code)catalog.patient_code=code;
     }
+    let recoveredIdentity=false;
     if(expected){
       const identityCompatible=(!expected.patient_code||catalog.patient_code===expected.patient_code)&&(!expected.study_code||catalog.study_code===expected.study_code);
-      let matches=null;
-      if(!identityCompatible)throw Error("Локальная идентичность исследования не совпадает. Проверьте браузер и его прежний ключ; каталог не изменён.");
+      let matches=null,mapping=null;
       if(homogeneity!==expected.homogeneity)throw Error("Однородность исходной папки отличается от зарегистрированной. Каталог не изменён.");
-      if(identityCompatible&&homogeneity===expected.homogeneity){
-        for(const name of ["series-catalog-"+expected.catalog_id+".json","series-catalog-pending-"+expected.catalog_id+".json"]){
-          try{
-            const file=await (await dir.getFileHandle(name)).getFile();
-            if(file.size<=4*1024**2)matches=MRIInventory.matchCatalog(expected,JSON.parse(await file.text()),choices.map(c=>({...seriesData(c),files:c.paths})),true);
-          }catch(_){}
-          if(matches)break;
-        }
+      const scanned=choices.map(c=>({...seriesData(c),files:c.paths}));
+      for(const name of ["series-catalog-"+expected.catalog_id+".json","series-catalog-pending-"+expected.catalog_id+".json"]){
+        try{
+          const file=await (await dir.getFileHandle(name)).getFile();
+          if(file.size<=4*1024**2){
+            const candidate=JSON.parse(await file.text());
+            const result=MRIInventory.matchCatalog(expected,candidate,scanned,true);
+            if(result){mapping=candidate;matches=result;break;}
+          }
+        }catch(_){}
+      }
+      if(matches&&!identityCompatible){
+        if(reindex)throw Error("Ключ отличается: сначала подключите исследование вручную. Восстановление привязки не изменяет серверный каталог и не допускает добавочную индексацию.");
+        const binding=MRIInventory.recoveryBinding(expected,catalog,mapping,scanned);
+        if(!binding)throw Error("Восстановление привязки невозможно: недостаточно подтверждённых локальных идентификаторов или прежняя карта не соответствует каталогу.");
+        recoveredIdentity=MRIInventory.authorizeRecovery(binding,window.localStorage,allowRecovery,()=>confirm("Восстановить привязку исследования "+displayDate(catalogDate)+"? Ключ браузера отличается, но все прежние серии совпадают по локальной карте, файлам и метаданным. Подтвердите, что это исходные снимки того же человека и обследования. Совпадение метаданных не является криптографической проверкой личности или содержимого старых снимков. Серверные идентификаторы и отчёты не изменятся. Подтверждение будет сохранено только в этом браузере для этого исследования."));
+        if(!recoveredIdentity)throw Object.assign(Error("Ключ браузера отличается, но прежняя карта серий совпадает. Подтвердите восстановление привязки этого исследования."),{code:"RECOVERY_REQUIRED"});
       }
       if(matches){
         // Reconnecting may see new local series; never assign them a registered ID
         // or expose them to computation until an explicit additive reindex.
-        if(!reindex)choices=MRIInventory.registeredChoices(expected,choices,matches);
+        if(!reindex){choices=MRIInventory.registeredChoices(expected,choices,matches);if(recoveredIdentity)choices=choices.map(c=>({...c,identity_binding:"operator_confirmed_map"}));}
         else choices.forEach((c,i)=>{
           if(!matches[i])return;
           const old=expected.series.find(r=>r.series_id===matches[i]);
@@ -898,9 +916,15 @@ async function openFolder(expected=null,provided=null,reindex=false,libraryMode=
     if(reindex){catalogListReady=false;await loadCatalogList();}
     try{await localIndex();}catch(e){$("localReports").textContent="Локальные отчёты недоступны; проверенные исходные серии остаются подключены.";}
     const remembered=await folderStorage(studyId,folder);
+    if(recoveredIdentity)$("catalogStatus").textContent+=" Привязка восстановлена по карте серий и подтверждению оператора; старый ключ не проверен.";
     if(!remembered)$("catalogStatus").textContent+=" Браузер не сохранил доступ к папке для следующего сеанса.";
   }catch(e){
-    if(expected){showRegisteredCatalog(expected);$("sourceInfo").textContent="Исходная папка не подключена: "+(e.message||String(e));}
+    if(expected){
+      showRegisteredCatalog(expected);
+      sourceConnectionIssue={study_id:expected.study_id,recovery:e.code==="RECOVERY_REQUIRED",message:e.message||String(e)};
+      if(sourceConnectionIssue.recovery)pendingFolder=selected;
+      $("sourceInfo").textContent="Исходная папка не подключена: "+sourceConnectionIssue.message;
+    }
     else{choices=[];catalog=null;catalogDate=null;clear("series");$("inventoryPanel").hidden=true;$("sourceInfo").textContent="Сканирование не завершено.";}
     throw e;
   }finally{scanning=false;syncCatalogSelection();enabled();}
@@ -910,7 +934,7 @@ $("localizeData").addEventListener("click",safe(async()=>{if($("localizeData").d
 async function reconnectFolder(){
   if(scanning||uploading||catalogBusy||libraryBatchBusy||!catalogSaved||folder||!catalog)return;
   const expected=catalog,handle=pendingFolder;
-  if(!handle){await openFolder(expected);return;}
+  if(!handle){await openFolder(expected,null,false,false,true);return;}
   // requestPermission must be called directly from a user click.
   let permission;
   catalogBusy=true;enabled();
@@ -918,8 +942,9 @@ async function reconnectFolder(){
   catch(_){permission="denied";}
   finally{catalogBusy=false;enabled();}
   pendingFolder=null;enabled();
-  if(permission==="granted"){await openFolder(expected,handle);return;}
-  $("sourceInfo").textContent="Доступ не предоставлен. Нажмите «Найти исходные файлы» в выбранном исследовании." ;
+  if(permission==="granted"){await openFolder(expected,handle,false,false,true);return;}
+  sourceConnectionIssue={study_id:expected.study_id,recovery:false,message:"Доступ не предоставлен. Выберите исходную папку повторно."};
+  $("sourceInfo").textContent=sourceConnectionIssue.message;enabled();
 }
 $("catalogReconnect").addEventListener("click",safe(reconnectFolder));
 $("runReconnect").addEventListener("click",safe(reconnectFolder));
@@ -971,6 +996,7 @@ $("run").addEventListener("click",safe(async()=>{
   if(catalogSaved){request.catalog_id=catalog.catalog_id;request.series_id=c.series_id;}
   const stored=sourceFor(c);if(stored){request.reuse_source=true;request.extension=stored.extension;}
   else if($("retainSource").checked)request.retain_source=true;
+  if(!stored&&c.identity_binding==="operator_confirmed_map")request.identity_binding=c.identity_binding;
   const wantsFlair=$("flairRefine").checked===true;
   const paired=wantsFlair?flairCandidates(c).find(x=>x.series_id===$("flairSeries").value):null;
   if(wantsFlair&&(!paired||["clinical","clinical_fs74"].includes(request.method)))throw Error("Выберите отдельный измеренный 3D FLAIR для стандартного recon-all");
@@ -989,7 +1015,7 @@ $("run").addEventListener("click",safe(async()=>{
       request.count=stored?stored.count:a.length;request.bytes=stored?stored.bytes:bytes(a);
       request.flair_refine=true;
       request.flair={series_id:paired.series_id,format:paired.format,extension:pairedStored?pairedStored.extension:paired.extension,
-        count:pairedStored?pairedStored.count:b.length,bytes:pairedStored?pairedStored.bytes:bytes(b),reuse_source:!!pairedStored};
+        count:pairedStored?pairedStored.count:b.length,bytes:pairedStored?pairedStored.bytes:bytes(b),reuse_source:!!pairedStored,...(!pairedStored&&paired.identity_binding==="operator_confirmed_map"?{identity_binding:paired.identity_binding}:{})};
       if(!confirm("Подтверждаете, что T1 и FLAIR принадлежат одному человеку и одному обследованию? Передать "+(a.length+b.length)+" файл(ов), "+(total/1024**2).toFixed(1)+" МиБ; сохранённые серии будут использованы без повторной передачи. FLAIR используется во временной рабочей копии."+(request.retain_source?" Основной оригинал останется на VDS.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS.":"")+batchNotice))return;
       const job=await api("/api/job",request);selectedJob=job.id;
       if(total){$("upload").hidden=false;$("upload").value=0;}
@@ -1021,7 +1047,7 @@ async function rowInput(series){
   if(!series.handles?.length)throw Error("Подключите исходную папку исследования");
   const files=await Promise.all(series.handles.map(h=>h.getFile()));
   if(files.some((f,i)=>f.size!==series.snapshots[i].size||f.lastModified!==series.snapshots[i].lastModified))throw Error("Файлы изменились; повторно проиндексируйте каталог.");
-  return {files,part:{series_id:series.series_id,format:series.format,extension:series.extension,count:files.length,bytes:files.reduce((n,f)=>n+f.size,0),reuse_source:false}};
+  return {files,part:{series_id:series.series_id,format:series.format,extension:series.extension,count:files.length,bytes:files.reduce((n,f)=>n+f.size,0),reuse_source:false,...(series.identity_binding==="operator_confirmed_map"?{identity_binding:series.identity_binding}:{})}};
 }
 function followupBusy(){return state.active||state.interrupted||(state.jobs||[]).some(j=>j.state==="queued")||uploading||scanning||catalogBusy||exporting;}
 async function runRowRefinement(primary,artifact,flair){
@@ -1159,6 +1185,7 @@ function showReport(r,server){
   p.append(node("p",r.flair_refinement?.status==="applied"?"3D FLAIR: уточнение выполнено · "+(r.score_protocol==="flair_refined_synthetic_t1_experimental"?"синтетическое T1, экспериментальный протокол":"измеренное T1, исследовательский протокол"):r.flair_refinement?"3D FLAIR: уточнение не подтверждено; PACNI не рассчитывается.":"Исторический расчёт: уточнение 3D FLAIR не зарегистрировано; исследовательский результат."));
   p.append(node("p","Статус: "+r.status+" · Структурный QC: "+r.structural_qc+" · Без GWR · Визуальный QC: не выполнен"));
   if(r.source_inventory)p.append(node("p","Каталог серии: "+r.source_inventory.catalog_id+" · рекомендация: "+(methodNames[r.source_inventory.series.recommendation]||"ручная проверка")+" · локальная проверка заголовков, не QC изображения."));
+  if(r.identity_binding==="operator_confirmed_map"||r.flair_refinement?.identity_binding==="operator_confirmed_map")p.append(node("p","Происхождение: "+(r.identity_binding==="operator_confirmed_map"?"основная серия; ":"")+(r.flair_refinement?.identity_binding==="operator_confirmed_map"?"FLAIR; ":"")+"привязка восстановлена по карте и подтверждению оператора. Старый ключ не проверен."));
   if(r.reason)p.append(node("p",r.reason));
   if(r.reconstruction)p.append(node("p","Синтетическое МРТ: "+(r.reconstruction.available?"сохранено на VDS":"серверная копия удалена")+" · "+(r.reconstruction.bytes/1024**2).toFixed(1)+" МиБ · "+r.reconstruction.filename));
   for(const variant of ["T2","FLAIR"]){const info=r.additional_reconstructions?.[variant],status=r.additional_output_status?.[variant];if(info)p.append(node("p","Синтетический "+variant+": "+(info.available?"сохранён на VDS":"копия удалена")+" · "+(info.bytes/1024**2).toFixed(1)+" МиБ"));else if(status)p.append(node("p","Синтетический "+variant+": "+status.status+"; не сохранён."));}

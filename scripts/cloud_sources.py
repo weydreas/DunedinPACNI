@@ -46,6 +46,7 @@ class Sources:
             raise ValueError("Invalid source format")
         if not 1<=info["count"]<=3000 or not 0<info["bytes"]<=MAX_UPLOAD or len(info["files"])!=info["count"]:
             raise ValueError("Invalid source manifest")
+        if "identity_binding" in info and info["identity_binding"]!="operator_confirmed_map":raise ValueError("Invalid source binding provenance")
         for i,row in enumerate(info["files"],1):
             f=p/(f"{i:06d}"+info["extension"])
             if f.is_symlink() or not f.is_file() or f.stat().st_size!=row["bytes"]:
@@ -55,6 +56,7 @@ class Sources:
     def summary(self,study,catalog,series):
         p,info=self.descriptor(study,catalog,series)
         out={k:info[k] for k in ("study_id","catalog_id","series_id","format","extension","count","bytes")}
+        if "identity_binding" in info:out["identity_binding"]=info["identity_binding"]
         v=p/"view.nii.gz";meta=p/"view.json"
         if v.is_file() and not v.is_symlink() and meta.is_file() and not meta.is_symlink():
             try:
@@ -85,6 +87,7 @@ class Sources:
         if sum(r["bytes"] for r in rows)!=meta["bytes"]: raise ValueError("Input byte count mismatch")
         info={k:meta[k] for k in ("study_id","catalog_id","series_id","format","extension","count","bytes")}
         info["files"]=rows
+        if meta.get("identity_binding")=="operator_confirmed_map":info["identity_binding"]=meta["identity_binding"]
         if target.exists() or target.is_symlink():
             _,old=self.descriptor(*ids)
             if info!=old: raise ValueError("Different source already retained; no overwrite")
@@ -106,6 +109,7 @@ class Sources:
         p,info=self.descriptor(*(meta[k] for k in ("study_id","catalog_id","series_id")))
         if any(meta[k]!=info[k] for k in ("format","extension","count","bytes")):
             raise ValueError("Source does not match request")
+        if "identity_binding" in info:meta["identity_binding"]=info["identity_binding"]
         for i,row in enumerate(info["files"],1):
             name=f"{i:06d}"+info["extension"]
             dst=folder/"input"/name

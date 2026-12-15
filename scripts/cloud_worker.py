@@ -341,6 +341,7 @@ def run(job, meta, shared):
             raise RuntimeError("Distinct high-resolution 3D FLAIR required")
         flair_info={"status":"requested","series_id":part["series_id"],"catalog_id":part["catalog_id"],
                     "source_sha256":sha(flair_path),"source_geometry":fg,"paired_by":"registered_catalog_and_operator_confirmation"}
+        if part.get("identity_binding")=="operator_confirmed_map":flair_info["identity_binding"]=part["identity_binding"]
     if meta.get("retain_source") or meta.get("reuse_source"):
         # A format-only preview of the measured input, never a synthetic T1.
         import gzip
@@ -455,6 +456,7 @@ def run(job, meta, shared):
         if meta.get("retain_reconstruction"):report["additional_output_status"]=additional_outputs
     if meta.get("source_inventory") is not None:
         report["source_inventory"]=meta["source_inventory"]
+    if meta.get("identity_binding")=="operator_confirmed_map":report["identity_binding"]=meta["identity_binding"]
     if operation: report["operation"]=operation
     if reused:
         report.update(reconstruction_parent_id=parent["id"],morphometry_input_sha256=sha(path))

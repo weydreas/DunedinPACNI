@@ -177,6 +177,10 @@ def clean_request(req):
         if value: clean[flag]=True
     if clean.get("retain_source") and clean.get("reuse_source"):
         raise ValueError("Choose upload or reuse")
+    if "identity_binding" in req:
+        if req["identity_binding"]!="operator_confirmed_map" or "catalog_id" not in clean or clean.get("reuse_source"):
+            raise ValueError("Invalid operator-confirmed source binding")
+        clean["identity_binding"]=req["identity_binding"]
     refine=req.get("flair_refine",False)
     if type(refine)!=bool or ("flair" in req and not refine):
         raise ValueError("Invalid FLAIR refinement request")
@@ -190,7 +194,7 @@ def clean_request(req):
             raise ValueError("FLAIR refinement requires registered T1 and standard recon-all")
         flair=req.get("flair")
         required={"series_id","format","extension","count","bytes","reuse_source"}
-        if not isinstance(flair,dict) or set(flair)!=required:
+        if not isinstance(flair,dict) or not required<=set(flair)<=required|{"identity_binding"}:
             raise ValueError("Select measured 3D FLAIR from the same examination")
         fid=checked_id(flair["series_id"])
         ff,fe,fc,fb=flair["format"],flair["extension"],flair["count"],flair["bytes"]
@@ -203,6 +207,10 @@ def clean_request(req):
         if ff=="dicom": fe=".dcm"
         clean["flair"]={"study_id":study,"catalog_id":clean["catalog_id"],"series_id":fid,
                         "format":ff,"extension":fe,"count":fc,"bytes":fb,"reuse_source":flair["reuse_source"]}
+        if "identity_binding" in flair:
+            if flair["identity_binding"]!="operator_confirmed_map" or flair["reuse_source"]:
+                raise ValueError("Invalid operator-confirmed FLAIR binding")
+            clean["flair"]["identity_binding"]=flair["identity_binding"]
     if "batch_methods" in req:
         plan=req["batch_methods"]
         if not isinstance(plan,list) or not 2<=len(plan)<=3 or "catalog_id" not in clean or contrast not in {"T1","T2","FLAIR"}:
@@ -586,6 +594,7 @@ class Store:
             handle,info=self.open_reconstruction(parent_id)
             with handle:
                 part={k:req.get(k) for k in ("series_id","format","extension","count","bytes","reuse_source")}
+                if "identity_binding" in req:part["identity_binding"]=req["identity_binding"]
                 clean=clean_request({"study_id":parent["study_id"],"exam_date":parent["exam_date"],
                     "method":"synthsr","contrast":"T1","format":"nifti","extension":".nii.gz","count":1,
                     "bytes":info["bytes"],"confirm":True,"catalog_id":origin["catalog_id"],
@@ -606,6 +615,7 @@ class Store:
                     meta=dict(clean,id=id,method=parent["method"],state="uploading",received=clean["bytes"],files=1,created_utc=now(),
                               operation="flair_refine",defer_score=True,reconstruction_parent_id=parent_id,
                               reconstruction_sha256=info["sha256"],source_inventory=origin)
+                    if parent.get("identity_binding")=="operator_confirmed_map":meta["identity_binding"]=parent["identity_binding"]
                     flair.update(received=0,files=0)
                     if flair["reuse_source"]:
                         self.sources.reuse(folder/"flair",flair);flair.update(received=flair["bytes"],files=flair["count"])

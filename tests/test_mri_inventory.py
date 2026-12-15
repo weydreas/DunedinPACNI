@@ -360,6 +360,22 @@ const saved={schema:1,study_id:study,catalog_id:revision,homogeneity:"single_stu
 const mapping={...saved,series:[{...row,files:["a/1","a/2"],label:"local"}]};
 const scanned=[{...row,series_id:"d".repeat(32),files:["a/2","a/1"]}];
 assert.deepEqual(I.matchCatalog(saved,mapping,scanned),[series]);
+{
+const previous={...saved,patient_code:"1".repeat(32)},current={...saved,patient_code:"2".repeat(32),study_code:"3".repeat(32)};
+const oldMap={...mapping,patient_code:previous.patient_code};
+const binding=I.recoveryBinding(previous,current,oldMap,scanned);
+assert.ok(binding);const storage=new Map(),local={getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)};
+let prompts=0;assert.equal(I.authorizeRecovery(binding,local,false,()=>{prompts++;return true}),false);
+assert.equal(I.authorizeRecovery(binding,local,true,()=>{prompts++;return false}),false);
+assert.equal(I.authorizeRecovery(binding,local,true,()=>{prompts++;return true}),true);
+assert.equal(I.authorizeRecovery(binding,local,false,()=>{prompts++;return false}),true);assert.equal(prompts,2);
+assert.equal(I.recoveryBinding(previous,current,mapping,scanned),null);
+assert.equal(I.recoveryBinding(previous,current,oldMap,[{...scanned[0],files:["other/1","other/2"]}]),null);
+assert.equal(I.recoveryBinding(previous,{...current,homogeneity:"mixed"},oldMap,scanned),null);
+assert.equal(I.recoveryBinding(previous,{...current,patient_code:null},oldMap,scanned),null);
+const changed=I.recoveryBinding(previous,{...current,study_code:"4".repeat(32)},oldMap,scanned);
+assert.equal(I.authorizeRecovery(changed,local,false,()=>true),false);
+}
 const added={...scanned[0],series_id:"e".repeat(32),files:["b/1","b/2"],size_bytes:1234};
 assert.deepEqual(I.matchCatalog(saved,mapping,[added,{...scanned[0],size_bytes:2048}],true),[null,series]);
 const withNew=[{...added,handles:["new"]},{...scanned[0],size_bytes:2048,handles:["original"]}];
@@ -408,6 +424,7 @@ const safe=fn=>fn,registeredNodes=new Map(),newGroupNodes=new Map(),linkedFolder
 const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
 let folder={name:"previous"},studyId=null,catalog=null,catalogSaved=false,catalogDate=null,choices=[],scanning=false,uploading=false,catalogBusy=false,catalogListReady=false,exporting=false,pendingFolder=null,processingJob="",currentReport=null,state={jobs:[],active:"running-job"};
+let sourceConnectionIssue=null;
 let rendered=false;function renderInventory(){rendered=true;}
 function hideReport(){currentReport=null;$("detail").hidden=true;clear("metrics");$("detailTitle").textContent="";}
 let connections=[];async function openFolder(expected,handle=null){connections.push([expected.study_id,handle]);folder=handle||{name:"manual"};enabled();}
@@ -436,9 +453,20 @@ return (async()=>{
  assert.equal($("run").disabled,true);
  assert.equal($("catalogSave").disabled,true);
  assert.equal($("catalogReconnect").hidden,false);
+ // A verified recovery-required failure must offer the remedy even if
+ // restoring the read-only catalog cleared the series selection.
+ sourceConnectionIssue={study_id:saved.study_id,recovery:true,message:"Ключ браузера отличается"};
+ enabled();assert.equal($("runReconnect").hidden,false);
+ assert.equal($("runReconnect").textContent,"Восстановить привязку исследования");
+ assert.match($("runStatus").textContent,/Ключ браузера отличается/);
+ sourceConnectionIssue={study_id:"f".repeat(32),recovery:true,message:"Другой каталог"};
+ enabled();assert.equal($("runReconnect").hidden,true);
+ assert.equal($("runReconnect").textContent,"Найти исходные файлы");
+ assert.doesNotMatch($("runStatus").textContent,/Другой каталог/);
+ sourceConnectionIssue=null;
  state.active=null;state.sources=[{study_id:saved.study_id,catalog_id:saved.catalog_id,series_id:saved.series[0].series_id}];
  $("series").value="0";$("contrast").value="T1";$("consent").checked=true;enabled();
- assert.equal($("run").disabled,false);
+ assert.equal($("run").disabled,false);assert.equal($("runReconnect").hidden,true);
  state.active="running-job";state.sources=[];$("series").value="";$("consent").checked=false;enabled();
  assert.equal($("run").disabled,true);
  assert.equal($("exam").value,"2015-07-12");
@@ -737,7 +765,7 @@ const src=code.indexOf("function sourceFor("),srcEnd=code.indexOf("function sour
 const start=code.indexOf('$("run").addEventListener("click"'),end=code.indexOf("function table(",start);
 assert.ok(en>=0&&enEnd>en&&src>=0&&srcEnd>src&&start>=0&&end>start);
 const run=new Function("assert",String.raw`
-let handler,uploading=false,scanning=false,catalogBusy=false,exporting=false,catalogSaved=true,pendingFolder=null,currentReport=null,selectedJob="",libraryBatchBusy=false;
+let handler,uploading=false,scanning=false,catalogBusy=false,exporting=false,catalogSaved=true,pendingFolder=null,currentReport=null,selectedJob="",libraryBatchBusy=false,sourceConnectionIssue=null;
 const studyId="a".repeat(32),catalogId="b".repeat(32),pId="c".repeat(32),fId="d".repeat(32),date="2020-01-01",folder={name:"fixture"};
 const file={size:5,lastModified:1};
 const primary={series_id:pId,selectable:true,contrast:"T1",acquisition:"3D",voxel_mm:[1,1,1],exam_date:date,format:"nifti",extension:".nii.gz"};
