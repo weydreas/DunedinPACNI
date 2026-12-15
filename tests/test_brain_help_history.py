@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'scripts'))
+from sync_brain_help import check_pr_history
 
 class BrainHelpHistory(unittest.TestCase):
     def test_help_sync_and_release_sequence(self):
@@ -19,3 +21,13 @@ class BrainHelpHistory(unittest.TestCase):
         self.assertIn("<h3>История обновлений</h3>",html)
         self.assertIn("Найти исходные файлы",html)
         self.assertIn("Синтетический FLAIR 1 мм остаётся синтетическим",html)
+
+    def test_append_only_per_pr(self):
+        previous="# История обновлений\n\n## Версия 1 — PR №4\n\nOriginal\n"
+        current=previous.rstrip()+"\n\n## Версия 1.1 — PR №9\n\nNew\n"
+        check_pr_history(current,previous,9)
+        check_pr_history(current,None,9)
+        for bad in (previous,current.replace("Original","Edited"),current.replace("1.1","1.2"),
+                    current+"\n## Версия 1.2 — PR №10\n\nExtra\n"):
+            with self.assertRaises(ValueError):check_pr_history(bad,previous,9)
+        with self.assertRaises(ValueError):check_pr_history(current,previous,10)
