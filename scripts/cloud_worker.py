@@ -469,6 +469,15 @@ def run(job, meta, shared):
     report["structural_qc"]="pass"
     if flair_info["status"]!="applied":
         report["reason"]="PACNI requires verified 3D FLAIR pial refinement under Brain Cloud policy"
+        # Separate, explicitly requested statistics archive: NOT an admission
+        # token for PACNI. Retain no raw scans, surfaces or working directories.
+        if flair_info["status"]=="not_requested" and meta.get("retain_morphometry_stats") is True:
+            try:
+                report["morphometry_stats"]=followup.save_stats(folder/"stats",job/"morphometry-stats")
+                report["morphometry_stats_status"]="retained"
+            except (OSError,ValueError) as error:
+                report["morphometry_stats_status"]="retention_failed"
+                report["morphometry_stats_error"]=type(error).__name__
         return report
     if meta.get("defer_score"):
         report["score_stats"]=followup.save_stats(folder/"stats",job/"score-stats")

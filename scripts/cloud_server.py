@@ -185,6 +185,10 @@ def clean_request(req):
     if type(refine)!=bool or ("flair" in req and not refine):
         raise ValueError("Invalid FLAIR refinement request")
     clean["flair_refine"]=refine
+    retain_stats=req.get("retain_morphometry_stats",False)
+    if type(retain_stats)!=bool or (retain_stats and refine):
+        raise ValueError("Separate morphometry statistics retention requires explicit non-FLAIR experiment")
+    if retain_stats:clean["retain_morphometry_stats"]=True
     defer=req.get("defer_score",False)
     if type(defer)!=bool or (defer and (not refine or method!="native" or "batch_methods" in req)):
         raise ValueError("Separate measured refinement requires one native T1")

@@ -1,0 +1,3 @@
+# T1-only research preparation (not a release)
+
+Independent draft work while PR49 CI runs. Explicit opt-in retention of three bounded SHA-256 verified FreeSurfer statistics files per successful non-FLAIR morphometry job, including each sequential experiment child. No raw image retention added, no PACNI scoring gate relaxed. Retention failure is reported without invalidating the morphometry result. Existing strict FLAIR score readiness uses a different manifest and directory. Before opening the next PR, integrate the actual stable master, update canonical help and append one actual PR version to CHANGELOG, regenerate in-app help, test exact head on all required CI jobs. This branch is not deployed or validated yet.
