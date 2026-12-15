@@ -19,3 +19,7 @@ This is a repository-local lightweight policy; it does not change Engineering Co
 - Move static explanatory paragraphs, legends and optional context to the shared circled-i information widget. It must support mouse hover, keyboard focus, touch/click, Escape, and outside dismissal. The panel must remain readable while the pointer moves onto it.
 - Preserve the full wording of safety caveats in the relevant context; compactness must not remove necessary information or functionality.
 - Include regression checks for visibility/state transitions and keyboard/touch access. Distinguish DOM-contract tests from actual browser layout acceptance.
+
+## Local Repo Policy
+
+See [REPO_POLICY.md](REPO_POLICY.md). Before each PR merge, update canonical help and append one release-history entry, then regenerate the in-app help and verify synchronization. The version denotes the stable merge, not automatic deployment.
