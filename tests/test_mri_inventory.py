@@ -360,6 +360,7 @@ const saved={schema:1,study_id:study,catalog_id:revision,homogeneity:"single_stu
 const mapping={...saved,series:[{...row,files:["a/1","a/2"],label:"local"}]};
 const scanned=[{...row,series_id:"d".repeat(32),files:["a/2","a/1"]}];
 assert.deepEqual(I.matchCatalog(saved,mapping,scanned),[series]);
+{
 const previous={...saved,patient_code:"1".repeat(32)},current={...saved,patient_code:"2".repeat(32),study_code:"3".repeat(32)};
 const oldMap={...mapping,patient_code:previous.patient_code};
 const binding=I.recoveryBinding(previous,current,oldMap,scanned);
@@ -374,6 +375,7 @@ assert.equal(I.recoveryBinding(previous,{...current,homogeneity:"mixed"},oldMap,
 assert.equal(I.recoveryBinding(previous,{...current,patient_code:null},oldMap,scanned),null);
 const changed=I.recoveryBinding(previous,{...current,study_code:"4".repeat(32)},oldMap,scanned);
 assert.equal(I.authorizeRecovery(changed,local,false,()=>true),false);
+}
 const added={...scanned[0],series_id:"e".repeat(32),files:["b/1","b/2"],size_bytes:1234};
 assert.deepEqual(I.matchCatalog(saved,mapping,[added,{...scanned[0],size_bytes:2048}],true),[null,series]);
 const withNew=[{...added,handles:["new"]},{...scanned[0],size_bytes:2048,handles:["original"]}];
