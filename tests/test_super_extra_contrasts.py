@@ -32,7 +32,8 @@ class SuperExtraContrasts(unittest.TestCase):
         calls.clear()
         result=worker.convert_super_extras(self.root,"fs",execute,lambda *a:[],[])
         self.assertEqual(result["T2"]["status"],"unexpected_output")
-        self.assertEqual(result["FLAIR"]["status"],"missing_or_ambiguous")
+        distinct=sum(p.name in {"SynthFLAIR.mgz","SynthFlair.mgz"} for p in self.root.iterdir())
+        self.assertEqual(result["FLAIR"]["status"],"missing_or_ambiguous" if distinct==2 else "unexpected_output")
         self.assertEqual(calls,[])
 
     def test_absence_and_failed_geometry_not_published(self):

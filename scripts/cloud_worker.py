@@ -244,7 +244,8 @@ def convert_super_extras(generated,fs7,execute,mount,license_mount):
     statuses={}
     for contrast,names in (("T2",("SynthT2.mgz",)),("FLAIR",("SynthFLAIR.mgz","SynthFlair.mgz"))):
         output=generated/(contrast+".nii.gz")
-        candidates=[name for name in names if (generated/name).is_file() and not (generated/name).is_symlink()]
+        # Enumerate physical entries: Windows resolves differently cased aliases to one file.
+        candidates=[p.name for p in generated.iterdir() if p.name in names and p.is_file() and not p.is_symlink()]
         if len(candidates)!=1:
             statuses[contrast]={"status":"missing_or_ambiguous"}
             continue
