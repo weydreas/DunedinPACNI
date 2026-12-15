@@ -309,6 +309,40 @@ doc.emit("pointerdown",{target:{}});isOpen(a,false);
 """
         subprocess.run(["node", "-e", js, str(ROOT / "web" / "app.js")], check=True)
 
+    def test_resolve_registered_folder_from_library_root(self):
+        js=r"""
+const assert=require("node:assert/strict"),fs=require("node:fs");
+const code=fs.readFileSync(process.argv[1],"utf8");
+const start=code.indexOf("async function resolveRegisteredFolder("),end=code.indexOf("async function openFolder(",start);
+assert.ok(start>=0&&end>start);
+const run=new Function("assert",String.raw`
+const id="a".repeat(32),other="b".repeat(32);
+const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
+const missing=()=>Object.assign(Error("absent"),{name:"NotFoundError"});
+function dir(name,marker=null,children=[]){
+  const entries=new Map(children.map(c=>[c.name,c]));
+  if(marker!==null){
+    const text=JSON.stringify({study_id:marker});
+    entries.set("DunedinPACNI",{name:"DunedinPACNI",kind:"directory",async getFileHandle(n){assert.equal(n,"study.json");return {async getFile(){return {size:text.length,async text(){return text;}};}};}});
+  }
+  return {name,kind:"directory",async getDirectoryHandle(n){if(!entries.has(n))throw missing();return entries.get(n);},async *entries(){yield* entries.entries();}};
+}
+`+code.slice(start,end)+String.raw`
+return (async()=>{
+ const target=dir("2018",id),sibling=dir("2021",other);
+ const root=dir("MRT",other,[sibling,dir("archive",null,[target])]);
+ assert.equal(await resolveRegisteredFolder(root,id),target);
+ assert.equal(await resolveRegisteredFolder(target,id),target);
+ assert.equal(await resolveRegisteredFolder(dir("MRT",null,[target]),id),target);
+ await assert.rejects(resolveRegisteredFolder(sibling,id),/не найден/);
+ await assert.rejects(resolveRegisteredFolder(dir("MRT",null,[target,dir("copy",id)]),id),/несколько папок/);
+ await assert.rejects(resolveRegisteredFolder(root,"invalid"),/Некорректный ID/);
+})();
+`);
+run(assert).catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        subprocess.run(["node","-e",js,str(ROOT/"web"/"app.js")],check=True)
+
     def test_registered_catalog_browser_helpers(self):
         js = r"""
 const assert=require("node:assert/strict");
@@ -328,6 +362,12 @@ const scanned=[{...row,series_id:"d".repeat(32),files:["a/2","a/1"]}];
 assert.deepEqual(I.matchCatalog(saved,mapping,scanned),[series]);
 const added={...scanned[0],series_id:"e".repeat(32),files:["b/1","b/2"],size_bytes:1234};
 assert.deepEqual(I.matchCatalog(saved,mapping,[added,{...scanned[0],size_bytes:2048}],true),[null,series]);
+const withNew=[{...added,handles:["new"]},{...scanned[0],size_bytes:2048,handles:["original"]}];
+const matched=I.matchCatalog(saved,mapping,withNew,true);
+const attached=I.registeredChoices(saved,withNew,matched);
+assert.equal(attached.length,1);assert.equal(attached[0].series_id,series);assert.deepEqual(attached[0].handles,["original"]);
+assert.throws(()=>I.registeredChoices(saved,withNew,[null,null]));
+assert.throws(()=>I.registeredChoices(saved,withNew,[series,series]));
 assert.equal(I.matchCatalog(saved,mapping,[added],true),null);
 assert.equal(I.matchCatalog(saved,mapping,[...scanned,added,added],true),null);
 assert.equal(I.matchCatalog({...saved,series:[{...row,size_bytes:2048}]},mapping,[{...scanned[0],size_bytes:2049}],true),null);
@@ -733,6 +773,16 @@ return (async()=>{
  state.jobs.push({state:"queued"});enabled();assert.equal($("run").disabled,true);assert.equal($("queueResume").hidden,false);state.jobs=[];
  $("batchMethod2").value="native";enabled();assert.equal($("run").disabled,true);$("batchMethod2").value="";$("batchMethod3").value="";
  $("method").value="clinical_fs74";enabled();assert.equal($("flairRefine").disabled,true);assert.equal($("flairRefine").checked,false);assert.equal($("consent").checked,false);assert.match($("run").textContent,/без PACNI/);
+ // Exact EXP4 plan, same measured 2D FLAIR, no paired FLAIR request.
+ $("series").value="1";flair.acquisition="2D";flair.voxel_mm=[.469,.469,6.5];
+ $("contrast").value="FLAIR";$("method").value="supersynth_isolated";$("batchMethod2").value="synthsr";$("batchMethod3").value="clinical_fs74";$("consent").checked=true;
+ state.sources=[];enabled();assert.equal($("run").disabled,false);assert.match($("runStatus").textContent,/1 локальных файлов/);
+ const handles=flair.handles;delete flair.handles;enabled();assert.equal($("run").disabled,true);assert.match($("runStatus").textContent,/Нет доступных файлов/);
+ flair.handles=handles;state.interrupted=true;enabled();assert.equal($("run").disabled,true);assert.match($("runStatus").textContent,/прерванная задача/);
+ state.interrupted=false;state.jobs=[{state:"queued"}];enabled();assert.equal($("run").disabled,true);assert.match($("runStatus").textContent,/ожидающие задачи/);
+ state.jobs=[];$("consent").checked=false;enabled();assert.equal($("run").disabled,true);assert.match($("runStatus").textContent,/согласие/);
+ $("consent").checked=true;enabled();assert.equal($("run").disabled,false);
+ calls=[];await handler();assert.equal(calls[0][1].contrast,"FLAIR");assert.equal(calls[0][1].batch_methods.length,3);assert.equal(calls[0][1].flair_refine,undefined);
 })();
 `);run(assert).catch(e=>{console.error(e);process.exitCode=1;});
 """

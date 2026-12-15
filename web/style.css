@@ -57,3 +57,5 @@
 .flair-reason{font-size:.82em;line-height:1.35;margin-top:5px}#eegModelCandidate>summary{cursor:pointer;font-weight:600}
 
 .contrast-label{display:inline-block;border:1px solid currentColor;border-radius:4px;padding:2px 6px;font-size:.95em}.contrast-t1{color:#70b9f4}.contrast-t2{color:#c3a9ed}.contrast-flair{color:#51cfc2}.contrast-3d{background:currentColor;box-shadow:inset 0 0 0 100px rgba(0,0,0,.68)}.contrast-2d,.contrast-derived{background:transparent}.contrast-derived{border-style:dashed}
+
+#runStatus{font-size:.92em;line-height:1.45;margin:10px 0 5px}.run-blocked{color:#f0bb83}.run-ready{color:#91d6ad}
