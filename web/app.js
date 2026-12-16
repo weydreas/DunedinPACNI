@@ -101,9 +101,10 @@ function enabled(){
   $("retain").disabled=!retainable||scanning||uploading||catalogBusy;
   if(!retainable)$("retain").checked=false;
   const clinical=["clinical","clinical_fs74"].includes($("method").value);
-  $("retainClinicalWork").disabled=!clinical||scanning||uploading||catalogBusy;
-  $("retainClinicalWorkLabel").hidden=!clinical;
-  if(!clinical)$("retainClinicalWork").checked=false;
+  const hasClinical=methods.some(m=>["clinical","clinical_fs74"].includes(m));
+  $("retainClinicalWork").disabled=!hasClinical||scanning||uploading||catalogBusy;
+  $("retainClinicalWorkLabel").hidden=!hasClinical;
+  if(!hasClinical)$("retainClinicalWork").checked=false;
   const artifact=currentReport?.serverCopy&&currentReport.reconstruction?.available===true;
   $("saveReconstruction").hidden=!artifact;
   $("saveReconstruction").disabled=!artifact||!folder||studyId!==currentReport?.study_id||scanning||uploading||catalogBusy||exporting;
@@ -129,8 +130,20 @@ function enabled(){
   $("flairSeriesLabel").hidden=!$("flairRefine").checked;
   $("flairSeries").disabled=!$("flairRefine").checked||scanning||uploading||catalogBusy;
   $("flairStatus").textContent=clinical?"Clinical: уточнение 3D FLAIR пока не поддерживается; доступна морфометрия без PACNI.":!supported?"Для PACNI зарегистрируйте каталог и выберите измеренное T1.":!eligible.length?"Подходящий измеренный 3D FLAIR той же даты (до 1,5 мм) не найден.":$("flairRefine").checked?"Подтвердите, что T1 и FLAIR относятся к одному человеку и одному обследованию.":"Без уточнения доступна только морфометрия.";
+  $("retainStats").disabled=!chosen?.selectable||$("flairRefine").checked||scanning||uploading||catalogBusy;
+  if($("retainStats").disabled)$("retainStats").checked=false;
   const nativeOK=!!chosen?.selectable&&chosen.contrast==="T1"&&chosen.acquisition==="3D"&&Array.isArray(chosen.voxel_mm)&&chosen.voxel_mm.every(v=>Number.isFinite(v)&&v>0&&v<=1.5)&&(chosen.thickness_mm||0)<=1.5;
-  const batchOK=!batch||(validBatch&&["T1","T2","FLAIR"].includes(chosen?.contrast)&&$("contrast").value===chosen.contrast&&chosen.exam_date===$("exam").value&&catalog?.homogeneity!=="mixed"&&(!methods.includes("native")||nativeOK));
+  const batchProblems=[
+    [batch&&(!methods.every(m=>batchable.includes(m))||new Set(methods).size!==methods.length),"Выберите разные методы из поддерживаемого плана."],
+    [batch&&!catalogSaved,"Зарегистрируйте каталог перед последовательным экспериментом."],
+    [batch&&(!["T1","T2","FLAIR"].includes(chosen?.contrast)||chosen?.synthetic),"Для очереди нужна измеренная серия T1, T2 или FLAIR."],
+    [batch&&chosen?.contrast!==$("contrast").value,"Тип сигнала не совпадает с зарегистрированной серией."],
+    [batch&&chosen?.exam_date!==$("exam").value,"Дата не совпадает с зарегистрированной серией."],
+    [batch&&catalog?.homogeneity==="mixed","Выберите серию из однородного обследования."],
+    [methods.includes("native")&&!nativeOK,"Обычный Recon-all требует измеренное 3D T1 до 1,5 мм. Для FLAIR/T2 выберите Clinical, SynthSR или SuperSynth."],
+    [batch&&methods.includes("clinical_fs74")&&$("flairRefine").checked,"Clinical требует отдельного уточнения FLAIR после реконструкции."]
+  ].filter(([blocked])=>Boolean(blocked)).map(([,message])=>message);
+  const batchOK=batchProblems.length===0&&validBatch;
   $("batchHint").textContent=batch?(!batchOK?"Для серии нужны разные методы, зарегистрированный измеренный T1, T2 или FLAIR одной даты; Recon-all требует измеренное 3D T1 до 1,5 мм.":$("flairRefine").checked?"Одна пара входных серий и общая настройка FLAIR; методы выполняются последовательно.":"Одна исходная серия выбранного контраста; методы выполняются последовательно. Уточнение измеренным 3D FLAIR и PACNI запускаются отдельно."):"Добавьте ещё метод для последовательного эксперимента.";
   $("run").textContent=batch?"Запустить серию ("+methods.length+") · "+($("flairRefine").checked?"PACNI":"без PACNI"):$("flairRefine").checked?"Рассчитать DunedinPACNI":"Реконструкция и морфометрия (без PACNI)";
   $("queueResume").hidden=!queued||!!state.active||!!state.interrupted;
@@ -138,7 +151,7 @@ function enabled(){
   // One source of truth for both the disabled state and the operator's explanation.
   const sourceMissing=!stored&&!chosen?.handles?.length;
   const blockers=[
-    [!batchOK,"Проверьте совместимость методов, дату и контраст зарегистрированной серии."],
+    [!batchOK,batchProblems.join(" ")||"Проверьте план экспериментов."],
     [queued,"На VDS есть ожидающие задачи. Проверьте очередь; при необходимости возобновите её."],
     [state.active,"На VDS уже выполняется или загружается задача."],
     [state.interrupted,"Есть прерванная задача. Проверьте вычисления на VDS и устраните блокировку."],
@@ -171,21 +184,23 @@ function enabled(){
   $("remove").disabled=!currentReport||state.active===currentReport.id||catalogBusy||exporting;
 }
 for(const id of ["exam","contrast","series","consent","method"])$(id).addEventListener("change",enabled);
-for(const id of ["flairRefine","flairSeries","batchMethod2","batchMethod3"])$(id).addEventListener("change",()=>{$("consent").checked=false;enabled();});
+for(const id of ["flairRefine","flairSeries","exam","contrast"])$(id).addEventListener("change",()=>{$("consent").checked=false;enabled();});
+for(const id of ["batchMethod2","batchMethod3"])$(id).addEventListener("change",enabled);
 $("batchAdd").addEventListener("click",()=>{
   if($("batchAdd").disabled)return;
   const methods=[$("method").value,$("batchMethod2").value,$("batchMethod3").value];
-  const next=["synthsr","supersynth_isolated","clinical_fs74","native"].find(m=>!methods.includes(m));
+  const chosen=$("series").value===""?null:choices[Number($("series").value)];
+  const candidates=["synthsr","supersynth_isolated","clinical_fs74",...(chosen?.contrast==="T1"&&chosen.acquisition==="3D"&&Array.isArray(chosen.voxel_mm)&&chosen.voxel_mm.length===3&&chosen.voxel_mm.every(v=>Number.isFinite(v)&&v>0&&v<=1.5)&&(chosen.thickness_mm||0)<=1.5?["native"]:[])];
+  const next=candidates.find(m=>!methods.includes(m));
   if(!next)return;
   $(!$("batchMethod2").value?"batchMethod2":"batchMethod3").value=next;
-  $("consent").checked=false;enabled();
+  enabled();
 });
 for(const n of [2,3])$("batchRemove"+n).addEventListener("click",()=>{
   if($("batchRemove"+n).disabled)return;
   if(n===2)$("batchMethod2").value=$("batchMethod3").value;
-  $("batchMethod3").value="";$("consent").checked=false;enabled();
+  $("batchMethod3").value="";enabled();
 });
-$("method").addEventListener("change",()=>{$("consent").checked=false;enabled();});
 async function privateDir(){if(!folder)throw Error("Подключите локальную папку.");return folder.getDirectoryHandle("DunedinPACNI",{create:true});}
 async function writeFile(dir,name,text){
   const h=await dir.getFileHandle(name,{create:true});
@@ -217,7 +232,7 @@ function selectSeries(){
     inventoryReasons[c.reason],c.exam_date?"Дата из заголовка / sidecar":catalogDate?"Дата предложена по метаданным исследования; подтвердите": "Дата не определена; укажите по оригиналу",
     "Контраст: "+agentLabels[c.agent],c.synthetic?"Синтетическая серия: повторный расчёт как оригинала недоступен.":"Сигнал и дату подтвердите; метод можно изменить."
   ].join(" · "):"";
-  $("consent").checked=false;$("retain").checked=false;$("retainSource").checked=false;$("retainClinicalWork").checked=false;$("flairRefine").checked=false;$("flairSeries").value="";syncSeriesSelection();enabled();
+  $("consent").checked=false;$("retain").checked=false;$("retainStats").checked=false;$("retainSource").checked=false;$("retainClinicalWork").checked=false;$("flairRefine").checked=false;$("flairSeries").value="";syncSeriesSelection();enabled();
 }
 $("series").addEventListener("change",selectSeries);
 function sourceFor(c){
@@ -452,7 +467,7 @@ function clearStudy(){
   clear("inventory");$("inventoryPanel").hidden=true;
   clear("series");$("series").add(new Option("Выберите папку или каталог",""));$("series").value="";
   for(const id of ["sourceInfo","catalogStatus","selectionInfo","uploadText","saved"])$(id).textContent="";
-  $("exam").value="";$("contrast").value="";$("method").value="supersynth_isolated";$("batchMethod2").value="";$("batchMethod3").value="";$("consent").checked=false;$("retain").checked=false;
+  $("exam").value="";$("contrast").value="";$("method").value="supersynth_isolated";$("batchMethod2").value="";$("batchMethod3").value="";$("consent").checked=false;$("retain").checked=false;$("retainStats").checked=false;
   $("upload").hidden=true;$("upload").value=0;
   $("localReports").textContent="Подключите папку.";
   hideReport();
@@ -468,7 +483,7 @@ function showRegisteredCatalog(saved){
   $("folder").textContent=": зарегистрированный каталог · "+displayDate(catalogDate)+" · МРТ мозга"+(saved.patient_code?" · ID "+saved.patient_code.slice(0,12):"");
   $("sourceInfo").textContent="Для расчёта из сохранённого оригинала подключать локальную папку не нужно. Для новых серий и локального экспорта подключите папку.";
   $("catalogStatus").textContent="Метаданные загружены с VDS. Доступность сохранённых оригиналов указана в строках серий.";
-  $("selectionInfo").textContent="";$("contrast").value="";$("exam").value=catalogDate||"";$("consent").checked=false;$("retain").checked=false;
+  $("selectionInfo").textContent="";$("contrast").value="";$("exam").value=catalogDate||"";$("consent").checked=false;$("retain").checked=false;$("retainStats").checked=false;
   $("localReports").textContent="Подключите исходную папку для просмотра локальных отчётов.";
   $("series").value="";renderInventory();syncCatalogSelection();enabled();
 }
@@ -729,7 +744,7 @@ async function openFolder(expected=null,provided=null,reindex=false,libraryMode=
   $("batchMethod2").value="";$("batchMethod3").value="";$("flairRefine").checked=false;$("flairSeries").value="";
   pendingFolder=null;catalog=null;catalogDate=null;catalogSaved=false;folder=selected;$("upload").hidden=true;$("uploadText").textContent="";studyId=null;choices=[];clear("series");clear("inventory");
   if(!expected)$("catalogSelect").value="";
-  $("inventoryPanel").hidden=true;$("catalogStatus").textContent="";$("selectionInfo").textContent="";$("exam").value="";$("contrast").value="";$("consent").checked=false;$("retain").checked=false;
+  $("inventoryPanel").hidden=true;$("catalogStatus").textContent="";$("selectionInfo").textContent="";$("exam").value="";$("contrast").value="";$("consent").checked=false;$("retain").checked=false;$("retainStats").checked=false;
   $("folder").textContent=": подключено "+folder.name;clear("localReports");enabled();
   try{
     // Scan before creating any local catalog marker. A library root is not
@@ -990,9 +1005,11 @@ $("run").addEventListener("click",safe(async()=>{
   const request={study_id:studyId,exam_date:$("exam").value,method:$("method").value,contrast:$("contrast").value,format:c.format,extension:c.extension,confirm:true,retain_reconstruction:$("method").value!=="native"&&$("retain").checked===true};
   const methods=[$("method").value,$("batchMethod2").value,$("batchMethod3").value].filter(Boolean);
   if(methods.length>1)request.batch_methods=methods.map(method=>({method,retain_reconstruction:method!=="native"&&$("retain").checked===true}));
-  const batchNotice=request.batch_methods?" Запланировано "+methods.length+" последовательных расчёта. Для каждого создаётся отдельная временная копия выбранных серий."+(request.batch_methods.some(m=>m.retain_reconstruction)?" Синтетические тома останутся до отдельного удаления.":""):"";
-  if($("retainClinicalWork").checked===true)request.retain_clinical_work=true;
-  const workNotice=request.retain_clinical_work?" При блокировке PACNI рабочие файлы Clinical (включая копии МРТ в реконструкции) останутся до удаления задачи.":"";
+  const planNotice=" Методы: "+methods.map(m=>({native:"Recon-all FS 7.4.1",synthsr:"SynthSR v2",supersynth_isolated:"SuperSynth Standalone",clinical_fs74:"Recon-all-clinical FS 7.4.1",supersynth:"SuperSynth FS 8.2",clinical:"Clinical FS 8.2"})[m]||m).join(" → ")+". Тип сигнала: "+request.contrast+"; дата: "+request.exam_date+".";
+  const batchNotice=planNotice+(request.batch_methods?" Запланировано "+methods.length+" последовательных расчёта. Для каждого создаётся отдельная временная копия выбранных серий."+(request.batch_methods.some(m=>m.retain_reconstruction)?" Синтетические тома останутся до отдельного удаления.":""):"");
+  if($("retainClinicalWork").checked===true&&methods.some(m=>["clinical","clinical_fs74"].includes(m)))request.retain_clinical_work=true;
+  if($("retainStats").checked===true&&!$("flairRefine").checked)request.retain_morphometry_stats=true;
+  const workNotice=(request.retain_clinical_work?" При блокировке PACNI рабочие файлы Clinical (включая копии МРТ в реконструкции) останутся до удаления задачи.":"")+(request.retain_morphometry_stats?" Три файла статистики морфометрии каждого метода останутся на VDS до удаления задачи; PACNI не запускается.":"");
   if(catalogSaved){request.catalog_id=catalog.catalog_id;request.series_id=c.series_id;}
   const stored=sourceFor(c);if(stored){request.reuse_source=true;request.extension=stored.extension;}
   else if($("retainSource").checked)request.retain_source=true;
@@ -1016,7 +1033,7 @@ $("run").addEventListener("click",safe(async()=>{
       request.flair_refine=true;
       request.flair={series_id:paired.series_id,format:paired.format,extension:pairedStored?pairedStored.extension:paired.extension,
         count:pairedStored?pairedStored.count:b.length,bytes:pairedStored?pairedStored.bytes:bytes(b),reuse_source:!!pairedStored,...(!pairedStored&&paired.identity_binding==="operator_confirmed_map"?{identity_binding:paired.identity_binding}:{})};
-      if(!confirm("Подтверждаете, что T1 и FLAIR принадлежат одному человеку и одному обследованию? Передать "+(a.length+b.length)+" файл(ов), "+(total/1024**2).toFixed(1)+" МиБ; сохранённые серии будут использованы без повторной передачи. FLAIR используется во временной рабочей копии."+(request.retain_source?" Основной оригинал останется на VDS.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS.":"")+batchNotice))return;
+      if(!confirm("Подтверждаете, что T1 и FLAIR принадлежат одному человеку и одному обследованию? Передать "+(a.length+b.length)+" файл(ов), "+(total/1024**2).toFixed(1)+" МиБ; сохранённые серии будут использованы без повторной передачи. FLAIR используется во временной рабочей копии."+(request.retain_source?" Основной оригинал останется на VDS.":"")+(request.retain_reconstruction?" Синтетический том останется на VDS.":"")+workNotice+batchNotice))return;
       const job=await api("/api/job",request);selectedJob=job.id;
       if(total){$("upload").hidden=false;$("upload").value=0;}
       let previous=0;
@@ -1185,6 +1202,7 @@ function showReport(r,server){
   p.append(node("p",r.flair_refinement?.status==="applied"?"3D FLAIR: уточнение выполнено · "+(r.score_protocol==="flair_refined_synthetic_t1_experimental"?"синтетическое T1, экспериментальный протокол":"измеренное T1, исследовательский протокол"):r.flair_refinement?"3D FLAIR: уточнение не подтверждено; PACNI не рассчитывается.":"Исторический расчёт: уточнение 3D FLAIR не зарегистрировано; исследовательский результат."));
   p.append(node("p","Статус: "+r.status+" · Структурный QC: "+r.structural_qc+" · Без GWR · Визуальный QC: не выполнен"));
   if(r.source_inventory)p.append(node("p","Каталог серии: "+r.source_inventory.catalog_id+" · рекомендация: "+(methodNames[r.source_inventory.series.recommendation]||"ручная проверка")+" · локальная проверка заголовков, не QC изображения."));
+  if(r.morphometry_stats_status)p.append(node("p",r.morphometry_stats_status==="retained"?"Статистика морфометрии сохранена с контрольными SHA-256; это не допуск PACNI.":"Не удалось сохранить отдельную копию статистики морфометрии."));
   if(r.identity_binding==="operator_confirmed_map"||r.flair_refinement?.identity_binding==="operator_confirmed_map")p.append(node("p","Происхождение: "+(r.identity_binding==="operator_confirmed_map"?"основная серия; ":"")+(r.flair_refinement?.identity_binding==="operator_confirmed_map"?"FLAIR; ":"")+"привязка восстановлена по карте и подтверждению оператора. Старый ключ не проверен."));
   if(r.reason)p.append(node("p",r.reason));
   if(r.reconstruction)p.append(node("p","Синтетическое МРТ: "+(r.reconstruction.available?"сохранено на VDS":"серверная копия удалена")+" · "+(r.reconstruction.bytes/1024**2).toFixed(1)+" МиБ · "+r.reconstruction.filename));

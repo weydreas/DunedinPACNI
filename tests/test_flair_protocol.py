@@ -47,6 +47,11 @@ class FlairProtocolTests(unittest.TestCase):
     def test_explicit_gate_and_catalog_identity(self):
         no_flair=dict(REQUEST);no_flair.pop("flair");no_flair.pop("flair_refine")
         self.assertIs(server.clean_request(no_flair)["flair_refine"],False)
+        self.assertNotIn("retain_morphometry_stats",server.clean_request(no_flair))
+        self.assertIs(server.clean_request(dict(no_flair,retain_morphometry_stats=True))["retain_morphometry_stats"],True)
+        for invalid in ("true",1,None):
+            with self.assertRaises(ValueError):server.clean_request(dict(no_flair,retain_morphometry_stats=invalid))
+        with self.assertRaises(ValueError):server.clean_request(dict(REQUEST,retain_morphometry_stats=True))
         for changes in ({"flair_refine":False},{"flair_refine":"true"},{"method":"clinical"},
                         {"method":"clinical_fs74"},{"method":"supersynth","contrast":"FLAIR"},
                         {"flair":dict(REQUEST["flair"],series_id=PRIMARY)},
@@ -227,13 +232,13 @@ class FlairProtocolTests(unittest.TestCase):
                 os.link(folder/"surf"/f"{h}.pial.FLAIR",folder/"surf"/f"{h}.pial")
 
     def test_actual_worker_refuses_scoring_without_confirmed_refinement(self):
-        for refine,verified in ((False,False),(True,False),(True,True)):
-            with self.subTest(refine=refine,verified=verified),tempfile.TemporaryDirectory() as tmp:
+        for refine,verified,retain_stats,stats_available in ((False,False,False,False),(False,False,True,True),(False,False,True,False),(True,False,False,False),(True,True,False,False)):
+            with self.subTest(refine=refine,verified=verified,retain_stats=retain_stats,stats_available=stats_available),tempfile.TemporaryDirectory() as tmp:
                 job=Path(tmp)/"job";job.mkdir()
                 shared=Path(tmp)/"shared";shared.mkdir();(shared/"license.txt").write_text("fixture")
                 primary=job/"source.nii.gz";primary.write_bytes(b"primary")
                 secondary=job/"flair.nii.gz";secondary.write_bytes(b"secondary")
-                meta=dict(REQUEST,id="e"*32,started_utc=server.now(),flair_refine=refine)
+                meta=dict(REQUEST,id="e"*32,started_utc=server.now(),flair_refine=refine,retain_morphometry_stats=retain_stats)
                 if refine:meta["flair"]=server.clean_request(REQUEST)["flair"]
                 else:meta.pop("flair",None)
                 geom={"shape":[160,160,160],"voxel_mm":[1,1,1],"volumes":1}
@@ -244,7 +249,11 @@ class FlairProtocolTests(unittest.TestCase):
                     return original_read(p,*a,**kw)
                 def command(cmd,logs,label):
                     calls.append((label,cmd))
-                    if label=="FreeSurfer":self.output_fixture(folder,verified)
+                    if label=="FreeSurfer":
+                        self.output_fixture(folder,verified)
+                        if stats_available:
+                            (folder/"stats").mkdir(exist_ok=True)
+                            for name in worker.followup.STATS:(folder/"stats"/name).write_bytes(name.encode())
                     elif label=="DunedinPACNI":
                         (job/"scoring/result_df_pacni.csv").write_text("fixture")
                         (job/"scoring/features.csv").write_text("feature,group,unit,native,weight\nx,g,mm,2,1\n")
@@ -279,7 +288,16 @@ class FlairProtocolTests(unittest.TestCase):
                     (folder/"surf/lh.pial").unlink()
                     (folder/"surf/lh.pial").write_bytes(b"unrefined")
                     self.assertFalse(worker.flair_evidence(folder))
-                else:self.assertEqual(report["score_protocol"],"morphometry_only")
+                else:
+                    self.assertEqual(report["score_protocol"],"morphometry_only")
+                    if retain_stats and stats_available:
+                        self.assertEqual(report["morphometry_stats_status"],"retained")
+                        worker.followup.verify_stats(job/"morphometry-stats",report["morphometry_stats"])
+                    elif retain_stats:
+                        self.assertEqual(report["morphometry_stats_status"],"retention_failed")
+                        self.assertFalse((job/"morphometry-stats").exists())
+                    else:self.assertNotIn("morphometry_stats_status",report)
+                    self.assertNotIn("score_stats",report)
 
 
 if __name__=="__main__":

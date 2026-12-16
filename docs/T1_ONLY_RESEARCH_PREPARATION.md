@@ -1,0 +1,3 @@
+# T1-only research preparation
+
+PR50 introduces explicit opt-in retention of three bounded SHA-256 verified FreeSurfer statistics files per successful non-FLAIR morphometry job, including each sequential experiment child. No raw image retention added by this option and no PACNI scoring gate relaxed. Retention failure is reported without invalidating the morphometry result. Existing strict FLAIR score readiness uses a different manifest and directory. Future separate research scoring needs independent admission, provenance, tests and scientific validation. This PR requires CI and real VDS acceptance.

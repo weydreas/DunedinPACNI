@@ -180,6 +180,25 @@ class QueueTests(unittest.TestCase):
                 self.temp2=tempfile.TemporaryDirectory();self.addCleanup(self.temp2.cleanup)
                 self.store=server.Store(Path(self.temp2.name))
 
+    def test_exp4_retention_with_clinical_last(self):
+        row=dict(FLAIR_ROW,acquisition="2D",voxel_mm=[.5,.5,6.5],thickness_mm=5)
+        plan=[{"method":m,"retain_reconstruction":True} for m in ("supersynth_isolated","synthsr","clinical_fs74")]
+        req=dict(REQUEST,method=plan[0]["method"],contrast="FLAIR",series_id=row["series_id"],bytes=5,
+                 retain_reconstruction=True,batch_methods=plan,flair_refine=False,
+                 retain_morphometry_stats=True,retain_clinical_work=True)
+        req.pop("flair")
+        with mock.patch.object(self.store,"catalog",return_value={"catalog_id":CATALOG,"source":"fixture","homogeneity":"single_study","series":[row]}):
+            j=self.store.create(req)
+            self.store.upload(j["id"],1,5,io.BytesIO(b"FLAIR"))
+            with mock.patch.object(self.store,"launch"):parent=self.store.start(j["id"])
+        self.assertTrue(parent["retain_morphometry_stats"])
+        children=self.store.queued()
+        self.assertEqual([x["method"] for x in children],["synthsr","clinical_fs74"])
+        self.assertTrue(all(x["retain_morphometry_stats"] for x in children))
+        self.assertFalse(children[0].get("retain_clinical_work"))
+        self.assertTrue(children[1]["retain_clinical_work"])
+        self.assertTrue(all((self.store.job(x["id"])/"input/000001.nii.gz").read_bytes()==b"FLAIR" for x in children))
+
     def test_staging_failure_rolls_back_all_children(self):
         j=self.store.create(self.request);id=j["id"]
         self.store.upload(id,1,4,io.BytesIO(b"T1!!"))
