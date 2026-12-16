@@ -774,7 +774,8 @@ const choices=[primary,flair,{...flair,series_id:"e".repeat(32),acquisition:"2D"
 const catalog={catalog_id:catalogId,homogeneity:"single_study",series:choices};
 const state={jobs:[],reports:[],sources:[{study_id:studyId,catalog_id:catalogId,series_id:pId,extension:".nii.gz",bytes:4,count:1}]};
 const validId=s=>typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
-const els=new Map(),$=id=>{if(!els.has(id))els.set(id,{value:"",checked:false,disabled:false,options:[],add(o){this.options.push(o)},addEventListener(e,fn){if(id==="run")handler=fn;}});return els.get(id)};
+const els=new Map(),events=new Map(),$=id=>{if(!els.has(id))els.set(id,{value:"",checked:false,disabled:false,options:[],add(o){this.options.push(o)},addEventListener(e,fn){if(id==="run")handler=fn;const key=id+":"+e;if(!events.has(key))events.set(key,[]);events.get(key).push(fn);}});return els.get(id)};
+const fire=(id,event="change")=>{for(const fn of events.get(id+":"+event)||[])fn();};
 const clear=id=>$(id).options=[];
 function Option(label,value){this.label=label;this.value=value;}
 const window={showDirectoryPicker(){}},document={querySelectorAll:()=>[]};
@@ -783,7 +784,7 @@ const safe=fn=>fn,confirm=text=>{confirmation=text;return true};
 async function api(path,body){calls.push([path,body]);return path==="/api/job"?{id:"job"}:{};}
 async function uploadFile(id,index,file,previous,total,role){calls.push(["upload",role,index,total]);}
 async function refresh(){}
-`+code.slice(src,srcEnd)+code.slice(en,enEnd)+code.slice(start,end)+String.raw`
+`+code.slice(src,srcEnd)+code.slice(en,code.indexOf("async function privateDir()",enEnd))+code.slice(start,end)+String.raw`
 return (async()=>{
  $("series").value="0";$("method").value="native";$("contrast").value="T1";$("exam").value=date;$("consent").checked=true;
  enabled();assert.equal($("run").disabled,false);assert.match($("run").textContent,/без PACNI/);
@@ -805,12 +806,22 @@ return (async()=>{
  $("series").value="1";flair.acquisition="2D";flair.voxel_mm=[.469,.469,6.5];
  $("contrast").value="FLAIR";$("method").value="supersynth_isolated";$("batchMethod2").value="synthsr";$("batchMethod3").value="clinical_fs74";$("consent").checked=true;
  state.sources=[];enabled();assert.equal($("run").disabled,false);assert.match($("runStatus").textContent,/1 локальных файлов/);
+ // Actual UI events, not just assignment of a prebuilt plan.
+ $("batchMethod2").value="";$("batchMethod3").value="";enabled();
+ for(const method of ["synthsr","clinical_fs74","supersynth_isolated"]){$("method").value=method;fire("method");assert.equal($("consent").checked,true);assert.equal($("run").disabled,false);}
+ fire("batchAdd","click");assert.equal($("batchMethod2").value,"synthsr");assert.equal($("consent").checked,true);assert.equal($("run").disabled,false);
+ fire("batchAdd","click");assert.equal($("batchMethod3").value,"clinical_fs74");assert.equal($("run").disabled,false);assert.equal($("retainClinicalWorkLabel").hidden,false);
+ $("batchMethod3").value="native";fire("batchMethod3");assert.equal($("run").disabled,true);assert.match($("runStatus").textContent,/Обычный Recon-all/);
+ $("batchMethod3").value="clinical_fs74";fire("batchMethod3");assert.equal($("run").disabled,false);
+ fire("batchRemove3","click");assert.equal($("consent").checked,true);assert.equal($("run").disabled,false);fire("batchAdd","click");
+ fire("exam");assert.equal($("consent").checked,false);$("consent").checked=true;enabled();
+ $("retainStats").checked=true;$("retainClinicalWork").checked=true;
  const handles=flair.handles;delete flair.handles;enabled();assert.equal($("run").disabled,true);assert.match($("runStatus").textContent,/Нет доступных файлов/);
  flair.handles=handles;state.interrupted=true;enabled();assert.equal($("run").disabled,true);assert.match($("runStatus").textContent,/прерванная задача/);
  state.interrupted=false;state.jobs=[{state:"queued"}];enabled();assert.equal($("run").disabled,true);assert.match($("runStatus").textContent,/ожидающие задачи/);
  state.jobs=[];$("consent").checked=false;enabled();assert.equal($("run").disabled,true);assert.match($("runStatus").textContent,/согласие/);
  $("consent").checked=true;enabled();assert.equal($("run").disabled,false);
- calls=[];await handler();assert.equal(calls[0][1].contrast,"FLAIR");assert.equal(calls[0][1].batch_methods.length,3);assert.equal(calls[0][1].flair_refine,undefined);
+ calls=[];await handler();assert.equal(calls[0][1].contrast,"FLAIR");assert.equal(calls[0][1].batch_methods.length,3);assert.equal(calls[0][1].flair_refine,undefined);assert.equal(calls[0][1].retain_morphometry_stats,true);assert.equal(calls[0][1].retain_clinical_work,true);assert.match(confirmation,/SuperSynth Standalone → SynthSR v2 → Recon-all-clinical/);
 })();
 `);run(assert).catch(e=>{console.error(e);process.exitCode=1;});
 """

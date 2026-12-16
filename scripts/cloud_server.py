@@ -165,7 +165,7 @@ def clean_request(req):
         raise ValueError("Invalid reconstruction retention request")
     clean["retain_reconstruction"]=retain
     work=req.get("retain_clinical_work",False)
-    if type(work)!=bool or (work and method not in CLINICAL_METHODS):
+    if type(work)!=bool:
         raise ValueError("Invalid clinical working data retention request")
     if work: clean["retain_clinical_work"]=True
     if "catalog_id" in req or "series_id" in req:
@@ -185,6 +185,10 @@ def clean_request(req):
     if type(refine)!=bool or ("flair" in req and not refine):
         raise ValueError("Invalid FLAIR refinement request")
     clean["flair_refine"]=refine
+    retain_stats=req.get("retain_morphometry_stats",False)
+    if type(retain_stats)!=bool or (retain_stats and refine):
+        raise ValueError("Separate morphometry statistics retention requires explicit non-FLAIR experiment")
+    if retain_stats:clean["retain_morphometry_stats"]=True
     defer=req.get("defer_score",False)
     if type(defer)!=bool or (defer and (not refine or method!="native" or "batch_methods" in req)):
         raise ValueError("Separate measured refinement requires one native T1")
@@ -227,6 +231,8 @@ def clean_request(req):
         if len(set(methods))!=len(methods) or plan[0]!={"method":method,"retain_reconstruction":retain}:
             raise ValueError("Experiment methods must be distinct and match first job")
         clean["batch_methods"]=plan
+    if work and not any(m in CLINICAL_METHODS for m in ([item["method"] for item in clean["batch_methods"]] if "batch_methods" in clean else [method])):
+        raise ValueError("Clinical working data retention requires a Clinical method")
     return clean
 
 
@@ -485,7 +491,7 @@ class Store:
         plan=meta.get("batch_methods")
         if not plan:return []
         size=meta["bytes"]+meta.get("flair",{}).get("bytes",0)
-        if shutil.disk_usage(self.root).free < size*(len(plan)-1)+15*1024**3+max(MAX_RECONSTRUCTION*len(plan),sum(retained_limit(item) for item in plan)):
+        if shutil.disk_usage(self.root).free < size*(len(plan)-1)+15*1024**3+max(MAX_RECONSTRUCTION*len(plan),sum(retained_limit(item) for item in plan))+(len(plan)*len(followup.STATS)*followup.MAX_STATS if meta.get("retain_morphometry_stats") else 0):
             raise ValueError("Insufficient disk for independent queued input copies")
         # All children are prepared before the parent's atomic ready marker.
         # An interrupted staging operation never automatically launches a child.
@@ -497,6 +503,7 @@ class Store:
                 for key in ("batch_methods","retain_source","reuse_source","retain_clinical_work"):
                     child.pop(key,None)
                 child.update(item,id=id,state="batch_staging",batch_id=meta["id"],batch_index=index,batch_total=len(plan))
+                if meta.get("retain_clinical_work") and child["method"] in CLINICAL_METHODS:child["retain_clinical_work"]=True
                 write(dest/"job.json",child)
                 hashes={}
                 for relative,part in (("input",meta),("flair/input",meta.get("flair"))):
@@ -551,7 +558,7 @@ class Store:
                 if row.get("size_bytes",clean["bytes"])!=clean["bytes"]:
                     raise ValueError("Source size does not match registered series")
             copies=len(clean.get("batch_methods",[None]))
-            if shutil.disk_usage(self.root).free < clean["bytes"]*(copies+(1 if clean.get("retain_source") else 0))+clean.get("flair",{}).get("bytes",0)*copies+15*1024**3+max(MAX_RECONSTRUCTION*(copies-1)+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0),sum(retained_limit(item) for item in clean.get("batch_methods",[clean])))+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0):
+            if shutil.disk_usage(self.root).free < clean["bytes"]*(copies+(1 if clean.get("retain_source") else 0))+clean.get("flair",{}).get("bytes",0)*copies+15*1024**3+max(MAX_RECONSTRUCTION*(copies-1)+(MAX_RECONSTRUCTION if clean["retain_reconstruction"] else 0),sum(retained_limit(item) for item in clean.get("batch_methods",[clean])))+(MAX_RECONSTRUCTION if clean.get("retain_source") or clean.get("reuse_source") else 0)+(copies*len(followup.STATS)*followup.MAX_STATS if clean.get("retain_morphometry_stats") else 0):
                 raise ValueError("Insufficient free data disk space")
             id=secrets.token_hex(16);folder=self.jobs/id
             folder.mkdir(mode=0o700);(folder/"input").mkdir(mode=0o700)
