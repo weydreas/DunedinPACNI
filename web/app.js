@@ -25,7 +25,7 @@ const viewerTabs=new Map();
 let activeTab="local";
 function tab(name){
   activeTab=name;
-  for(const n of ["local","reports","models","help"]){$(n).hidden=n!==name;}
+  for(const n of ["local","eeg","reports","models","help"]){$(n).hidden=n!==name;}
   for(const [id,v] of viewerTabs)v.panel.hidden=id!==name;
   for(const b of document.querySelectorAll("[data-tab]")) b.classList.toggle("selected",b.dataset.tab===name);
 }
@@ -68,6 +68,14 @@ async function openViewer(r){
   }
 }
 for(const b of document.querySelectorAll("[data-tab]")) b.addEventListener("click",()=>tab(b.dataset.tab));
+function eegSourceDescription(file){
+  if(!file)return "Файл не выбран. Содержимое не читается и не передаётся.";
+  const ext=file.name.split(".").pop().toLowerCase();
+  const format=["edf","bdf"].includes(ext)?"Кандидат EDF/BDF: требуется проверка формата.":ext==="eeg"||ext==="vhdr"||ext==="vmrk"?"Требуется определить исходный формат и наличие сопутствующих файлов.":"Формат не поддержан на текущем этапе.";
+  return file.name+" · "+file.size.toLocaleString("ru-RU")+" байт. "+format+" Содержимое не читается и не передаётся.";
+}
+$("eegSource").addEventListener("change",()=>{$("eegSourceStatus").textContent=eegSourceDescription($("eegSource").files[0]);});
+
 function enabled(){
   $("pick").disabled=!window.showDirectoryPicker||scanning||uploading||catalogBusy||exporting||libraryBatchBusy;
   $("localizeData").disabled=$("pick").disabled;
