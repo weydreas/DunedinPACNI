@@ -1,0 +1,14 @@
+# Candidate: activation and isolated Docker executor must be accepted first.
+when:
+  - event: pull_request
+    branch: master
+labels:
+  platform: linux/amd64
+  backend: docker
+  hostname: vibe-linux-01
+steps:
+  - name: verify-linux
+    image: node@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623
+    commands:
+      - python3 -B scripts/ci_brain_portable.py
+      - bash scripts/ci_brain_containers.sh

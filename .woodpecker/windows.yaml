@@ -1,0 +1,14 @@
+when:
+  - event: pull_request
+    branch: master
+labels:
+  platform: windows/amd64
+  backend: local
+  vibe-stage: registration-only
+steps:
+  - name: verify-windows
+    image: powershell
+    commands:
+      - '$ErrorActionPreference = "Stop"'
+      - '& "C:\Program Files\Python311\python.exe" -B scripts/ci_brain_portable.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+      - 'foreach ($exe in @("pwsh.exe","powershell.exe")) { & $exe -NoProfile -NonInteractive -File scripts/ci_brain_windows.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }'
